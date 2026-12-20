@@ -117,6 +117,8 @@ export interface ConflictAnswer {
 export interface OpState {
   key: string;
   paused: boolean;
+  /** A conflict question of this operation waits for an answer. */
+  waiting: boolean;
 }
 
 export type ActionKind = "copy" | "replace" | "delete" | "release" | "conflict";
@@ -432,6 +434,7 @@ export const api = {
   opStates: () => invoke<OpState[]>("op_states"),
   pauseOp: (opId: string, paused: boolean) => invoke<void>("pause_op", { opId, paused }),
   answerConflict: (id: string, answer: ConflictAnswer) => invoke<void>("answer_conflict", { id, answer }),
+  pendingQuestions: () => invoke<ConflictQuestion[]>("pending_questions"),
 
   listJobs: () => invoke<Job[]>("list_jobs"),
   saveJob: (job: JobInput) => invoke<Job>("save_job", { job }),

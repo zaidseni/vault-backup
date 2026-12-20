@@ -148,7 +148,7 @@ pub fn run_job(job: WorkerJob) -> WorkerResult {
             r.message = format!("{} copied, {} failed", r.copied, r.failed);
             r
         }
-        WorkerJob::Trash { paths } => match crate::files::delete_to_trash(&paths) {
+        WorkerJob::Trash { paths } => match crate::files::delete_to_trash(&paths, &catalog_read_only().map(|c| crate::files::registered_roots(&c)).unwrap_or_default()) {
             Ok(t) => WorkerResult { ok: t.failed == 0, copied: t.purged, failed: t.failed, message: format!("{} moved to the trash, {} failed", t.purged, t.failed), errors: t.errors },
             Err(e) => WorkerResult { message: e.to_string(), ..Default::default() },
         },

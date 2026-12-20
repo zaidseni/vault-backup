@@ -68,7 +68,8 @@ export default function DriveTools({ store }: { store: Store }) {
   };
 
   if (disks.length === 0) return null;
-  const expected = info ? (info.label || info.letter) : "";
+  // An unlabeled drive takes the word FORMAT: a bare letter is too easy to type by reflex.
+  const expected = info ? (info.label || "FORMAT") : "";
   const blocked = !!info && info.blockers.length > 0;
 
   return (
@@ -120,7 +121,7 @@ export default function DriveTools({ store }: { store: Store }) {
                 </div>
               </div>
               <div className="tool">
-                <div><b>Format</b><div className="small muted">Erases everything on the drive. Type the drive's name to confirm.</div></div>
+                <div><b>Format</b><div className="small muted">Erases everything on the drive. Type the drive's name to confirm (or FORMAT when it has none).</div></div>
                 <div>
                   <div className="row">
                     <select value={fs} onChange={(e) => setFs(e.target.value as typeof fs)} style={{ maxWidth: 120 }}>

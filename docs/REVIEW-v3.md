@@ -5,10 +5,23 @@ Reviewed at commit `22d03ab` (Milestone 4 + v3). Three independent read-throughs
 plus spot checks and two probes on Windows. Tests: 26 Rust pass, `tsc` clean,
 `cargo clippy` only style nits.
 
-**Status 2026-12-20 (hotfix batch, in the working tree):** fixed #1–#14 plus #15, #17 (partly), #23, #24 (partly), #25, #26 and the
+**Status 2026-12-20 (hotfix batch, `679dc98`):** fixed #1–#14 plus #15, #17 (partly), #23, #24 (partly), #25, #26 and the
 mirror pass's case-sensitive comparison; added free-space pre-checks, a flush to disk and a size check before any file is replaced,
-planner-erase batches that the retention purge never touches, and a keeper re-check before every erase or release. Still open: #16,
-#18–#22, #27–#30, the S4 list and the "suspected" list. Details per item below are as reviewed; the fix notes are in `git log`.
+planner-erase batches that the retention purge never touches, and a keeper re-check before every erase or release.
+
+**Status 2026-12-20 (S3 batch, in the working tree):** fixed the rest of S3 — #17 (folders of a selected folder are created at the
+destination, so empty ones survive a copy or cross-drive move), #18 (into-itself, onto-itself and same-drive checks compare paths
+without regard to case), #19 (drive tools refuse a drive any scan, copy, backup or disconnect is using; shown as a blocker), #20
+(apply compares the live destination with the catalog record and fails with "changed since this was planned" instead of replacing
+an edited vault file), #21 (the folder watcher lets go of a watched root before the eject and takes it back if the eject fails),
+#22 (list_locations, add/remove_location, delete_to_trash, file_checksum, trash list/restore/purge and catalog_health run off the
+main thread), #24 (a `pending_questions` command re-asks open conflicts on load and on window focus; Activity shows "waiting for your
+answer"), #27 (rejected proposals stay rejected: the planner leaves rejected files out of its queries, rejected rows survive a rebuild
+while their file is known, and the 50 000 cap is shared across kinds), #28 (tool output decoded from the OEM code page; chkdsk exit
+codes 1/2/3 and "in use" reported for what they are), #29 (keyed fragments; Pause/Resume on every page reads the backend state),
+#30 (an unlabeled drive needs the word FORMAT). Also #16 from S2: trash from the Files page goes to the nearest registered root, so
+the trash browser on Drives & vaults lists it (an unregistered drive still uses its drive-root trash folder). Still open: the S4
+list and the "suspected" list.
 
 Severity: **S1** can lose or corrupt user data, or is a security hole · **S2**
 breaks a feature or blocks the app · **S3** wrong but recoverable · **S4** polish.

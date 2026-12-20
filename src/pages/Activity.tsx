@@ -1,5 +1,4 @@
-import { useEffect, useState } from "react";
-import { api, errorText, type JobProgress, type OpState, type ScanProgress } from "../api";
+import { api, errorText, type JobProgress, type ScanProgress } from "../api";
 import { formatBytes, formatCount } from "../format";
 import { locationById, type Store } from "../store";
 import { Empty, Progress } from "../components/ui";
@@ -16,14 +15,7 @@ interface Row {
 
 /** Everything running right now, with pause, resume and stop. */
 export default function Activity({ store }: { store: Store }) {
-  const [states, setStates] = useState<OpState[]>([]);
-  useEffect(() => {
-    let alive = true;
-    const tick = () => api.opStates().then((s) => { if (alive) setStates(s); }).catch(() => {});
-    tick();
-    const t = window.setInterval(tick, 1500);
-    return () => { alive = false; window.clearInterval(t); };
-  }, []);
+  const states = store.opStates;
 
   const rows: Row[] = [];
   for (const [id, s] of Object.entries(store.scans) as [string, ScanProgress][]) {
@@ -46,6 +38,7 @@ export default function Activity({ store }: { store: Store }) {
     rows.push({ key: s.key, title: kind === "disconnect" ? `Preparing ${locationById(store, id ?? "")?.name ?? id} for disconnect` : s.key, detail: "running", value: 0, total: 0, current: "", pausable: false });
   }
   const pausedKeys = new Set(states.filter((s) => s.paused).map((s) => s.key));
+  const waitingKeys = new Set(states.filter((s) => s.waiting).map((s) => s.key));
 
   const act = async (f: () => Promise<unknown>) => {
     try {
@@ -68,14 +61,14 @@ export default function Activity({ store }: { store: Store }) {
             <div key={r.key} className="op-row">
               <div>
                 <div className="row-between small">
-                  <span className="accent">{r.title}{pausedKeys.has(r.key) ? " · paused" : ""}</span>
+                  <span className="accent">{r.title}{pausedKeys.has(r.key) ? " · paused" : ""}{waitingKeys.has(r.key) ? " · waiting for your answer" : ""}</span>
                   <span className="muted">{r.detail}</span>
                 </div>
                 {r.total > 0 && <Progress value={r.value} total={r.total} />}
                 {r.current && <div className="small muted ellipsis">{r.current}</div>}
               </div>
               <div className="row">
-                {r.pausable && <button className="btn btn-sm" onClick={() => act(() => api.pauseOp(r.key, !pausedKeys.has(r.key)))}>{pausedKeys.has(r.key) ? "Resume" : "Pause"}</button>}
+                {r.pausable && <button className="btn btn-sm" onClick={() => void store.setPaused(r.key, !pausedKeys.has(r.key))}>{pausedKeys.has(r.key) ? "Resume" : "Pause"}</button>}
                 <button className="btn btn-sm btn-danger" onClick={() => act(() => api.cancelOp(r.key))}>Stop</button>
               </div>
             </div>

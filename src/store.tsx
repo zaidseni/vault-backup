@@ -1,4 +1,4 @@
-import type { Job, JobProgress, Location, PlanSummary, ScanProgress } from "./api";
+import type { Job, JobProgress, Location, OpState, PlanSummary, ScanProgress } from "./api";
 
 export type Page = "dashboard" | "locations" | "pending" | "jobs" | "catalog" | "duplicates" | "sessions" | "settings" | "files" | "activity";
 
@@ -22,6 +22,10 @@ export interface Store {
   /** Errors reported by finished file operations, keyed by op id. */
   fileErrors: Record<string, string[]>;
   dismissFileOp: (opId: string) => void;
+  /** Running operations with their pause / waiting flags, refreshed every 2 s. */
+  opStates: OpState[];
+  /** Pause or resume an operation; the buttons read the state back from `opStates`. */
+  setPaused: (opId: string, paused: boolean) => Promise<void>;
   plan: PlanSummary | null;
   /** Vault the Pending page should open on. */
   focusVault: string | null;
@@ -35,4 +39,14 @@ export interface Store {
 
 export function locationById(store: Store, id: string): Location | undefined {
   return store.locations.find((l) => l.id === id);
+}
+
+export function isPaused(store: Store, opId: string): boolean {
+  return store.opStates.some((s) => s.key === opId && s.paused);
+}
+
+/** The Pause / Resume button every page shares; its label follows the backend. */
+export function PauseButton({ opId, store }: { opId: string; store: Store }) {
+  const paused = isPaused(store, opId);
+  return <button className="btn btn-sm" onClick={() => void store.setPaused(opId, !paused)}>{paused ? "Resume" : "Pause"}</button>;
 }

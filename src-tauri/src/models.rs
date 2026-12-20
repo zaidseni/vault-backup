@@ -127,6 +127,9 @@ pub struct ConflictAnswer {
 pub struct OpState {
     pub key: String,
     pub paused: bool,
+    /// A conflict question of this operation is waiting for the user.
+    #[serde(default)]
+    pub waiting: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

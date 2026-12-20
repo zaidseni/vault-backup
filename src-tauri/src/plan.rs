@@ -132,8 +132,38 @@ pub fn rebuild_with(db: &Db, locs: Vec<Location>) -> Result<usize> {
     // Deduplicate on the same key the table enforces.
     let mut seen = HashSet::new();
     out.retain(|a| seen.insert((a.kind.clone(), a.target_location_id.clone(), a.target_rel.clone(), a.source_location_id.clone())));
-    out.truncate(MAX_ACTIONS);
+    cap_fairly(&mut out, MAX_ACTIONS);
     db::replace_pending_actions(&conn, &out)
+}
+
+/// Over the cap, every kind of change keeps a share (taken in turns) instead
+/// of the last passes (cloud copies, duplicate erases) being dropped whole.
+fn cap_fairly(out: &mut Vec<NewAction>, cap: usize) {
+    if out.len() <= cap {
+        return;
+    }
+    let mut buckets: Vec<(String, std::collections::VecDeque<NewAction>)> = Vec::new();
+    for a in out.drain(..) {
+        match buckets.iter_mut().find(|(k, _)| *k == a.kind) {
+            Some((_, b)) => b.push_back(a),
+            None => buckets.push((a.kind.clone(), std::collections::VecDeque::from([a]))),
+        }
+    }
+    'fill: loop {
+        let mut any = false;
+        for (_, b) in buckets.iter_mut() {
+            if let Some(a) = b.pop_front() {
+                out.push(a);
+                any = true;
+                if out.len() == cap {
+                    break 'fill;
+                }
+            }
+        }
+        if !any {
+            break;
+        }
+    }
 }
 
 /// Fallback when no vault is assigned for a folder: the connected vault with
@@ -175,6 +205,9 @@ fn route_sources(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) -> Resu
             SELECT 1 FROM files v JOIN locations lv ON lv.id = v.location_id
             WHERE lv.kind = 'vault' AND v.rel_path = d.rel_path
               AND v.size = d.size AND v.mtime >= d.mtime - ?1)
+           AND NOT EXISTS (
+            SELECT 1 FROM actions r WHERE r.status = 'rejected'
+              AND r.source_location_id = d.location_id AND r.source_rel = d.rel_path)
          ORDER BY d.rel_path LIMIT ?2",
     )?;
     let mut vault_holders = conn.prepare(
@@ -277,6 +310,9 @@ fn staging_to_vault(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) -> R
             SELECT 1 FROM files v JOIN locations lv ON lv.id = v.location_id
             WHERE lv.kind = 'vault' AND v.rel_path = d.rel_path
               AND v.size = d.size AND v.mtime >= d.mtime - ?2)
+           AND NOT EXISTS (
+            SELECT 1 FROM actions r WHERE r.status = 'rejected' AND r.kind <> 'release'
+              AND r.source_location_id = d.location_id AND r.source_rel = d.rel_path)
          ORDER BY d.rel_path LIMIT ?3",
     )?;
     let mut vault_holders = conn.prepare(
@@ -323,6 +359,9 @@ fn release_staged(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) -> Res
          JOIN files v ON v.rel_path = d.rel_path AND v.size = d.size AND v.mtime >= d.mtime - ?2
          JOIN locations lv ON lv.id = v.location_id AND lv.kind = 'vault'
          WHERE d.location_id = ?1
+           AND NOT EXISTS (
+            SELECT 1 FROM actions r WHERE r.status = 'rejected' AND r.kind = 'release'
+              AND r.target_location_id = d.location_id AND r.target_rel = d.rel_path)
          ORDER BY d.rel_path LIMIT ?3",
     )?;
     let rows: Vec<(String, i64, String)> = done
@@ -353,6 +392,9 @@ fn vault_to_cloud(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) -> Res
          WHERE lv.kind = 'vault' AND v.rel_path LIKE 'Documents/%' AND NOT EXISTS (
             SELECT 1 FROM files c WHERE c.location_id = ?1 AND c.rel_path = v.rel_path
               AND c.size = v.size AND c.mtime >= v.mtime - ?2)
+           AND NOT EXISTS (
+            SELECT 1 FROM actions r WHERE r.status = 'rejected'
+              AND r.target_location_id = ?1 AND r.target_rel = v.rel_path)
          ORDER BY v.rel_path LIMIT ?3",
     )?;
     let mut one = conn.prepare("SELECT size, mtime FROM files WHERE location_id = ?1 AND rel_path = ?2")?;
@@ -378,7 +420,9 @@ fn vault_to_cloud(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) -> Res
 fn vault_same_path(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) -> Result<()> {
     let mut dups = conn.prepare(
         "SELECT f.rel_path FROM files f JOIN locations l ON l.id = f.location_id
-         WHERE l.kind = 'vault' GROUP BY f.rel_path HAVING COUNT(DISTINCT f.location_id) > 1 LIMIT ?1",
+         WHERE l.kind = 'vault' GROUP BY f.rel_path HAVING COUNT(DISTINCT f.location_id) > 1
+           AND NOT EXISTS (SELECT 1 FROM actions r WHERE r.status = 'rejected' AND r.kind = 'delete' AND r.target_rel = f.rel_path)
+         LIMIT ?1",
     )?;
     let mut rows = conn.prepare(
         "SELECT f.location_id, f.size, f.mtime FROM files f JOIN locations l ON l.id = f.location_id
@@ -435,7 +479,11 @@ fn vault_same_content(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) ->
     let mut dups = conn.prepare(
         "SELECT f.hash FROM files f JOIN locations l ON l.id = f.location_id
          WHERE l.kind = 'vault' AND f.hash IS NOT NULL AND f.size > 0
-         GROUP BY f.hash HAVING COUNT(DISTINCT f.location_id) > 1 LIMIT ?1",
+         GROUP BY f.hash HAVING COUNT(DISTINCT f.location_id) > 1
+           AND NOT EXISTS (
+            SELECT 1 FROM actions r JOIN files rf ON rf.location_id = r.target_location_id AND rf.rel_path = r.target_rel
+            WHERE r.status = 'rejected' AND r.kind = 'delete' AND rf.hash = f.hash)
+         LIMIT ?1",
     )?;
     let mut rows = conn.prepare(
         "SELECT f.location_id, f.rel_path, f.size, f.mtime FROM files f JOIN locations l ON l.id = f.location_id

@@ -41,7 +41,7 @@ pub struct AppState {
     pub db: db::Db,
     pub ops: Mutex<HashMap<String, ops::OpFlags>>,
     /// Conflict questions waiting for the window's answer, by question id.
-    pub questions: Mutex<HashMap<String, std::sync::mpsc::Sender<models::ConflictAnswer>>>,
+    pub questions: Mutex<HashMap<String, (std::sync::mpsc::Sender<models::ConflictAnswer>, models::ConflictQuestion)>>,
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -101,6 +101,7 @@ pub fn run() {
             commands::pause_op,
             commands::op_states,
             commands::answer_conflict,
+            commands::pending_questions,
             commands::retry_elevated,
             commands::drive_info,
             commands::drive_tool,

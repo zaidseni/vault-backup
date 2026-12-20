@@ -48,7 +48,7 @@ impl Sink for AppHandle {
         let (tx, rx) = std::sync::mpsc::channel::<ConflictAnswer>();
         let state = self.state::<crate::AppState>();
         if let Ok(mut qs) = state.questions.lock() {
-            qs.insert(q.id.clone(), tx);
+            qs.insert(q.id.clone(), (tx, q.clone()));
         }
         let _ = self.emit("conflict-question", q);
         let answer = loop {

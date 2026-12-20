@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { api, errorText, type Action, type ActionStatus, type FolderVault } from "../api";
 import { actionLabel, actionStatusLabel, formatBytes, formatCount, formatDate } from "../format";
-import type { Store } from "../store";
+import { PauseButton, type Store } from "../store";
 import { Empty, KindBadge, OnlineDot, Progress, Stat } from "../components/ui";
 
 const FILTERS: { value: ActionStatus | ""; label: string }[] = [
@@ -41,16 +41,6 @@ export default function Pending({ store }: { store: Store }) {
     }
   };
   const unassigned = assignments.filter((a) => !a.location_id).length;
-  const [paused, setPaused] = useState<Set<string>>(new Set());
-  const togglePause = async (key: string) => {
-    const next = !paused.has(key);
-    try {
-      await api.pauseOp(key, next);
-      setPaused((p) => { const s = new Set(p); if (next) s.add(key); else s.delete(key); return s; });
-    } catch (e) {
-      store.toast(errorText(e), "error");
-    }
-  };
 
   useEffect(() => {
     if (store.focusVault) {
@@ -166,7 +156,7 @@ export default function Pending({ store }: { store: Store }) {
                   <button className="btn btn-sm btn-ghost" disabled={busy || !vault.pending} onClick={() => act(() => api.decideAll(vault.location_id, "rejected"), "All proposals rejected")}>Reject all</button>
                   {applying ? (
                     <>
-                      <button className="btn btn-sm" onClick={() => togglePause(`apply:${vault.location_id}`)}>{paused.has(`apply:${vault.location_id}`) ? "Resume" : "Pause"}</button>
+                      <PauseButton opId={`apply:${vault.location_id}`} store={store} />
                       <button className="btn btn-sm btn-danger" onClick={() => api.cancelOp(`apply:${vault.location_id}`)}>Stop</button>
                     </>
                   ) : (

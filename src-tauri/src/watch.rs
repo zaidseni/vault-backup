@@ -15,6 +15,34 @@ use tauri::{AppHandle, Emitter, Manager};
 const POLL: Duration = Duration::from_secs(2);
 const SETTLE: Duration = Duration::from_secs(6);
 
+/// Requests from other threads to the watcher loop.
+enum Cmd {
+    /// Drop the folder watch on a location (before an eject) and reply when done.
+    Release(String, mpsc::Sender<()>),
+    /// Watch it again (the eject failed; the drive is still here).
+    Rewatch(String),
+}
+
+static CMDS: std::sync::Mutex<Option<mpsc::Sender<Cmd>>> = std::sync::Mutex::new(None);
+
+fn send(cmd: Cmd) -> bool {
+    CMDS.lock().ok().and_then(|g| g.as_ref().map(|tx| tx.send(cmd).is_ok())).unwrap_or(false)
+}
+
+/// Close the folder watch on `location_id` so Windows can eject the drive.
+/// Waits (briefly) until the watcher has let go.
+pub fn release(location_id: &str) {
+    let (ack_tx, ack_rx) = mpsc::channel::<()>();
+    if send(Cmd::Release(location_id.to_string(), ack_tx)) {
+        let _ = ack_rx.recv_timeout(Duration::from_secs(8));
+    }
+}
+
+/// Undo `release` after a failed eject.
+pub fn rewatch(location_id: &str) {
+    send(Cmd::Rewatch(location_id.to_string()));
+}
+
 pub fn start(app: AppHandle) {
     std::thread::spawn(move || {
         // Give the window time to register its event listeners.
@@ -67,9 +95,15 @@ fn run(app: AppHandle) -> Result<()> {
             }
         }
     })?;
+    let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>();
+    if let Ok(mut g) = CMDS.lock() {
+        *g = Some(cmd_tx);
+    }
     let mut known_mounts: HashSet<String> = HashSet::new();
     let mut online: HashSet<String> = HashSet::new();
     let mut watched: HashMap<String, PathBuf> = HashMap::new();
+    // Locations whose watch was released for an eject; not re-watched until told.
+    let mut released: HashSet<String> = HashSet::new();
     let mut dirty: HashMap<String, Instant> = HashMap::new();
     let mut prompted: HashSet<String> = HashSet::new();
     let mut first = true;
@@ -110,6 +144,21 @@ fn run(app: AppHandle) -> Result<()> {
         while let Ok(p) = rx.try_recv() {
             if let Some((id, _)) = watched.iter().find(|(_, root)| p.starts_with(root)) {
                 dirty.insert(id.clone(), Instant::now());
+            }
+        }
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            match cmd {
+                Cmd::Release(id, ack) => {
+                    if let Some(root) = watched.remove(&id) {
+                        let _ = watcher.unwatch(&root);
+                    }
+                    dirty.remove(&id);
+                    released.insert(id);
+                    let _ = ack.send(());
+                }
+                Cmd::Rewatch(id) => {
+                    released.remove(&id);
+                }
             }
         }
 
@@ -189,10 +238,17 @@ fn run(app: AppHandle) -> Result<()> {
                         message: message.filter(|m| !m.is_empty()),
                     },
                 );
+            } else if l.online && was && !released.contains(&l.id) && crate::roles::is_watched(&l.kind) && !watched.contains_key(&l.id) {
+                // Watch again after a failed eject (or a role change to a watched role).
+                let root = PathBuf::from(&l.root_path);
+                if watcher.watch(&root, RecursiveMode::Recursive).is_ok() {
+                    watched.insert(l.id.clone(), root);
+                }
             } else if !l.online && was {
                 plan_dirty = true;
                 online.remove(&l.id);
                 dirty.remove(&l.id);
+                released.remove(&l.id);
                 if let Some(root) = watched.remove(&l.id) {
                     let _ = watcher.unwatch(&root);
                 }

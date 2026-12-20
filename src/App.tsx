@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { applyAppearance, applySavedAppearance } from "./theme";
-import { api, errorText, type DriveEvent, type Job, type JobProgress, type Location, type PlanSummary, type ScanProgress } from "./api";
+import { api, errorText, type DriveEvent, type Job, type JobProgress, type Location, type OpState, type PlanSummary, type ScanProgress } from "./api";
 import type { Page, Store, Toast } from "./store";
 import Prompts, { type Prompt, type PromptInput } from "./components/Prompts";
 import Dashboard from "./pages/Dashboard";
@@ -42,6 +42,16 @@ export default function App() {
     setFileErrors((m) => { const n = { ...m }; delete n[opId]; return n; });
   }, []);
   const [plan, setPlan] = useState<PlanSummary | null>(null);
+  const [opStates, setOpStates] = useState<OpState[]>([]);
+  const refreshOps = useCallback(() => api.opStates().then(setOpStates).catch(() => {}), []);
+  const setPaused = useCallback(async (opId: string, paused: boolean) => {
+    try {
+      await api.pauseOp(opId, paused);
+    } catch (e) {
+      toast(errorText(e), "error");
+    }
+    await refreshOps();
+  }, [refreshOps]); // eslint-disable-line react-hooks/exhaustive-deps
   const [focusVault, setFocusVault] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [toasts, setToasts] = useState<Toast[]>([]);
@@ -98,6 +108,22 @@ export default function App() {
     const timer = window.setInterval(() => void refresh(), 15000);
     return () => window.clearInterval(timer);
   }, [refresh]);
+
+  // Pause and waiting flags for every page's buttons.
+  useEffect(() => {
+    void refreshOps();
+    const t = window.setInterval(() => void refreshOps(), 2000);
+    return () => window.clearInterval(t);
+  }, [refreshOps]);
+
+  // Conflict questions asked while this window was not listening (opened
+  // from the tray, reloaded): fetch them on load and whenever we come back.
+  useEffect(() => {
+    const ask = () => api.pendingQuestions().then((qs) => qs.forEach((q) => pushPrompt({ kind: "conflict", q }))).catch(() => {});
+    ask();
+    window.addEventListener("focus", ask);
+    return () => window.removeEventListener("focus", ask);
+  }, [pushPrompt]);
 
   // Theme and text size: last used at once, then the saved setting.
   useEffect(() => {
@@ -250,7 +276,7 @@ export default function App() {
     return () => { disposed = true; unlisteners.forEach((u) => u()); };
   }, [refresh, toast, pushPrompt, offerVaultReview]);
 
-  const store: Store = { locations, jobs, scans, runs, applies, fileOps, fileErrors, dismissFileOp, plan, focusVault, setFocusVault, loading, refresh, refreshPlan, toast, go: setPage };
+  const store: Store = { locations, jobs, scans, runs, applies, fileOps, fileErrors, dismissFileOp, opStates, setPaused, plan, focusVault, setFocusVault, loading, refresh, refreshPlan, toast, go: setPage };
   const busy =
     Object.values(scans).filter((s) => !s.done).length +
     Object.values(runs).filter((r) => !r.done).length +

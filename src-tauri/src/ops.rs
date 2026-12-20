@@ -13,17 +13,40 @@ use tauri::{AppHandle, Emitter, Manager};
 pub struct OpFlags {
     pub cancel: Arc<AtomicBool>,
     pub pause: Arc<AtomicBool>,
+    /// Paths the operation reads or writes, so drive tools can refuse to
+    /// touch a drive that is in use.
+    pub paths: Arc<Vec<String>>,
 }
 
 pub fn register(app: &AppHandle, key: &str) -> Result<OpFlags, String> {
+    register_with(app, key, Vec::new())
+}
+
+pub fn register_with(app: &AppHandle, key: &str, paths: Vec<String>) -> Result<OpFlags, String> {
     let state = app.state::<AppState>();
     let mut ops = state.ops.lock().map_err(|e| e.to_string())?;
     if ops.contains_key(key) {
         return Err("This operation is already running".to_string());
     }
-    let flags = OpFlags::default();
+    let flags = OpFlags { paths: Arc::new(paths), ..Default::default() };
     ops.insert(key.to_string(), flags.clone());
     Ok(flags)
+}
+
+/// Is any running operation reading or writing the drive with this letter?
+pub fn drive_in_use(app: &AppHandle, letter: &str) -> bool {
+    let Some(l) = letter.trim().chars().next() else { return false };
+    app.try_state::<AppState>()
+        .and_then(|s| {
+            s.ops.lock().ok().map(|o| {
+                o.values().any(|f| {
+                    f.paths.iter().any(|p| {
+                        crate::files::drive_root(std::path::Path::new(p)).to_string_lossy().chars().next().is_some_and(|c| c.eq_ignore_ascii_case(&l))
+                    })
+                })
+            })
+        })
+        .unwrap_or(false)
 }
 
 pub fn set_paused(app: &AppHandle, key: &str, paused: bool) {
@@ -37,8 +60,12 @@ pub fn set_paused(app: &AppHandle, key: &str, paused: bool) {
 }
 
 pub fn states(app: &AppHandle) -> Vec<OpState> {
-    app.try_state::<AppState>()
-        .and_then(|s| s.ops.lock().ok().map(|o| o.iter().map(|(k, f)| OpState { key: k.clone(), paused: f.pause.load(Ordering::Relaxed) }).collect()))
+    let Some(s) = app.try_state::<AppState>() else { return Vec::new() };
+    let waiting: Vec<String> = s.questions.lock().map(|q| q.values().map(|(_, q)| q.op_id.clone()).collect()).unwrap_or_default();
+    s.ops
+        .lock()
+        .ok()
+        .map(|o| o.iter().map(|(k, f)| OpState { key: k.clone(), paused: f.pause.load(Ordering::Relaxed), waiting: waiting.contains(k) }).collect())
         .unwrap_or_default()
 }
 
@@ -105,7 +132,7 @@ pub fn start_scan(app: &AppHandle, loc: Location, deep: bool) -> Result<String, 
         return Err(format!("'{}' is receiving changes right now; the scan can run when that is done.", loc.name));
     }
     let key = format!("scan:{}", loc.id);
-    let cancel = register(app, &key)?.cancel;
+    let cancel = register_with(app, &key, vec![loc.root_path.clone()])?.cancel;
     let app2 = app.clone();
     let key2 = key.clone();
     std::thread::spawn(move || {
@@ -125,7 +152,7 @@ pub fn start_apply(app: &AppHandle, vault: Location) -> Result<String, String> {
         return Err(format!("'{}' is being scanned; apply the changes when the scan is done.", vault.name));
     }
     let key = format!("apply:{}", vault.id);
-    let flags = register(app, &key)?;
+    let flags = register_with(app, &key, vec![vault.root_path.clone()])?;
     let app2 = app.clone();
     let key2 = key.clone();
     std::thread::spawn(move || {
@@ -158,7 +185,7 @@ pub fn start_disconnect(app: &AppHandle, loc: Location) -> Result<String, String
         return Err(format!("'{}' is not connected.", loc.name));
     }
     let key = format!("disconnect:{}", loc.id);
-    let cancel = register(app, &key)?.cancel;
+    let cancel = register_with(app, &key, vec![loc.root_path.clone()])?.cancel;
     let app2 = app.clone();
     let key2 = key.clone();
     std::thread::spawn(move || {
@@ -173,9 +200,15 @@ pub fn start_disconnect(app: &AppHandle, loc: Location) -> Result<String, String
         let (kind, message) = if cancel.load(Ordering::Relaxed) {
             ("eject_failed", "Disconnect cancelled".to_string())
         } else {
+            // The folder watcher holds a handle on watched roles; Windows
+            // refuses the eject while it is open.
+            crate::watch::release(&loc.id);
             match locations::eject(&mount) {
                 Ok(()) => ("ejected", format!("Record updated. {} can be unplugged.", loc.name)),
-                Err(e) => ("eject_failed", format!("Record updated, but Windows did not eject {mount}: {e}. Use 'Safely remove hardware' in the taskbar.")),
+                Err(e) => {
+                    crate::watch::rewatch(&loc.id);
+                    ("eject_failed", format!("Record updated, but Windows did not eject {mount}: {e}. Use 'Safely remove hardware' in the taskbar."))
+                }
             }
         };
         let _ = app2.emit(

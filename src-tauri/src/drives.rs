@@ -138,9 +138,11 @@ pub fn guard(conn: Option<&rusqlite::Connection>, op: &DriveOp, typed: Option<&s
         if fs.eq_ignore_ascii_case("FAT32") && i.total_bytes > 32 * 1024 * 1024 * 1024 {
             bail!("Windows formats FAT32 only up to 32 GB; use exFAT for a larger drive");
         }
-        let expected = if i.label.is_empty() { i.letter.clone() } else { i.label.clone() };
+        // A bare letter is too easy to type by reflex: an unlabeled drive
+        // takes the word FORMAT instead.
+        let expected = if i.label.is_empty() { "FORMAT".to_string() } else { i.label.clone() };
         if typed.map(|t| t.trim().eq_ignore_ascii_case(&expected)) != Some(true) {
-            bail!("Type the drive's name ({expected}) to confirm the format");
+            bail!("Type {} to confirm the format", if i.label.is_empty() { "FORMAT".to_string() } else { format!("the drive's name ({expected})") });
         }
     }
     if let DriveOp::Convert { .. } = op {
@@ -158,15 +160,27 @@ pub fn run(op: &DriveOp) -> Result<String> {
         DriveOp::Label { label, .. } => set_label(l, label),
         DriveOp::Check { fix, .. } => {
             let args = if *fix { vec![format!("{l}:"), "/f".into(), "/x".into()] } else { vec![format!("{l}:"), "/scan".into()] };
-            let out = run_tool("chkdsk", &args, None)?;
-            Ok(tail(&out, 25))
+            let (out, code) = run_tool("chkdsk", &args, None)?;
+            let lower = out.to_lowercase();
+            if lower.contains("next time the system restarts") || lower.contains("volume is in use") || lower.contains("cannot lock") {
+                bail!("chkdsk could not take {l}: for itself (a window or program is using it). Close them and try again.\n{}", tail(&out, 10));
+            }
+            // chkdsk exit codes: 0 clean, 1 errors fixed, 2 cleanup done or
+            // needed, 3 errors found and not fixed / could not run.
+            match code {
+                0 => Ok(format!("No problems found on {l}:.\n{}", tail(&out, 25))),
+                1 => Ok(format!("Problems were found on {l}: and fixed.\n{}", tail(&out, 25))),
+                2 if *fix => Ok(format!("Disk cleanup was performed on {l}:.\n{}", tail(&out, 25))),
+                2 => Ok(format!("chkdsk found things to repair on {l}:. Run it again with Fix.\n{}", tail(&out, 25))),
+                _ => bail!("chkdsk found problems on {l}: it could not fix (code {code}).\n{}", tail(&out, 25)),
+            }
         }
         DriveOp::Convert { .. } => {
             let (_, label) = volume_facts(&format!("{l}:\\"));
             // convert asks for the current label when there is one, and may
             // ask to force a dismount; answer both.
             let answers = format!("{label}\r\nY\r\nY\r\n");
-            let out = run_tool("convert", &[format!("{l}:"), "/FS:NTFS".into(), "/X".into()], Some(&answers))?;
+            let (out, _) = run_tool("convert", &[format!("{l}:"), "/FS:NTFS".into(), "/X".into()], Some(&answers))?;
             Ok(tail(&out, 25))
         }
         DriveOp::Format { fs, label, quick, .. } => {
@@ -179,7 +193,7 @@ pub fn run(op: &DriveOp) -> Result<String> {
                 script.push_str(" -Full");
             }
             script.push_str(" | Format-List DriveLetter, FileSystemLabel, FileSystem, Size, SizeRemaining | Out-String");
-            let out = run_tool("powershell", &["-NoProfile".into(), "-NonInteractive".into(), "-Command".into(), script], None)?;
+            let (out, _) = run_tool("powershell", &["-NoProfile".into(), "-NonInteractive".into(), "-Command".into(), script], None)?;
             Ok(format!("Formatted {l}: as {}.\n{}", fs.to_uppercase(), tail(&out, 12)))
         }
     }
@@ -204,7 +218,36 @@ fn set_label(_l: char, _label: &str) -> Result<String> {
     bail!("Only on Windows")
 }
 
-fn run_tool(program: &str, args: &[String], stdin_text: Option<&str>) -> Result<String> {
+/// Console tools write in the OEM code page, not UTF-8.
+#[cfg(windows)]
+fn decode_console(bytes: &[u8]) -> String {
+    if bytes.is_ascii() {
+        return String::from_utf8_lossy(bytes).to_string();
+    }
+    use windows_sys::Win32::Globalization::{MultiByteToWideChar, CP_OEMCP};
+    let len = bytes.len() as i32;
+    // SAFETY: the pointer and length describe `bytes`; the first call sizes
+    // the buffer the second call fills.
+    let n = unsafe { MultiByteToWideChar(CP_OEMCP, 0, bytes.as_ptr(), len, std::ptr::null_mut(), 0) };
+    if n <= 0 {
+        return String::from_utf8_lossy(bytes).to_string();
+    }
+    let mut wide = vec![0u16; n as usize];
+    let n = unsafe { MultiByteToWideChar(CP_OEMCP, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), n) };
+    if n <= 0 {
+        return String::from_utf8_lossy(bytes).to_string();
+    }
+    String::from_utf16_lossy(&wide[..n as usize])
+}
+
+#[cfg(not(windows))]
+fn decode_console(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).to_string()
+}
+
+/// Output and exit code; fails on a non-zero code except for chkdsk, whose
+/// codes the caller reads.
+fn run_tool(program: &str, args: &[String], stdin_text: Option<&str>) -> Result<(String, i32)> {
     let mut cmd = Command::new(program);
     cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
     cmd.stdin(if stdin_text.is_some() { Stdio::piped() } else { Stdio::null() });
@@ -219,16 +262,17 @@ fn run_tool(program: &str, args: &[String], stdin_text: Option<&str>) -> Result<
         let _ = stdin.write_all(text.as_bytes());
     }
     let out = child.wait_with_output()?;
-    let mut text = String::from_utf8_lossy(&out.stdout).to_string();
-    let err = String::from_utf8_lossy(&out.stderr).to_string();
+    let mut text = decode_console(&out.stdout);
+    let err = decode_console(&out.stderr);
     if !err.trim().is_empty() {
         text.push('\n');
         text.push_str(&err);
     }
+    let code = out.status.code().unwrap_or(-1);
     if !out.status.success() && program != "chkdsk" {
-        bail!("{program} failed (code {}):\n{}", out.status.code().unwrap_or(-1), tail(&text, 15));
+        bail!("{program} failed (code {code}):\n{}", tail(&text, 15));
     }
-    Ok(text)
+    Ok((text, code))
 }
 
 /// The last `n` non-empty lines, for a readable report.
@@ -276,7 +320,11 @@ mod tests {
         // A format needs the typed name (Q: does not exist here, so its
         // "name" is the letter).
         let e = guard(Some(&c), &op, Some("wrong")).unwrap_err().to_string();
-        assert!(e.contains("Type the drive's name"), "{e}");
+        assert!(e.contains("Type FORMAT") || e.contains("Type the drive's name"), "{e}");
+        // No label: the word FORMAT confirms; the bare letter no longer does.
+        if guard(Some(&c), &op, Some("Q")).is_ok() {
+            panic!("a bare letter must not confirm a format");
+        }
         let e = guard(Some(&c), &DriveOp::Format { letter: "Q".into(), fs: "hfs".into(), label: "x".into(), quick: true }, Some("Q")).unwrap_err().to_string();
         assert!(e.contains("NTFS, exFAT or FAT32"), "{e}");
     }

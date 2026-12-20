@@ -3,8 +3,10 @@ import { confirm } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { api, errorText, type ConflictPolicy, type DirEntry, type DirListing, CONFLICT_POLICIES } from "../api";
 import { formatBytes, formatCount, formatMtime } from "../format";
-import type { Store } from "../store";
+import { PauseButton, type Store } from "../store";
 import { Progress } from "../components/ui";
+
+const TRASH_DIR = ".vault-backup-trash";
 
 type Side = "left" | "right";
 
@@ -166,7 +168,7 @@ export default function Files({ store }: { store: Store }) {
   const remove = async (side: Side) => {
     const sel = selectedEntries(side);
     if (sel.length === 0) return;
-    const ok = await confirm(`Move ${sel.length === 1 ? `"${sel[0].name}"` : `${sel.length} items`} to the drive's trash folder? They stay there until you empty the trash from Drives & vaults.`, { title: "Move to trash", kind: "warning", okLabel: "Move to trash", cancelLabel: "Keep" });
+    const ok = await confirm(`Move ${sel.length === 1 ? `"${sel[0].name}"` : `${sel.length} items`} to the trash? On a registered drive the trash is listed under Drives & vaults until you empty it; on any other drive it is the ${TRASH_DIR} folder at the drive's root.`, { title: "Move to trash", kind: "warning", okLabel: "Move to trash", cancelLabel: "Keep" });
     if (!ok) return;
     try {
       const r = await api.deleteToTrash(sel.map((e) => e.path));
@@ -312,17 +314,4 @@ export default function Files({ store }: { store: Store }) {
       )}
     </div>
   );
-}
-
-export function PauseButton({ opId, store }: { opId: string; store: Store }) {
-  const [paused, setPaused] = useState(false);
-  const toggle = async () => {
-    try {
-      await api.pauseOp(opId, !paused);
-      setPaused(!paused);
-    } catch (e) {
-      store.toast(errorText(e), "error");
-    }
-  };
-  return <button className="btn btn-sm" onClick={toggle}>{paused ? "Resume" : "Pause"}</button>;
 }

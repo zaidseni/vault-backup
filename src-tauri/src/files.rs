@@ -40,6 +40,39 @@ pub fn drive_root(path: &Path) -> PathBuf {
     }
 }
 
+/// `child` is `ancestor` or inside it, compared without regard to case.
+pub fn starts_with_ci(child: &Path, ancestor: &Path) -> bool {
+    let a: Vec<String> = ancestor.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect();
+    let c: Vec<String> = child.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect();
+    !a.is_empty() && c.len() >= a.len() && c[..a.len()] == a[..]
+}
+
+/// Roots of the registered, connected locations (ignored ones excluded).
+pub fn registered_roots(conn: &rusqlite::Connection) -> Vec<PathBuf> {
+    let Ok(mut locs) = db::list_locations(conn) else { return Vec::new() };
+    let disks = locations::list_disks();
+    for l in locs.iter_mut() {
+        locations::resolve(l, &disks);
+    }
+    locs.iter().filter(|l| l.online && l.kind != crate::roles::IGNORED).map(|l| PathBuf::from(&l.root_path)).collect()
+}
+
+/// Where a file's trash lives: the deepest registered root that holds it,
+/// so the trash browser on Drives & vaults shows it; else the drive root.
+pub fn trash_root_for(path: &Path, roots: &[PathBuf]) -> PathBuf {
+    roots
+        .iter()
+        .filter(|r| starts_with_ci(path, r))
+        .max_by_key(|r| r.components().count())
+        .cloned()
+        .unwrap_or_else(|| drive_root(path))
+}
+
+/// `path` relative to `root`, by component count (the two may differ in case).
+fn rel_under(path: &Path, root: &Path) -> PathBuf {
+    path.components().skip(root.components().count()).collect()
+}
+
 fn checked(path: &str) -> Result<PathBuf> {
     let p = PathBuf::from(path.trim());
     if !p.is_absolute() {
@@ -152,17 +185,18 @@ fn same_file_case_change(a: &Path, b: &Path) -> bool {
 
 /// Move files and folders to the trash of their drive, keeping their
 /// relative path.
-pub fn delete_to_trash(paths: &[String]) -> Result<TrashReport> {
+pub fn delete_to_trash(paths: &[String], roots: &[PathBuf]) -> Result<TrashReport> {
     let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
     let mut report = TrashReport::default();
     for p in paths {
         let path = checked(p)?;
-        let root = drive_root(&path);
-        let Ok(rel) = path.strip_prefix(&root) else {
+        let root = trash_root_for(&path, roots);
+        if !starts_with_ci(&path, &root) {
             report.failed += 1;
             report.errors.push(format!("{}: outside its drive?", path.display()));
             continue;
-        };
+        }
+        let rel = rel_under(&path, &root);
         if rel.as_os_str().is_empty() || rel.components().any(|c| c.as_os_str() == TRASH_DIR) {
             report.failed += 1;
             report.errors.push(format!("{}: cannot trash a drive root or the trash itself", path.display()));
@@ -213,12 +247,14 @@ pub fn start_transfer(app: &AppHandle, t: Transfer) -> Result<String, String> {
         if !sp.exists() {
             return Err(format!("Not found: {}", sp.display()));
         }
-        if sp.is_dir() && dest.starts_with(&sp) {
+        if sp.is_dir() && starts_with_ci(&dest, &sp) {
             return Err(format!("Cannot {} a folder into itself ({})", if t.is_move { "move" } else { "copy" }, sp.display()));
         }
     }
     let key = format!("files:{}", uuid::Uuid::new_v4());
-    let flags = ops::register(app, &key)?;
+    let mut touched = t.sources.clone();
+    touched.push(t.dest_dir.clone());
+    let flags = ops::register_with(app, &key, touched)?;
     let app2 = app.clone();
     let key2 = key.clone();
     std::thread::spawn(move || {
@@ -254,6 +290,10 @@ pub fn start_transfer(app: &AppHandle, t: Transfer) -> Result<String, String> {
 fn run_transfer(app: &AppHandle, key: &str, t: &Transfer, opts: &EngineOptions, cancel: &AtomicBool, pause: &AtomicBool, prog: &mut JobProgress, errors: &mut Vec<String>) -> Result<()> {
     let dest = PathBuf::from(&t.dest_dir);
     let dest_root = drive_root(&dest);
+    // Replaced files go to the trash of the registered location that holds
+    // the destination (visible on Drives & vaults), else of the drive.
+    let roots = app.try_state::<AppState>().and_then(|s| s.db.conn().ok()).map(|c| registered_roots(&c)).unwrap_or_default();
+    let trash_root = trash_root_for(&dest, &roots);
     let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
     let mut last_emit = Instant::now();
     let emit = |prog: &JobProgress| {
@@ -269,6 +309,9 @@ fn run_transfer(app: &AppHandle, key: &str, t: &Transfer, opts: &EngineOptions, 
     }
     let mut items: Vec<Item> = Vec::new();
     let mut source_dirs: Vec<PathBuf> = Vec::new();
+    // Every folder of a selected folder is created at the destination, so
+    // empty ones survive a copy or a cross-drive move.
+    let mut dirs_to_make: Vec<PathBuf> = Vec::new();
     for s in &t.sources {
         if cancel.load(Ordering::Relaxed) {
             return Err(Cancelled.into());
@@ -277,7 +320,7 @@ fn run_transfer(app: &AppHandle, key: &str, t: &Transfer, opts: &EngineOptions, 
         let name = sp.file_name().ok_or_else(|| anyhow!("{} has no name", sp.display()))?;
         if sp.is_dir() {
             // Same drive and moving: one rename does it all.
-            if t.is_move && drive_root(&sp) == dest_root && !dest.join(name).exists() {
+            if t.is_move && same_file_case_change(&drive_root(&sp), &dest_root) && !dest.join(name).exists() {
                 match fs::rename(&sp, dest.join(name)) {
                     Ok(()) => {
                         prog.copied += 1;
@@ -288,10 +331,14 @@ fn run_transfer(app: &AppHandle, key: &str, t: &Transfer, opts: &EngineOptions, 
             }
             source_dirs.push(sp.clone());
             for e in WalkDir::new(&sp).follow_links(false).into_iter().filter_map(Result::ok) {
+                let rel = e.path().strip_prefix(&sp)?.to_path_buf();
+                if e.file_type().is_dir() {
+                    dirs_to_make.push(dest.join(name).join(&rel));
+                    continue;
+                }
                 if !e.file_type().is_file() {
                     continue;
                 }
-                let rel = e.path().strip_prefix(&sp)?.to_path_buf();
                 let md = e.metadata()?;
                 items.push(Item { src: e.path().to_path_buf(), dst: dest.join(name).join(rel), size: md.len() as i64, mtime: mtime_secs(&md) });
                 prog.files_total += 1;
@@ -309,6 +356,23 @@ fn run_transfer(app: &AppHandle, key: &str, t: &Transfer, opts: &EngineOptions, 
         }
     }
     emit(prog);
+    if !cancel.load(Ordering::Relaxed) {
+        for d in &dirs_to_make {
+            if d.exists() && !d.is_dir() {
+                if errors.len() < 2000 {
+                    errors.push(format!("{}: a file is in the way of this folder", d.display()));
+                }
+                prog.failed += 1;
+                continue;
+            }
+            if let Err(e) = fs::create_dir_all(d) {
+                if errors.len() < 2000 {
+                    errors.push(format!("{}: folder could not be created: {e}", d.display()));
+                }
+                prog.failed += 1;
+            }
+        }
+    }
 
     // Phase 2: decisions, then the copies.
     prog.phase = "copying".into();
@@ -336,15 +400,15 @@ fn run_transfer(app: &AppHandle, key: &str, t: &Transfer, opts: &EngineOptions, 
             }
             continue;
         }
-        // Moving onto itself (same path): nothing to do.
-        if it.src == it.dst {
+        // Onto itself (same path, whatever the case): nothing to do.
+        if same_file_case_change(&it.src, &it.dst) {
             prog.skipped += 1;
             prog.files_done += 1;
             prog.bytes_done += it.size;
             continue;
         }
         // Same drive and moving a single file: rename when the way is clear.
-        if t.is_move && drive_root(&it.src) == dest_root && !it.dst.exists() {
+        if t.is_move && same_file_case_change(&drive_root(&it.src), &dest_root) && !it.dst.exists() {
             if let Some(parent) = it.dst.parent() {
                 let _ = fs::create_dir_all(parent);
             }
@@ -399,7 +463,7 @@ fn run_transfer(app: &AppHandle, key: &str, t: &Transfer, opts: &EngineOptions, 
                     size: it.size,
                     mtime: it.mtime,
                     known_hash: None,
-                    on_existing: OnExisting::Trash { root: dest_root.clone(), stamp: stamp.clone() },
+                    on_existing: OnExisting::Trash { root: trash_root.clone(), stamp: stamp.clone() },
                 });
             }
             Resolution::Skip | Resolution::Conflict => {
@@ -461,7 +525,7 @@ fn run_transfer(app: &AppHandle, key: &str, t: &Transfer, opts: &EngineOptions, 
     });
     prog.bytes_done = base + moved.load(Ordering::Relaxed);
     if !denied.is_empty() {
-        app.denied(&DeniedFiles { op_id: key.to_string(), items: denied, is_move: t.is_move, verify: opts.verify, trash_root: dest_root.display().to_string() });
+        app.denied(&DeniedFiles { op_id: key.to_string(), items: denied, is_move: t.is_move, verify: opts.verify, trash_root: trash_root.display().to_string() });
     }
 
     // Phase 3: a move removes what was copied, then the emptied folders.
@@ -542,7 +606,18 @@ mod tests {
         assert!(make_dir(&dir.to_string_lossy(), "new folder").is_err());
         let renamed = rename(&dir.join("g.txt").to_string_lossy(), "h.txt").unwrap();
         assert!(Path::new(&renamed).exists());
-        let r = delete_to_trash(&[dir.join("a").to_string_lossy().to_string(), renamed.clone()]).unwrap();
+        // Inside a registered root the trash is that root's (where the
+        // trash browser looks), compared without regard to case.
+        let reg = dir.join("Reg");
+        fs::create_dir_all(&reg).unwrap();
+        fs::write(reg.join("x.txt"), b"x").unwrap();
+        let lower = PathBuf::from(reg.to_string_lossy().to_lowercase()).join("x.txt");
+        assert!(starts_with_ci(&lower, &reg) && !starts_with_ci(&reg, &lower));
+        assert_eq!(trash_root_for(&lower, &[reg.clone(), drive_root(&dir)]), reg);
+        let r = delete_to_trash(&[lower.to_string_lossy().to_string()], &[reg.clone()]).unwrap();
+        assert_eq!((r.purged, r.failed), (1, 0));
+        assert_eq!(crate::trash::list(&reg).unwrap().len(), 1, "trash lives under the registered root");
+        let r = delete_to_trash(&[dir.join("a").to_string_lossy().to_string(), renamed.clone()], &[]).unwrap();
         assert_eq!((r.purged, r.failed, r.bytes), (2, 0, 7));
         assert!(!dir.join("a").exists());
         assert!(!Path::new(&renamed).exists());

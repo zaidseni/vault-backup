@@ -66,6 +66,19 @@ struct Tagged {
     mtime: i64,
 }
 
+/// The destination as it is now against the catalog record the plan was
+/// made from. A file edited on the vault since (or one that appeared there)
+/// must not be replaced on the strength of a stale plan.
+fn destination_changed(live: Option<(i64, i64)>, known: Option<(i64, i64)>) -> Option<String> {
+    match (live, known) {
+        (Some((ls, lm)), Some((ks, km))) if ls != ks || (lm - km).abs() > engine::MTIME_TOLERANCE => Some(format!(
+            "the file on the vault changed since this was planned ({ls} bytes now, {ks} then); scan the drive and decide again"
+        )),
+        (Some(_), None) => Some("a file appeared at the destination since this was planned; scan the drive and decide again".to_string()),
+        _ => None,
+    }
+}
+
 /// Before a `delete` or `release` is carried out, make sure the copy that
 /// justifies it is really there. The planner records that copy's drive in
 /// `source_location_id` and its path in `source_rel`.
@@ -153,8 +166,12 @@ fn apply_inner(
                 None => Err(Waiting(a.source_name.clone().unwrap_or_else(|| "the source drive".into())).into()),
                 Some(src) => {
                     let sp = Path::new(&src.root_path).join(&a.source_rel);
+                    let dst = root.join(&a.target_rel);
+                    let live = fs::metadata(&dst).ok().map(|m| (m.len() as i64, mtime_secs(&m)));
+                    let recorded = db::get_file(&conn, &vault.id, &a.target_rel)?.map(|(s, m, _)| (s, m));
                     match fs::metadata(&sp) {
                         Err(e) => Err(anyhow!("source file unreadable: {e}")),
+                        Ok(_) if destination_changed(live, recorded).is_some() => Err(anyhow!("{}", destination_changed(live, recorded).unwrap_or_default())),
                         Ok(md) => {
                             let size = md.len() as i64;
                             let mtime = mtime_secs(&md);
@@ -309,6 +326,10 @@ mod tests {
         fs::create_dir_all(keeper.join("Pictures")).unwrap();
         fs::write(keeper.join("Pictures/dup.jpg"), b"dup").unwrap();
         fs::write(vault.join("Pictures/gone.jpg"), b"only copy").unwrap();
+        // Edited on the vault after the plan was made: must not be replaced.
+        fs::write(phone.join("Pictures/edited.jpg"), b"staged").unwrap();
+        fs::write(vault.join("Pictures/edited.jpg"), b"edited on the vault").unwrap();
+        db::upsert_file(&c, "vault", "Pictures/edited.jpg", 3, 1, None, "s").unwrap();
         db::insert_location(&c, &mk("vault", "vault", &vault)).unwrap();
         db::insert_location(&c, &mk("keeper", "vault", &keeper)).unwrap();
         db::insert_location(&c, &mk("phone", "device", &phone)).unwrap();
@@ -325,6 +346,7 @@ mod tests {
                 act("copy", "vault", "Pictures/new.jpg", "phone", 9),
                 dup,
                 gone,
+                act("replace", "vault", "Pictures/edited.jpg", "phone", 6),
                 act("copy", "vault", "Videos/far.mp4", "usb", 100),
             ],
         )
@@ -347,6 +369,10 @@ mod tests {
         let refused = status("Pictures/gone.jpg");
         assert_eq!(refused.status, "failed");
         assert!(refused.note.as_deref().unwrap_or("").contains("not there"), "{:?}", refused.note);
+        let edited = status("Pictures/edited.jpg");
+        assert_eq!(edited.status, "failed");
+        assert!(edited.note.as_deref().unwrap_or("").contains("changed since"), "{:?}", edited.note);
+        assert_eq!(fs::read(vault.join("Pictures/edited.jpg")).unwrap(), b"edited on the vault");
         // The batch the planner made is never auto-purged.
         let batches = crate::trash::list(&vault).unwrap();
         assert!(!batches.is_empty());
@@ -361,10 +387,14 @@ mod tests {
         assert!(hits[0].hash.is_some());
         let sessions = db::list_sessions(&c, 5).unwrap();
         assert_eq!(sessions.len(), 1);
-        assert_eq!((sessions[0].copied, sessions[0].erased, sessions[0].waiting, sessions[0].failed), (1, 1, 1, 1));
+        assert_eq!((sessions[0].copied, sessions[0].erased, sessions[0].waiting, sessions[0].failed), (1, 1, 1, 2));
 
         // A conflict approved by hand replaces the newer vault copy, which goes to the trash.
         fs::write(vault.join("Pictures/new.jpg"), b"edited on the vault").unwrap();
+        // The scan has seen the edit: the catalog matches the disk, so the
+        // approved conflict goes ahead (an unseen edit would be refused).
+        let md = fs::metadata(vault.join("Pictures/new.jpg")).unwrap();
+        db::upsert_file(&c, "vault", "Pictures/new.jpg", md.len() as i64, mtime_secs(&md), None, "s").unwrap();
         db::replace_pending_actions(&c, &[act("conflict", "vault", "Pictures/new.jpg", "phone", 9)]).unwrap();
         assert_eq!(db::set_actions_status_for_vault(&c, "vault", "pending", "approved").unwrap(), 0, "approve-all never approves a conflict");
         let ids: Vec<i64> = db::list_actions(&c, Some("pending"), None, 10).unwrap().iter().map(|a| a.id).collect();

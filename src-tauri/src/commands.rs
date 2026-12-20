@@ -61,34 +61,38 @@ pub fn standard_folders() -> Vec<String> {
 }
 
 #[tauri::command]
-pub fn list_locations(state: State<AppState>) -> CmdResult<Vec<Location>> {
-    let conn = state.db.conn().map_err(err)?;
-    let disks = locations::list_disks();
-    let mut locs = db::list_locations(&conn).map_err(err)?;
-    for loc in locs.iter_mut() {
-        locations::resolve(loc, &disks);
-        if loc.online {
-            db::update_location_meta(&conn, loc).map_err(err)?;
+pub async fn list_locations(state: State<'_, AppState>) -> CmdResult<Vec<Location>> {
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || -> CmdResult<Vec<Location>> {
+        let conn = db.conn().map_err(err)?;
+        let disks = locations::list_disks();
+        let mut locs = db::list_locations(&conn).map_err(err)?;
+        for loc in locs.iter_mut() {
+            locations::resolve(loc, &disks);
+            if loc.online {
+                db::update_location_meta(&conn, loc).map_err(err)?;
+            }
+            let (count, bytes, last) = db::location_stats(&conn, &loc.id).map_err(err)?;
+            loc.file_count = count;
+            loc.byte_count = bytes;
+            loc.last_scan = last;
         }
-        let (count, bytes, last) = db::location_stats(&conn, &loc.id).map_err(err)?;
-        loc.file_count = count;
-        loc.byte_count = bytes;
-        loc.last_scan = last;
-    }
-    Ok(locs)
+        Ok(locs)
+    })
+    .await
+    .map_err(err)?
 }
 
 /// Register a drive or folder. Vaults are used as chosen and get the
 /// standard folders at their root; devices and synced folders are tracked
 /// through a `to Backup` folder inside the chosen path, created on demand.
 #[tauri::command]
-pub fn add_location(
-    app: AppHandle,
-    state: State<AppState>,
-    name: String,
-    kind: String,
-    root_path: String,
-) -> CmdResult<Location> {
+pub async fn add_location(app: AppHandle, state: State<'_, AppState>, name: String, kind: String, root_path: String) -> CmdResult<Location> {
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || add_location_inner(&app, &db, name, kind, root_path)).await.map_err(err)?
+}
+
+fn add_location_inner(app: &AppHandle, db: &db::Db, name: String, kind: String, root_path: String) -> CmdResult<Location> {
     let chosen = Path::new(root_path.trim());
     if !chosen.is_dir() {
         return Err(format!("Folder does not exist: {}", chosen.display()));
@@ -103,7 +107,7 @@ pub fn add_location(
     }
     let root = layout::location_root_for(&kind, chosen);
     std::fs::create_dir_all(&root).map_err(|e| format!("Cannot create {}: {e}", root.display()))?;
-    let conn = state.db.conn().map_err(err)?;
+    let conn = db.conn().map_err(err)?;
     if let Some(existing) = locations::read_marker(&root) {
         if let Some(other) = db::get_location(&conn, &existing).map_err(err)? {
             return Err(format!("This folder is already registered as '{}'", other.name));
@@ -127,7 +131,7 @@ pub fn add_location(
     // The watcher will notice the new location on its next pass and run the
     // layout check plus the automatic scan; rebuild the plan right away so
     // the UI counts are current.
-    ops::rebuild_plan(&app);
+    ops::rebuild_plan(app);
     Ok(loc)
 }
 
@@ -251,14 +255,22 @@ pub fn rename_path(path: String, new_name: String) -> CmdResult<String> {
     crate::files::rename(&path, &new_name).map_err(err)
 }
 
+/// To the trash of the registered location that holds the file (shown on
+/// Drives & vaults), else of its drive.
 #[tauri::command]
-pub fn delete_to_trash(paths: Vec<String>) -> CmdResult<TrashReport> {
-    crate::files::delete_to_trash(&paths).map_err(err)
+pub async fn delete_to_trash(state: State<'_, AppState>, paths: Vec<String>) -> CmdResult<TrashReport> {
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let roots = db.conn().map(|c| crate::files::registered_roots(&c)).unwrap_or_default();
+        crate::files::delete_to_trash(&paths, &roots).map_err(err)
+    })
+    .await
+    .map_err(err)?
 }
 
 #[tauri::command]
-pub fn file_checksum(path: String) -> CmdResult<String> {
-    crate::files::checksum(&path).map_err(err)
+pub async fn file_checksum(path: String) -> CmdResult<String> {
+    tauri::async_runtime::spawn_blocking(move || crate::files::checksum(&path).map_err(err)).await.map_err(err)?
 }
 
 /// Copy or move a selection into a folder, as a background operation.
@@ -295,15 +307,26 @@ pub async fn retry_elevated(app: AppHandle, items: Vec<CopyItem>, is_move: bool,
     Ok(r)
 }
 
+fn drive_busy(app: &AppHandle, letter: &str) -> Option<String> {
+    ops::drive_in_use(app, letter).then(|| "A scan, copy or backup is using this drive right now: wait for it to finish, or stop it from Activity".to_string())
+}
+
 #[tauri::command]
-pub fn drive_info(state: State<AppState>, drive: String) -> CmdResult<DriveToolsInfo> {
+pub fn drive_info(app: AppHandle, state: State<AppState>, drive: String) -> CmdResult<DriveToolsInfo> {
     let conn = state.db.conn().map_err(err)?;
-    crate::drives::info(Some(&conn), &drive).map_err(err)
+    let mut info = crate::drives::info(Some(&conn), &drive).map_err(err)?;
+    if let Some(b) = drive_busy(&app, &info.letter) {
+        info.blockers.push(b);
+    }
+    Ok(info)
 }
 
 /// Run a drive tool as administrator after the guards; `typed` confirms a format.
 #[tauri::command]
-pub async fn drive_tool(state: State<'_, AppState>, op: crate::drives::DriveOp, typed: Option<String>) -> CmdResult<String> {
+pub async fn drive_tool(app: AppHandle, state: State<'_, AppState>, op: crate::drives::DriveOp, typed: Option<String>) -> CmdResult<String> {
+    if let Some(b) = drive_busy(&app, op.letter()) {
+        return Err(b);
+    }
     let conn = state.db.conn().map_err(err)?;
     tauri::async_runtime::spawn_blocking(move || crate::drives::run_as_admin(&conn, op, typed.as_deref())).await.map_err(err)?.map_err(err)
 }
@@ -320,35 +343,50 @@ fn online_root(conn: &rusqlite::Connection, id: &str) -> CmdResult<(Location, st
 }
 
 #[tauri::command]
-pub fn list_trash(state: State<AppState>, location_id: String) -> CmdResult<Vec<TrashBatch>> {
-    let conn = state.db.conn().map_err(err)?;
-    let (_, root) = online_root(&conn, &location_id)?;
-    trash::list(&root).map_err(err)
+pub async fn list_trash(state: State<'_, AppState>, location_id: String) -> CmdResult<Vec<TrashBatch>> {
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = db.conn().map_err(err)?;
+        let (_, root) = online_root(&conn, &location_id)?;
+        trash::list(&root).map_err(err)
+    })
+    .await
+    .map_err(err)?
 }
 
 /// Put a trash batch back in place, then rescan the drive so the catalog
 /// knows the files again.
 #[tauri::command]
-pub fn restore_trash(app: AppHandle, state: State<AppState>, location_id: String, base: String, stamp: String) -> CmdResult<TrashReport> {
-    let conn = state.db.conn().map_err(err)?;
-    let (loc, root) = online_root(&conn, &location_id)?;
-    if ops::is_running(&app, &format!("apply:{}", loc.id)) {
-        return Err("Wait for the running changes on this drive to finish first".to_string());
-    }
-    let report = trash::restore(&root, &base, &stamp).map_err(err)?;
-    drop(conn);
-    if report.restored > 0 {
-        let _ = ops::start_scan(&app, loc, false);
-    }
-    Ok(report)
+pub async fn restore_trash(app: AppHandle, state: State<'_, AppState>, location_id: String, base: String, stamp: String) -> CmdResult<TrashReport> {
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = db.conn().map_err(err)?;
+        let (loc, root) = online_root(&conn, &location_id)?;
+        if ops::is_running(&app, &format!("apply:{}", loc.id)) {
+            return Err("Wait for the running changes on this drive to finish first".to_string());
+        }
+        let report = trash::restore(&root, &base, &stamp).map_err(err)?;
+        drop(conn);
+        if report.restored > 0 {
+            let _ = ops::start_scan(&app, loc, false);
+        }
+        Ok(report)
+    })
+    .await
+    .map_err(err)?
 }
 
 /// Delete one batch (or, with no stamp, every batch) for good.
 #[tauri::command]
-pub fn purge_trash(state: State<AppState>, location_id: String, base: Option<String>, stamp: Option<String>) -> CmdResult<TrashReport> {
-    let conn = state.db.conn().map_err(err)?;
-    let (_, root) = online_root(&conn, &location_id)?;
-    trash::purge(&root, base.as_deref(), stamp.as_deref()).map_err(err)
+pub async fn purge_trash(state: State<'_, AppState>, location_id: String, base: Option<String>, stamp: Option<String>) -> CmdResult<TrashReport> {
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = db.conn().map_err(err)?;
+        let (_, root) = online_root(&conn, &location_id)?;
+        trash::purge(&root, base.as_deref(), stamp.as_deref()).map_err(err)
+    })
+    .await
+    .map_err(err)?
 }
 
 #[tauri::command]
@@ -358,18 +396,23 @@ pub fn role_history(state: State<AppState>, location_id: String) -> CmdResult<Ve
 }
 
 #[tauri::command]
-pub fn remove_location(app: AppHandle, state: State<AppState>, id: String) -> CmdResult<()> {
-    let conn = state.db.conn().map_err(err)?;
-    if let Some(loc) = db::get_location(&conn, &id).map_err(err)? {
-        let root = Path::new(&loc.root_path);
-        if locations::read_marker(root).as_deref() == Some(id.as_str()) {
-            let _ = std::fs::remove_file(root.join(locations::MARKER));
+pub async fn remove_location(app: AppHandle, state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = db.conn().map_err(err)?;
+        if let Some(loc) = db::get_location(&conn, &id).map_err(err)? {
+            let root = Path::new(&loc.root_path);
+            if locations::read_marker(root).as_deref() == Some(id.as_str()) {
+                let _ = std::fs::remove_file(root.join(locations::MARKER));
+            }
         }
-    }
-    db::delete_location(&conn, &id).map_err(err)?;
-    drop(conn);
-    ops::rebuild_plan(&app);
-    Ok(())
+        db::delete_location(&conn, &id).map_err(err)?;
+        drop(conn);
+        ops::rebuild_plan(&app);
+        Ok(())
+    })
+    .await
+    .map_err(err)?
 }
 
 #[tauri::command]
@@ -425,9 +468,17 @@ pub fn pause_op(app: AppHandle, op_id: String, paused: bool) -> CmdResult<()> {
 pub fn answer_conflict(state: State<AppState>, id: String, answer: ConflictAnswer) -> CmdResult<()> {
     let qs = state.questions.lock().map_err(err)?;
     match qs.get(&id) {
-        Some(tx) => tx.send(answer).map_err(|_| "the operation is no longer waiting".to_string()),
+        Some((tx, _)) => tx.send(answer).map_err(|_| "the operation is no longer waiting".to_string()),
         None => Err("this question was already answered".to_string()),
     }
+}
+
+/// Questions still waiting for an answer, for a window that was not
+/// listening when they were asked (opened from the tray, reloaded).
+#[tauri::command]
+pub fn pending_questions(state: State<AppState>) -> CmdResult<Vec<ConflictQuestion>> {
+    let qs = state.questions.lock().map_err(err)?;
+    Ok(qs.values().map(|(_, q)| q.clone()).collect())
 }
 
 /// Move a damaged catalog aside and start over. Refused while an operation
@@ -444,11 +495,16 @@ pub fn reset_catalog(app: AppHandle, state: State<AppState>) -> CmdResult<String
 }
 
 #[tauri::command]
-pub fn catalog_health(state: State<AppState>) -> CmdResult<String> {
-    state.db.health().map(|_| "ok".to_string()).map_err(|h| match h {
-        db::Health::Corrupt(d) => format!("damaged: {d}"),
-        db::Health::Unavailable(d) => format!("could not be checked: {d}"),
+pub async fn catalog_health(state: State<'_, AppState>) -> CmdResult<String> {
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        db.health().map(|_| "ok".to_string()).map_err(|h| match h {
+            db::Health::Corrupt(d) => format!("damaged: {d}"),
+            db::Health::Unavailable(d) => format!("could not be checked: {d}"),
+        })
     })
+    .await
+    .map_err(err)?
 }
 
 // ----------------------------------------------------------- maintenance
@@ -709,7 +765,7 @@ pub fn start_job(app: AppHandle, state: State<AppState>, job_id: String) -> CmdR
         .ok_or_else(|| "Job not found".to_string())?;
     let (src, dst) = resolve_pair(&conn, &job).map_err(err)?;
     let key = format!("job:{}", job.id);
-    let flags = ops::register(&app, &key)?;
+    let flags = ops::register_with(&app, &key, vec![src.root_path.clone(), dst.root_path.clone()])?;
     let run_id = match db::insert_run(&conn, &job.id, &db::now()) {
         Ok(id) => id,
         Err(e) => {

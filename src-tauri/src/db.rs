@@ -785,8 +785,17 @@ pub fn replace_pending_actions(c: &Connection, desired: &[NewAction]) -> Result<
         for a in desired {
             st.execute(params![a.kind, a.target_location_id, a.target_rel, a.source_location_id, a.source_rel, a.size, a.reason, ts, stamp])?;
         }
+        // A rejection is remembered as long as the file it concerns is in
+        // the catalog (the planner leaves rejected files out of its queries).
         c.execute(
-            "DELETE FROM actions WHERE seen_stamp <> ?1 AND status <> 'done'",
+            "DELETE FROM actions WHERE seen_stamp <> ?1 AND status NOT IN ('done', 'rejected')",
+            params![stamp],
+        )?;
+        c.execute(
+            "DELETE FROM actions WHERE status = 'rejected' AND seen_stamp <> ?1 AND NOT EXISTS (
+                SELECT 1 FROM files f WHERE
+                    (actions.kind IN ('delete', 'release') AND f.location_id = actions.target_location_id AND f.rel_path = actions.target_rel)
+                 OR (actions.kind NOT IN ('delete', 'release') AND f.location_id = actions.source_location_id AND f.rel_path = actions.source_rel))",
             params![stamp],
         )?;
         Ok(())

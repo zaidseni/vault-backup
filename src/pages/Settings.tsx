@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api, errorText, type Settings as SettingsData } from "../api";
+import { api, errorText, CONFLICT_POLICIES, type ConflictPolicy, type Settings as SettingsData } from "../api";
 import type { Store } from "../store";
 
 const SUNDAYS: { n: number; label: string }[] = [
@@ -91,6 +91,54 @@ export default function Settings({ store }: { store: Store }) {
         </div>
         {settings.recommend_weeks.length === 0 && <div className="callout warn">No backup day chosen: the app will not remind you. The Overview still shows what is waiting.</div>}
         {settings.last_recommended && <p className="small muted">Last reminder: {settings.last_recommended}</p>}
+      </div>
+
+      <div className="panel">
+        <h3 style={{ margin: 0 }}>Copying</h3>
+        <p className="small muted">Copies go through Windows' own copy routine; small files run several at a time, large files one at a time and without filling the system cache.</p>
+        <label className="field check">
+          <input type="checkbox" disabled={busy} checked={settings.verify_copies} onChange={(e) => save({ ...settings, verify_copies: e.target.checked })} />
+          <span>Verify every backup copy with a checksum (reads both sides again; catches bad cables and failing drives)</span>
+        </label>
+        <div className="form-grid">
+          <label className="field">
+            <span>Small files copied at the same time</span>
+            <select value={settings.copy_parallel} disabled={busy} onChange={(e) => save({ ...settings, copy_parallel: Number(e.target.value) })}>
+              {[1, 2, 3, 4, 6, 8, 12, 16].map((n) => <option key={n} value={n}>{n}{n === 1 ? " (one at a time)" : ""}</option>)}
+            </select>
+          </label>
+          <label className="field">
+            <span>Bypass the system cache for files over</span>
+            <select value={settings.unbuffered_over_mb} disabled={busy} onChange={(e) => save({ ...settings, unbuffered_over_mb: Number(e.target.value) })}>
+              {[64, 256, 512, 1024, 4096, 1048576].map((n) => <option key={n} value={n}>{n >= 1048576 ? "never" : n >= 1024 ? `${n / 1024} GB` : `${n} MB`}</option>)}
+            </select>
+          </label>
+          <label className="field span-2">
+            <span>When a manual copy finds the file already there</span>
+            <select value={settings.default_conflict} disabled={busy} onChange={(e) => save({ ...settings, default_conflict: e.target.value as ConflictPolicy })}>
+              {CONFLICT_POLICIES.map((p) => <option key={p.value} value={p.value}>{p.label}</option>)}
+            </select>
+            <span>{CONFLICT_POLICIES.find((p) => p.value === settings.default_conflict)?.help} Backups and Pending changes always show you a conflict instead.</span>
+          </label>
+        </div>
+      </div>
+
+      <div className="panel">
+        <h3 style={{ margin: 0 }}>Trash and scans</h3>
+        <div className="form-grid">
+          <label className="field">
+            <span>Delete trash batches for good after</span>
+            <select value={settings.trash_keep_days} disabled={busy} onChange={(e) => save({ ...settings, trash_keep_days: Number(e.target.value) })}>
+              <option value={0}>never (only by hand)</option>
+              {[7, 14, 30, 60, 90, 180, 365].map((n) => <option key={n} value={n}>{n} days</option>)}
+            </select>
+            <span>Checked each time a drive is connected. Erased and released files live in the drive's trash until then.</span>
+          </label>
+          <label className="field check">
+            <input type="checkbox" disabled={busy} checked={settings.pause_auto_scans} onChange={(e) => save({ ...settings, pause_auto_scans: e.target.checked })} />
+            <span>Pause automatic scans (drives are not scanned when connected or when their files change; scan by hand from Drives & vaults)</span>
+          </label>
+        </div>
       </div>
 
       <div className="panel">

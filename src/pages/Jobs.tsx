@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { confirm } from "@tauri-apps/plugin-dialog";
-import { api, errorText, type CompareResult, type DiffStatus, type Job, type JobInput, type JobMode, type Run } from "../api";
+import { api, errorText, type CompareResult, type DiffStatus, type Job, type JobInput, type JobMode, type Run, CONFLICT_POLICIES, type ConflictPolicy } from "../api";
 import { diffLabel, formatBytes, formatCount, formatDate, formatMtime, statusLabel, timeAgo } from "../format";
 import { locationById, type Store } from "../store";
 import { Empty, OnlineDot, Progress } from "../components/ui";
@@ -13,6 +13,7 @@ const EMPTY: JobInput = {
   dest_subpath: "",
   mode: "add",
   verify: true,
+  on_conflict: "newer_wins",
   excludes: [],
 };
 
@@ -36,6 +37,7 @@ export default function Jobs({ store }: { store: Store }) {
             dest_subpath: job.dest_subpath,
             mode: job.mode,
             verify: job.verify,
+            on_conflict: job.on_conflict,
             excludes: job.excludes,
           }
         : {
@@ -69,6 +71,17 @@ export default function Jobs({ store }: { store: Store }) {
   };
 
   const cancel = (job: Job) => api.cancelOp(`job:${job.id}`).catch((e) => store.toast(errorText(e), "error"));
+  const [paused, setPaused] = useState<Set<string>>(new Set());
+  const togglePause = async (job: Job) => {
+    const key = `job:${job.id}`;
+    const next = !paused.has(key);
+    try {
+      await api.pauseOp(key, next);
+      setPaused((p) => { const s = new Set(p); if (next) s.add(key); else s.delete(key); return s; });
+    } catch (e) {
+      store.toast(errorText(e), "error");
+    }
+  };
 
   const remove = async (job: Job) => {
     const ok = await confirm(`Delete the job "${job.name}"?\n\nFiles already backed up stay where they are.`, { title: "Delete job", kind: "warning" });
@@ -176,6 +189,13 @@ export default function Jobs({ store }: { store: Store }) {
               <span>Verify every copy with a checksum (slower, catches corrupted copies and bad cables)</span>
             </label>
             <label className="span-2">
+              <span>When a file is already at the destination</span>
+              <select value={editing.on_conflict} onChange={(e) => setEditing({ ...editing, on_conflict: e.target.value as ConflictPolicy })}>
+                {CONFLICT_POLICIES.map((p) => <option key={p.value} value={p.value}>{p.label}</option>)}
+              </select>
+              <div className="small muted">{CONFLICT_POLICIES.find((p) => p.value === editing.on_conflict)?.help} A replaced file goes to the destination's trash folder first.</div>
+            </label>
+            <label className="span-2">
               <span>Exclude (one per line, names or patterns like *.iso or Cache/)</span>
               <textarea
                 rows={3}
@@ -211,7 +231,10 @@ export default function Jobs({ store }: { store: Store }) {
                 {job.verify && <span className="badge badge-cloud">Verified</span>}
                 <span className="grow" />
                 {running ? (
-                  <button className="btn btn-sm btn-danger" onClick={() => cancel(job)}>Stop</button>
+                  <>
+                    <button className="btn btn-sm" onClick={() => togglePause(job)}>{paused.has(`job:${job.id}`) ? "Resume" : "Pause"}</button>
+                    <button className="btn btn-sm btn-danger" onClick={() => cancel(job)}>Stop</button>
+                  </>
                 ) : (
                   <button className="btn btn-sm btn-primary" disabled={!ready} title={ready ? "" : "Both drives must be connected"} onClick={() => run(job)}>Run now</button>
                 )}

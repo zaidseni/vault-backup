@@ -1,5 +1,6 @@
 import { useState } from "react";
-import { api, errorText, type DiskInfo, type Location, type LocationKind, type Recommendation } from "../api";
+import { api, errorText, type ConflictAnswer, type ConflictQuestion, type DeniedFiles, type DiskInfo, type Location, type LocationKind, type Recommendation } from "../api";
+import { formatMtime } from "../format";
 import { describeTarget } from "./Recommendation";
 import { formatBytes, formatCount } from "../format";
 import type { Store } from "../store";
@@ -10,7 +11,9 @@ export type Prompt =
   | { id: number; kind: "vault-plan"; locationId: string; name: string; role: LocationKind; pending: number; approved: number; bytes: number }
   | { id: number; kind: "notice"; title: string; text: string; tone: "info" | "warn" }
   | { id: number; kind: "catalog-corrupt"; text: string }
-  | { id: number; kind: "backup-day"; rec: Recommendation };
+  | { id: number; kind: "backup-day"; rec: Recommendation }
+  | { id: number; kind: "conflict"; q: ConflictQuestion }
+  | { id: number; kind: "denied"; d: DeniedFiles };
 
 type DistributiveOmit<T, K extends keyof never> = T extends unknown ? Omit<T, K> : never;
 /** A prompt before it is queued (the queue assigns the id). */
@@ -26,6 +29,8 @@ export default function Prompts({ prompts, dismiss, store }: { prompts: Prompt[]
         {current.kind === "scan-device" && <ScanDevice p={current} dismiss={dismiss} store={store} />}
         {current.kind === "vault-plan" && <VaultPlanPrompt p={current} dismiss={dismiss} store={store} />}
         {current.kind === "catalog-corrupt" && <CatalogCorrupt p={current} dismiss={dismiss} store={store} />}
+        {current.kind === "conflict" && <ConflictPrompt p={current} dismiss={dismiss} store={store} />}
+        {current.kind === "denied" && <DeniedPrompt p={current} dismiss={dismiss} store={store} />}
         {current.kind === "backup-day" && (
           <>
             <h3>Backup day</h3>
@@ -199,6 +204,89 @@ function CatalogCorrupt({ p, dismiss, store }: { p: Extract<Prompt, { kind: "cat
       <div className="row-end">
         <button className="btn btn-ghost" disabled={busy} onClick={() => dismiss(p.id)}>Later</button>
         <button className="btn btn-primary" disabled={busy} onClick={reset}>{busy ? "Resetting…" : "Reset catalog"}</button>
+      </div>
+    </>
+  );
+}
+
+function ConflictPrompt({ p, dismiss, store }: { p: Extract<Prompt, { kind: "conflict" }>; dismiss: (id: number) => void; store: Store }) {
+  const [all, setAll] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const q = p.q;
+  const answer = async (choice: ConflictAnswer["choice"]) => {
+    setBusy(true);
+    try {
+      await api.answerConflict(q.id, { choice, apply_to_all: all });
+      dismiss(p.id);
+    } catch (e) {
+      store.toast(errorText(e), "error");
+      dismiss(p.id);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <>
+      <h3>This file is already there</h3>
+      <p className="muted small" style={{ margin: 0 }}>{q.rel}</p>
+      <div className="conflict-sides">
+        <div>
+          <b>Incoming</b>
+          <div>{formatBytes(q.incoming.size)} · {formatMtime(q.incoming.mtime)}{!q.existing_newer && q.incoming.mtime > q.existing.mtime + 2 ? " · newer" : ""}</div>
+          <div className="path">{q.incoming.path}</div>
+        </div>
+        <div>
+          <b>Already there</b>
+          <div>{formatBytes(q.existing.size)} · {formatMtime(q.existing.mtime)}{q.existing_newer ? " · newer" : ""}</div>
+          <div className="path">{q.existing.path}</div>
+        </div>
+      </div>
+      <p className="small muted">A replaced file goes to the drive's trash folder first, so this can be undone. "Keep both" writes the incoming one as "name (2).ext".</p>
+      {q.remaining > 0 && (
+        <label className="check">
+          <input type="checkbox" checked={all} onChange={(e) => setAll(e.target.checked)} />
+          <span>Do the same for the remaining {formatCount(q.remaining)} file{q.remaining === 1 ? "" : "s"} that are already there</span>
+        </label>
+      )}
+      <div className="row-end">
+        <button className="btn btn-ghost" disabled={busy} onClick={() => answer("cancel")}>Stop the operation</button>
+        <button className="btn" disabled={busy} onClick={() => answer("skip")}>Skip</button>
+        <button className="btn" disabled={busy} onClick={() => answer("keep_both")}>Keep both</button>
+        <button className="btn btn-primary" disabled={busy} onClick={() => answer("replace")}>Replace</button>
+      </div>
+    </>
+  );
+}
+
+function DeniedPrompt({ p, dismiss, store }: { p: Extract<Prompt, { kind: "denied" }>; dismiss: (id: number) => void; store: Store }) {
+  const [busy, setBusy] = useState(false);
+  const d = p.d;
+  const n = d.items.length;
+  const retry = async () => {
+    setBusy(true);
+    try {
+      const r = await api.retryElevated(d);
+      store.toast(`As administrator: ${r.message}${r.errors.length ? ` · ${r.errors[0]}` : ""}`, r.ok ? "success" : "error");
+      dismiss(p.id);
+    } catch (e) {
+      store.toast(errorText(e), "error");
+      setBusy(false);
+    }
+  };
+  return (
+    <>
+      <h3>Windows refused {n === 1 ? "a file" : `${formatCount(n)} files`}</h3>
+      <p className="muted small">
+        {n === 1 ? "This file" : "These files"} could not be written with your normal rights ("Access is denied"). The rest of the operation went ahead.
+        Retrying as administrator runs just {n === 1 ? "this copy" : "these copies"} in a small helper with elevated rights; Windows shows one prompt.
+      </p>
+      <ul className="role-history small muted">
+        {d.items.slice(0, 6).map((i) => <li key={i.dst}>{i.dst}</li>)}
+        {n > 6 && <li>… and {formatCount(n - 6)} more</li>}
+      </ul>
+      <div className="row-end">
+        <button className="btn btn-ghost" disabled={busy} onClick={() => dismiss(p.id)}>Not now</button>
+        <button className="btn btn-primary" disabled={busy} onClick={retry}>{busy ? "Waiting for Windows…" : "Retry as administrator"}</button>
       </div>
     </>
   );

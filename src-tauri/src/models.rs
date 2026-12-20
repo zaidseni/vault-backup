@@ -58,6 +58,14 @@ pub struct JobInput {
     pub verify: bool,
     #[serde(default)]
     pub excludes: Vec<String>,
+    /// What to do when the destination already has the file: ask,
+    /// newer_wins (default), replace_all, skip_existing, keep_both.
+    #[serde(default = "default_conflict")]
+    pub on_conflict: String,
+}
+
+pub fn default_conflict() -> String {
+    "newer_wins".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -71,8 +79,45 @@ pub struct Job {
     pub mode: String,
     pub verify: bool,
     pub excludes: Vec<String>,
+    pub on_conflict: String,
     pub created_at: String,
     pub last_run: Option<Run>,
+}
+
+/// One side of a conflict, for the question put to the user.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileFacts {
+    pub path: String,
+    pub size: i64,
+    pub mtime: i64,
+}
+
+/// "This file is already there: replace, skip or keep both?"
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConflictQuestion {
+    pub id: String,
+    pub op_id: String,
+    pub rel: String,
+    pub incoming: FileFacts,
+    pub existing: FileFacts,
+    pub existing_newer: bool,
+    /// Files still to decide after this one.
+    pub remaining: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConflictAnswer {
+    /// replace | skip | keep_both | cancel
+    pub choice: String,
+    #[serde(default)]
+    pub apply_to_all: bool,
+}
+
+/// A running or paused operation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpState {
+    pub key: String,
+    pub paused: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -249,6 +294,15 @@ pub struct Settings {
     /// Which Sundays of the month are backup days (1-5).
     pub recommend_weeks: Vec<u8>,
     pub last_recommended: Option<String>,
+    /// Copy engine (docs/DESIGN-v3-draft.md §4.5).
+    pub verify_copies: bool,
+    pub copy_parallel: u32,
+    pub unbuffered_over_mb: u32,
+    /// Default conflict policy for manual copies and new jobs.
+    pub default_conflict: String,
+    /// Days a trash batch is kept before automatic purge; 0 = only by hand.
+    pub trash_keep_days: u32,
+    pub pause_auto_scans: bool,
 }
 
 /// A source drive that holds files waiting for a target.
@@ -282,6 +336,88 @@ pub struct Recommendation {
     pub backup_day: bool,
     pub next_backup_day: Option<String>,
     pub targets: Vec<RecommendedTarget>,
+}
+
+/// One exact copy pair, for the administrator worker.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CopyItem {
+    pub src: String,
+    pub dst: String,
+    pub size: i64,
+    pub mtime: i64,
+}
+
+/// Files an operation could not write because Windows refused access; the
+/// user may retry just these as administrator.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeniedFiles {
+    pub op_id: String,
+    pub items: Vec<CopyItem>,
+    pub is_move: bool,
+    pub verify: bool,
+    pub trash_root: String,
+}
+
+/// What the drive tools panel shows for one drive.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DriveToolsInfo {
+    pub letter: String,
+    pub root: String,
+    pub name: String,
+    pub label: String,
+    pub file_system: String,
+    pub total_bytes: i64,
+    pub free_bytes: i64,
+    pub removable: bool,
+    pub can_convert: bool,
+    /// Reasons the tools are refused; empty means allowed.
+    pub blockers: Vec<String>,
+}
+
+/// One row of the Files page.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirEntry {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub size: i64,
+    pub mtime: i64,
+    pub hidden: bool,
+    /// Set when the entry is a registered location (root listing).
+    pub location_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirListing {
+    pub path: String,
+    pub parent: Option<String>,
+    pub entries: Vec<DirEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FilesErrors {
+    pub op_id: String,
+    pub errors: Vec<String>,
+}
+
+/// One dated folder in a drive's trash.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrashBatch {
+    /// Folder (relative to the drive root) whose trash this is; "" at the root.
+    pub base: String,
+    pub stamp: String,
+    pub files: i64,
+    pub bytes: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TrashReport {
+    pub restored: i64,
+    pub skipped: i64,
+    pub purged: i64,
+    pub failed: i64,
+    pub bytes: i64,
+    pub errors: Vec<String>,
 }
 
 /// One backup session: approved changes applied on a connected drive.

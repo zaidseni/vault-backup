@@ -10,6 +10,8 @@ import Catalog from "./pages/Catalog";
 import Duplicates from "./pages/Duplicates";
 import Sessions from "./pages/Sessions";
 import Settings from "./pages/Settings";
+import Files from "./pages/Files";
+import Activity from "./pages/Activity";
 
 const NAV: { page: Page; label: string; icon: string }[] = [
   { page: "dashboard", label: "Overview", icon: "◫" },
@@ -18,6 +20,8 @@ const NAV: { page: Page; label: string; icon: string }[] = [
   { page: "catalog", label: "Catalog", icon: "⌕" },
   { page: "duplicates", label: "Duplicates", icon: "≡" },
   { page: "jobs", label: "Manual jobs", icon: "⇄" },
+  { page: "files", label: "Files", icon: "▤" },
+  { page: "activity", label: "Activity", icon: "◔" },
   { page: "sessions", label: "Sessions", icon: "☰" },
   { page: "settings", label: "Settings", icon: "⚙" },
 ];
@@ -30,6 +34,12 @@ export default function App() {
   const [scans, setScans] = useState<Record<string, ScanProgress>>({});
   const [runs, setRuns] = useState<Record<string, JobProgress>>({});
   const [applies, setApplies] = useState<Record<string, JobProgress>>({});
+  const [fileOps, setFileOps] = useState<Record<string, JobProgress>>({});
+  const [fileErrors, setFileErrors] = useState<Record<string, string[]>>({});
+  const dismissFileOp = useCallback((opId: string) => {
+    setFileOps((m) => { const n = { ...m }; delete n[opId]; return n; });
+    setFileErrors((m) => { const n = { ...m }; delete n[opId]; return n; });
+  }, []);
   const [plan, setPlan] = useState<PlanSummary | null>(null);
   const [focusVault, setFocusVault] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -52,7 +62,9 @@ export default function App() {
         (x.kind === "unknown-drive" && p.kind === "unknown-drive" && x.mount === p.mount) ||
         (x.kind === "scan-device" && p.kind === "scan-device" && x.location.id === p.location.id) ||
         (x.kind === "vault-plan" && p.kind === "vault-plan" && x.locationId === p.locationId) ||
-        (x.kind === "backup-day" && p.kind === "backup-day"),
+        (x.kind === "backup-day" && p.kind === "backup-day") ||
+        (x.kind === "conflict" && p.kind === "conflict" && x.q.id === p.q.id) ||
+        (x.kind === "denied" && p.kind === "denied" && x.d.op_id === p.d.op_id),
       );
       return dupe ? q : [...q, { ...p, id: ++nextId.current } as Prompt];
     });
@@ -196,6 +208,25 @@ export default function App() {
     void api.onRecommendation((r) => {
       pushPrompt({ kind: "backup-day", rec: r });
     }).then((u) => unlisteners.push(u));
+    void api.onFilesProgress((p) => {
+      setFileOps((m) => ({ ...m, [p.job_id]: p }));
+      if (p.done) {
+        const text = p.status === "done" ? `Copied ${p.copied} file${p.copied === 1 ? "" : "s"}` : p.status === "cancelled" ? "Copy stopped" : p.status === "done_with_errors" ? `Copied ${p.copied}, ${p.failed} failed` : "Copy failed";
+        toast(text, p.status === "done" ? "success" : p.status === "cancelled" ? "info" : "error");
+      }
+    }).then((u) => unlisteners.push(u));
+    void api.onFilesErrors((e) => {
+      setFileErrors((m) => ({ ...m, [e.op_id]: e.errors }));
+    }).then((u) => unlisteners.push(u));
+    void api.onDeniedFiles((d) => {
+      pushPrompt({ kind: "denied", d });
+    }).then((u) => unlisteners.push(u));
+    void api.onConflictQuestion((q) => {
+      pushPrompt({ kind: "conflict", q });
+    }).then((u) => unlisteners.push(u));
+    void api.onConflictClosed((id) => {
+      setPrompts((list) => list.filter((p) => !(p.kind === "conflict" && p.q.id === id)));
+    }).then((u) => unlisteners.push(u));
     // The backend's reminder can fire before this window is listening
     // (startup, or the window hidden in the tray): ask once on load too.
     void api.recommendation().then((r) => {
@@ -207,11 +238,12 @@ export default function App() {
     return () => unlisteners.forEach((u) => u());
   }, [refresh, toast, pushPrompt, offerVaultReview]);
 
-  const store: Store = { locations, jobs, scans, runs, applies, plan, focusVault, setFocusVault, loading, refresh, refreshPlan, toast, go: setPage };
+  const store: Store = { locations, jobs, scans, runs, applies, fileOps, fileErrors, dismissFileOp, plan, focusVault, setFocusVault, loading, refresh, refreshPlan, toast, go: setPage };
   const busy =
     Object.values(scans).filter((s) => !s.done).length +
     Object.values(runs).filter((r) => !r.done).length +
-    Object.values(applies).filter((r) => !r.done).length;
+    Object.values(applies).filter((r) => !r.done).length +
+    Object.values(fileOps).filter((r) => !r.done).length;
   const waiting = plan ? plan.pending + plan.approved : 0;
 
   return (
@@ -231,6 +263,7 @@ export default function App() {
               {n.label}
               {n.page === "pending" && waiting > 0 && <span className="nav-badge">{waiting > 999 ? "999+" : waiting}</span>}
               {n.page === "jobs" && Object.values(runs).some((r) => !r.done) && <span className="nav-badge">●</span>}
+              {n.page === "activity" && busy > 0 && <span className="nav-badge">{busy}</span>}
             </button>
           ))}
         </nav>
@@ -246,6 +279,8 @@ export default function App() {
         {page === "catalog" && <Catalog store={store} />}
         {page === "duplicates" && <Duplicates store={store} />}
         {page === "sessions" && <Sessions store={store} />}
+        {page === "files" && <Files store={store} />}
+        {page === "activity" && <Activity store={store} />}
         {page === "settings" && <Settings store={store} />}
       </main>
       <Prompts prompts={prompts} dismiss={dismiss} store={store} />

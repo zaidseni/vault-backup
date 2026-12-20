@@ -41,6 +41,16 @@ export default function Pending({ store }: { store: Store }) {
     }
   };
   const unassigned = assignments.filter((a) => !a.location_id).length;
+  const [paused, setPaused] = useState<Set<string>>(new Set());
+  const togglePause = async (key: string) => {
+    const next = !paused.has(key);
+    try {
+      await api.pauseOp(key, next);
+      setPaused((p) => { const s = new Set(p); if (next) s.add(key); else s.delete(key); return s; });
+    } catch (e) {
+      store.toast(errorText(e), "error");
+    }
+  };
 
   useEffect(() => {
     if (store.focusVault) {
@@ -152,10 +162,13 @@ export default function Pending({ store }: { store: Store }) {
                   </div>
                 </div>
                 <div className="row">
-                  <button className="btn btn-sm" disabled={busy || !vault.pending} onClick={() => act(() => api.decideAll(vault.location_id, "approved"), "All proposals approved")}>Approve all</button>
+                  <button className="btn btn-sm" disabled={busy || !vault.pending} title="Conflicts (vault copy newer) are left for you to decide one by one" onClick={() => act(() => api.decideAll(vault.location_id, "approved"), "All proposals approved (conflicts left for you)")}>Approve all</button>
                   <button className="btn btn-sm btn-ghost" disabled={busy || !vault.pending} onClick={() => act(() => api.decideAll(vault.location_id, "rejected"), "All proposals rejected")}>Reject all</button>
                   {applying ? (
-                    <button className="btn btn-sm btn-danger" onClick={() => api.cancelOp(`apply:${vault.location_id}`)}>Stop</button>
+                    <>
+                      <button className="btn btn-sm" onClick={() => togglePause(`apply:${vault.location_id}`)}>{paused.has(`apply:${vault.location_id}`) ? "Resume" : "Pause"}</button>
+                      <button className="btn btn-sm btn-danger" onClick={() => api.cancelOp(`apply:${vault.location_id}`)}>Stop</button>
+                    </>
                   ) : (
                     <button className="btn btn-sm btn-primary" disabled={busy || !vault.online || !vault.approved} title={vault.online ? "" : "Connect the drive first"} onClick={() => act(() => api.applyActions(vault.location_id), `Applying changes on ${vault.name}…`)}>
                       Apply approved
@@ -216,7 +229,13 @@ export default function Pending({ store }: { store: Store }) {
                       {a.status === "done" && <div className="muted">{formatDate(a.updated_at)}</div>}
                     </td>
                     <td className="right nowrap">
-                      {a.status === "pending" && (
+                      {a.status === "pending" && a.kind === "conflict" && (
+                        <>
+                          <button className="btn btn-sm" disabled={busy} title="Leave the vault's newer copy as it is" onClick={() => act(() => api.setActionsStatus([a.id], "rejected"))}>Keep vault's</button>{" "}
+                          <button className="btn btn-sm btn-ghost danger" disabled={busy} title="Replace the vault's copy with this one; the vault's copy goes to the trash first" onClick={() => act(() => api.setActionsStatus([a.id], "approved"))}>Replace anyway</button>
+                        </>
+                      )}
+                      {a.status === "pending" && a.kind !== "conflict" && (
                         <>
                           <button className="btn btn-sm" disabled={busy} onClick={() => act(() => api.setActionsStatus([a.id], "approved"))}>Approve</button>{" "}
                           <button className="btn btn-sm btn-ghost" disabled={busy} onClick={() => act(() => api.setActionsStatus([a.id], "rejected"))}>Reject</button>

@@ -4,6 +4,7 @@ use crate::models::*;
 use crate::{compare, db, layout, locations, ops, AppState};
 use crate::roles;
 use crate::schedule;
+use crate::trash;
 use anyhow::anyhow;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -231,6 +232,124 @@ pub fn recommendation(state: State<AppState>) -> CmdResult<Recommendation> {
     schedule::recommendation(&conn, &locs, schedule::today(), &settings.recommend_weeks).map_err(err)
 }
 
+// --------------------------------------------------------------------- files
+
+#[tauri::command]
+pub fn list_dir(state: State<AppState>, path: String) -> CmdResult<DirListing> {
+    let conn = state.db.conn().map_err(err)?;
+    crate::files::list_dir(&conn, &path).map_err(err)
+}
+
+#[tauri::command]
+pub fn make_dir(parent: String, name: String) -> CmdResult<String> {
+    crate::files::make_dir(&parent, &name).map_err(err)
+}
+
+#[tauri::command]
+pub fn rename_path(path: String, new_name: String) -> CmdResult<String> {
+    crate::files::rename(&path, &new_name).map_err(err)
+}
+
+#[tauri::command]
+pub fn delete_to_trash(paths: Vec<String>) -> CmdResult<TrashReport> {
+    crate::files::delete_to_trash(&paths).map_err(err)
+}
+
+#[tauri::command]
+pub fn file_checksum(path: String) -> CmdResult<String> {
+    crate::files::checksum(&path).map_err(err)
+}
+
+/// Copy or move a selection into a folder, as a background operation.
+#[tauri::command]
+pub fn start_transfer(app: AppHandle, state: State<AppState>, sources: Vec<String>, dest_dir: String, is_move: bool, policy: Option<String>) -> CmdResult<String> {
+    let policy = match policy {
+        Some(p) => crate::engine::Policy::parse(&p),
+        None => {
+            let conn = state.db.conn().map_err(err)?;
+            let s = schedule::settings(&conn).map_err(err)?;
+            if s.default_conflict == "ask" { crate::engine::Policy::Ask } else { crate::engine::Policy::parse(&s.default_conflict) }
+        }
+    };
+    crate::files::start_transfer(&app, crate::files::Transfer { sources, dest_dir, is_move, policy })
+}
+
+#[tauri::command]
+pub fn reveal_path(app: AppHandle, path: String) -> CmdResult<()> {
+    crate::files::reveal(&app, &path).map_err(err)
+}
+
+// --------------------------------------------------------------- administrator
+
+/// Retry files Windows refused, as administrator (one prompt). The touched
+/// locations are rescanned afterwards so the catalog follows.
+#[tauri::command]
+pub async fn retry_elevated(app: AppHandle, items: Vec<CopyItem>, is_move: bool, verify: bool, trash_root: String) -> CmdResult<crate::worker::WorkerResult> {
+    let touched: Vec<String> = items.iter().map(|i| i.dst.clone()).collect();
+    let job = crate::worker::WorkerJob::Copy { items, is_move, verify, trash_root };
+    let r = tauri::async_runtime::spawn_blocking(move || crate::worker::run_elevated(&job)).await.map_err(err)?.map_err(err)?;
+    if r.copied > 0 {
+        crate::files::rescan_paths(&app, &touched);
+    }
+    Ok(r)
+}
+
+#[tauri::command]
+pub fn drive_info(state: State<AppState>, drive: String) -> CmdResult<DriveToolsInfo> {
+    let conn = state.db.conn().map_err(err)?;
+    crate::drives::info(&conn, &drive).map_err(err)
+}
+
+/// Run a drive tool as administrator after the guards; `typed` confirms a format.
+#[tauri::command]
+pub async fn drive_tool(state: State<'_, AppState>, op: crate::drives::DriveOp, typed: Option<String>) -> CmdResult<String> {
+    let conn = state.db.conn().map_err(err)?;
+    tauri::async_runtime::spawn_blocking(move || crate::drives::run_as_admin(&conn, op, typed.as_deref())).await.map_err(err)?.map_err(err)
+}
+
+// --------------------------------------------------------------------- trash
+
+fn online_root(conn: &rusqlite::Connection, id: &str) -> CmdResult<(Location, std::path::PathBuf)> {
+    let loc = load_location(conn, id)?;
+    if !loc.online {
+        return Err(format!("'{}' is not connected", loc.name));
+    }
+    let root = std::path::PathBuf::from(&loc.root_path);
+    Ok((loc, root))
+}
+
+#[tauri::command]
+pub fn list_trash(state: State<AppState>, location_id: String) -> CmdResult<Vec<TrashBatch>> {
+    let conn = state.db.conn().map_err(err)?;
+    let (_, root) = online_root(&conn, &location_id)?;
+    trash::list(&root).map_err(err)
+}
+
+/// Put a trash batch back in place, then rescan the drive so the catalog
+/// knows the files again.
+#[tauri::command]
+pub fn restore_trash(app: AppHandle, state: State<AppState>, location_id: String, base: String, stamp: String) -> CmdResult<TrashReport> {
+    let conn = state.db.conn().map_err(err)?;
+    let (loc, root) = online_root(&conn, &location_id)?;
+    if ops::is_running(&app, &format!("apply:{}", loc.id)) {
+        return Err("Wait for the running changes on this drive to finish first".to_string());
+    }
+    let report = trash::restore(&root, &base, &stamp).map_err(err)?;
+    drop(conn);
+    if report.restored > 0 {
+        let _ = ops::start_scan(&app, loc, false);
+    }
+    Ok(report)
+}
+
+/// Delete one batch (or, with no stamp, every batch) for good.
+#[tauri::command]
+pub fn purge_trash(state: State<AppState>, location_id: String, base: Option<String>, stamp: Option<String>) -> CmdResult<TrashReport> {
+    let conn = state.db.conn().map_err(err)?;
+    let (_, root) = online_root(&conn, &location_id)?;
+    trash::purge(&root, base.as_deref(), stamp.as_deref()).map_err(err)
+}
+
 #[tauri::command]
 pub fn role_history(state: State<AppState>, location_id: String) -> CmdResult<Vec<RoleChange>> {
     let conn = state.db.conn().map_err(err)?;
@@ -287,6 +406,27 @@ pub fn cancel_op(app: AppHandle, op_id: String) -> CmdResult<()> {
 #[tauri::command]
 pub fn active_ops(app: AppHandle) -> CmdResult<Vec<String>> {
     Ok(ops::active(&app))
+}
+
+#[tauri::command]
+pub fn op_states(app: AppHandle) -> CmdResult<Vec<OpState>> {
+    Ok(ops::states(&app))
+}
+
+#[tauri::command]
+pub fn pause_op(app: AppHandle, op_id: String, paused: bool) -> CmdResult<()> {
+    ops::set_paused(&app, &op_id, paused);
+    Ok(())
+}
+
+/// The window's answer to a "file already exists" question.
+#[tauri::command]
+pub fn answer_conflict(state: State<AppState>, id: String, answer: ConflictAnswer) -> CmdResult<()> {
+    let qs = state.questions.lock().map_err(err)?;
+    match qs.get(&id) {
+        Some(tx) => tx.send(answer).map_err(|_| "the operation is no longer waiting".to_string()),
+        None => Err("this question was already answered".to_string()),
+    }
 }
 
 /// Move a damaged catalog aside and start over. Refused while an operation
@@ -417,7 +557,7 @@ pub fn start_job(app: AppHandle, state: State<AppState>, job_id: String) -> CmdR
         .ok_or_else(|| "Job not found".to_string())?;
     let (src, dst) = resolve_pair(&conn, &job).map_err(err)?;
     let key = format!("job:{}", job.id);
-    let cancel = ops::register(&app, &key)?;
+    let flags = ops::register(&app, &key)?;
     let run_id = match db::insert_run(&conn, &job.id, &db::now()) {
         Ok(id) => id,
         Err(e) => {
@@ -425,12 +565,14 @@ pub fn start_job(app: AppHandle, state: State<AppState>, job_id: String) -> CmdR
             return Err(err(e));
         }
     };
+    let mut opts = schedule::settings(&conn).map(|s| schedule::engine_options(&s)).unwrap_or_default();
+    opts.verify = job.verify;
     drop(conn);
     let db = state.db.clone();
     let app2 = app.clone();
     let key2 = key.clone();
     std::thread::spawn(move || {
-        crate::sync::run_job(&db, &app2, &job, &src, &dst, run_id, cancel);
+        crate::sync::run_job(&db, &app2, &job, &src, &dst, run_id, flags.cancel, flags.pause, &opts);
         ops::unregister(&app2, &key2);
         ops::rebuild_plan(&app2);
     });

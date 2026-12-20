@@ -21,6 +21,13 @@ pub trait Sink: Sync {
     fn scan(&self, p: &ScanProgress);
     fn job(&self, p: &JobProgress);
     fn apply(&self, p: &JobProgress);
+    /// Put a conflict to the user and wait for the answer. Headless sinks
+    /// skip the file.
+    fn ask_conflict(&self, _q: &ConflictQuestion, _cancel: &AtomicBool) -> ConflictAnswer {
+        ConflictAnswer { choice: "skip".into(), apply_to_all: true }
+    }
+    /// Files Windows refused to write; the app offers a retry as administrator.
+    fn denied(&self, _d: &DeniedFiles) {}
 }
 
 impl Sink for AppHandle {
@@ -32,6 +39,34 @@ impl Sink for AppHandle {
     }
     fn apply(&self, p: &JobProgress) {
         let _ = self.emit("apply-progress", p);
+    }
+    fn denied(&self, d: &DeniedFiles) {
+        let _ = self.emit("denied-files", d);
+    }
+    fn ask_conflict(&self, q: &ConflictQuestion, cancel: &AtomicBool) -> ConflictAnswer {
+        use tauri::Manager;
+        let (tx, rx) = std::sync::mpsc::channel::<ConflictAnswer>();
+        let state = self.state::<crate::AppState>();
+        if let Ok(mut qs) = state.questions.lock() {
+            qs.insert(q.id.clone(), tx);
+        }
+        let _ = self.emit("conflict-question", q);
+        let answer = loop {
+            match rx.recv_timeout(std::time::Duration::from_millis(200)) {
+                Ok(a) => break a,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if cancel.load(Ordering::Relaxed) {
+                        break ConflictAnswer { choice: "cancel".into(), apply_to_all: true };
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break ConflictAnswer { choice: "skip".into(), apply_to_all: false },
+            }
+        };
+        if let Ok(mut qs) = state.questions.lock() {
+            qs.remove(&q.id);
+        }
+        let _ = self.emit("conflict-closed", &q.id);
+        answer
     }
 }
 

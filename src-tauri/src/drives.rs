@@ -1,0 +1,276 @@
+//! Drive tools (docs/DESIGN-v3-draft.md §4.3): label, check, convert
+//! FAT32 to NTFS, format. Everything runs through the elevated worker so the
+//! user sees one administrator prompt per operation. Guards live here and
+//! are checked in the app before the prompt: the Windows drive and any
+//! registered vault, staging drive or cloud folder are refused until the
+//! location is retired or removed.
+
+use crate::db;
+use crate::models::*;
+use anyhow::{anyhow, bail, Result};
+use serde::{Deserialize, Serialize};
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum DriveOp {
+    Label { letter: String, label: String },
+    Check { letter: String, fix: bool },
+    Convert { letter: String },
+    Format { letter: String, fs: String, label: String, quick: bool },
+}
+
+impl DriveOp {
+    pub fn letter(&self) -> &str {
+        match self {
+            DriveOp::Label { letter, .. } | DriveOp::Check { letter, .. } | DriveOp::Convert { letter } | DriveOp::Format { letter, .. } => letter,
+        }
+    }
+    pub fn describe(&self) -> String {
+        match self {
+            DriveOp::Label { letter, label } => format!("rename {letter}: to \"{label}\""),
+            DriveOp::Check { letter, fix: false } => format!("check {letter}: for errors"),
+            DriveOp::Check { letter, fix: true } => format!("check {letter}: and repair errors"),
+            DriveOp::Convert { letter } => format!("convert {letter}: from FAT32 to NTFS"),
+            DriveOp::Format { letter, fs, quick, .. } => format!("{}format {letter}: as {fs}", if *quick { "quick " } else { "fully " }),
+        }
+    }
+}
+
+/// A single drive letter, upper case, without the colon.
+fn letter(s: &str) -> Result<char> {
+    let t = s.trim().trim_end_matches('\\').trim_end_matches(':').to_uppercase();
+    let mut chars = t.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) if c.is_ascii_alphabetic() => Ok(c),
+        _ => bail!("'{s}' is not a drive letter"),
+    }
+}
+
+fn system_letter() -> Option<char> {
+    std::env::var("SystemDrive").ok().and_then(|s| s.chars().next()).map(|c| c.to_ascii_uppercase())
+}
+
+/// Facts about a drive the tools panel shows: file system, label and what
+/// is allowed.
+pub fn info(conn: &rusqlite::Connection, drive: &str) -> Result<DriveToolsInfo> {
+    let l = letter(drive)?;
+    let root = format!("{l}:\\");
+    let (fs, label) = volume_facts(&root);
+    let disk = crate::locations::list_disks().into_iter().find(|d| d.mount_point.to_uppercase().starts_with(&format!("{l}:")));
+    let mut blockers = Vec::new();
+    if Some(l) == system_letter() {
+        blockers.push("This is the Windows drive".to_string());
+    }
+    if let Some(exe) = std::env::current_exe().ok().and_then(|p| p.to_str().map(|s| s.to_uppercase())) {
+        if exe.starts_with(&format!("{l}:")) && Some(l) != system_letter() {
+            blockers.push("Vault Backup is running from this drive".to_string());
+        }
+    }
+    for loc in db::list_locations(conn)? {
+        let kind = loc.kind.as_str();
+        if loc.root_path.to_uppercase().starts_with(&format!("{l}:")) && matches!(kind, "vault" | "staging" | "cloud" | "device") {
+            let role = match kind {
+                "vault" => "a vault",
+                "staging" => "the staging drive",
+                "cloud" => "a cloud folder",
+                _ => "a device",
+            };
+            blockers.push(format!("Registered as {role} \"{}\": retire or remove it first", loc.name));
+        }
+    }
+    Ok(DriveToolsInfo {
+        letter: l.to_string(),
+        root,
+        name: disk.as_ref().map(|d| d.name.clone()).unwrap_or_default(),
+        label,
+        file_system: fs.clone(),
+        total_bytes: disk.as_ref().map(|d| d.total_bytes as i64).unwrap_or(0),
+        free_bytes: disk.as_ref().map(|d| d.free_bytes as i64).unwrap_or(0),
+        removable: disk.as_ref().map(|d| d.removable).unwrap_or(false),
+        can_convert: fs.eq_ignore_ascii_case("FAT32") || fs.eq_ignore_ascii_case("FAT"),
+        blockers,
+    })
+}
+
+/// (file system, label) of a volume root, through GetVolumeInformationW.
+#[cfg(windows)]
+pub fn volume_facts(root: &str) -> (String, String) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationW;
+    let root_w: Vec<u16> = std::ffi::OsStr::new(root).encode_wide().chain(std::iter::once(0)).collect();
+    let mut name = [0u16; 261];
+    let mut fs = [0u16; 261];
+    let mut serial = 0u32;
+    let mut max_len = 0u32;
+    let mut flags = 0u32;
+    // SAFETY: every buffer is sized as declared and outlives the call.
+    let ok = unsafe { GetVolumeInformationW(root_w.as_ptr(), name.as_mut_ptr(), name.len() as u32, &mut serial, &mut max_len, &mut flags, fs.as_mut_ptr(), fs.len() as u32) };
+    if ok == 0 {
+        return (String::new(), String::new());
+    }
+    let s = |buf: &[u16]| String::from_utf16_lossy(&buf[..buf.iter().position(|&c| c == 0).unwrap_or(buf.len())]);
+    (s(&fs), s(&name))
+}
+
+#[cfg(not(windows))]
+pub fn volume_facts(_root: &str) -> (String, String) {
+    (String::new(), String::new())
+}
+
+/// Refuse what must never run, before any prompt. `typed` is what the user
+/// typed to confirm a format: the drive's label, or its letter when it has
+/// none.
+pub fn guard(conn: &rusqlite::Connection, op: &DriveOp, typed: Option<&str>) -> Result<DriveToolsInfo> {
+    let i = info(conn, op.letter())?;
+    if !i.blockers.is_empty() {
+        bail!("{}", i.blockers.join(". "));
+    }
+    if let DriveOp::Format { fs, .. } = op {
+        if !matches!(fs.to_uppercase().as_str(), "NTFS" | "EXFAT" | "FAT32") {
+            bail!("Format as NTFS, exFAT or FAT32");
+        }
+        if fs.eq_ignore_ascii_case("FAT32") && i.total_bytes > 32 * 1024 * 1024 * 1024 {
+            bail!("Windows formats FAT32 only up to 32 GB; use exFAT for a larger drive");
+        }
+        let expected = if i.label.is_empty() { i.letter.clone() } else { i.label.clone() };
+        if typed.map(|t| t.trim().eq_ignore_ascii_case(&expected)) != Some(true) {
+            bail!("Type the drive's name ({expected}) to confirm the format");
+        }
+    }
+    if let DriveOp::Convert { .. } = op {
+        if !i.can_convert {
+            bail!("Only FAT32 can be converted in place; {} cannot (back up, format as NTFS, copy back)", if i.file_system.is_empty() { "this drive".to_string() } else { i.file_system.clone() });
+        }
+    }
+    Ok(i)
+}
+
+/// Do the operation in this process. Called by the elevated worker.
+pub fn run(op: &DriveOp) -> Result<String> {
+    let l = letter(op.letter())?;
+    match op {
+        DriveOp::Label { label, .. } => set_label(l, label),
+        DriveOp::Check { fix, .. } => {
+            let args = if *fix { vec![format!("{l}:"), "/f".into(), "/x".into()] } else { vec![format!("{l}:"), "/scan".into()] };
+            let out = run_tool("chkdsk", &args, None)?;
+            Ok(tail(&out, 25))
+        }
+        DriveOp::Convert { .. } => {
+            let (_, label) = volume_facts(&format!("{l}:\\"));
+            // convert asks for the current label when there is one, and may
+            // ask to force a dismount; answer both.
+            let answers = format!("{label}\r\nY\r\nY\r\n");
+            let out = run_tool("convert", &[format!("{l}:"), "/FS:NTFS".into(), "/X".into()], Some(&answers))?;
+            Ok(tail(&out, 25))
+        }
+        DriveOp::Format { fs, label, quick, .. } => {
+            let mut script = format!(
+                "$ErrorActionPreference='Stop'; Format-Volume -DriveLetter '{l}' -FileSystem {} -NewFileSystemLabel '{}' -Force -Confirm:$false",
+                fs.to_uppercase(),
+                label.replace('\'', "''")
+            );
+            if !*quick {
+                script.push_str(" -Full");
+            }
+            script.push_str(" | Format-List DriveLetter, FileSystemLabel, FileSystem, Size, SizeRemaining | Out-String");
+            let out = run_tool("powershell", &["-NoProfile".into(), "-NonInteractive".into(), "-Command".into(), script], None)?;
+            Ok(format!("Formatted {l}: as {}.\n{}", fs.to_uppercase(), tail(&out, 12)))
+        }
+    }
+}
+
+#[cfg(windows)]
+fn set_label(l: char, label: &str) -> Result<String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::SetVolumeLabelW;
+    let root: Vec<u16> = std::ffi::OsStr::new(&format!("{l}:\\")).encode_wide().chain(std::iter::once(0)).collect();
+    let name: Vec<u16> = std::ffi::OsStr::new(label.trim()).encode_wide().chain(std::iter::once(0)).collect();
+    // SAFETY: both strings are NUL-terminated and outlive the call.
+    let ok = unsafe { SetVolumeLabelW(root.as_ptr(), name.as_ptr()) };
+    if ok == 0 {
+        return Err(anyhow!("{}", std::io::Error::last_os_error()));
+    }
+    Ok(format!("{l}: is now called \"{}\"", label.trim()))
+}
+
+#[cfg(not(windows))]
+fn set_label(_l: char, _label: &str) -> Result<String> {
+    bail!("Only on Windows")
+}
+
+fn run_tool(program: &str, args: &[String], stdin_text: Option<&str>) -> Result<String> {
+    let mut cmd = Command::new(program);
+    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.stdin(if stdin_text.is_some() { Stdio::piped() } else { Stdio::null() });
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = cmd.spawn().map_err(|e| anyhow!("could not start {program}: {e}"))?;
+    if let (Some(text), Some(mut stdin)) = (stdin_text, child.stdin.take()) {
+        let _ = stdin.write_all(text.as_bytes());
+    }
+    let out = child.wait_with_output()?;
+    let mut text = String::from_utf8_lossy(&out.stdout).to_string();
+    let err = String::from_utf8_lossy(&out.stderr).to_string();
+    if !err.trim().is_empty() {
+        text.push('\n');
+        text.push_str(&err);
+    }
+    if !out.status.success() && program != "chkdsk" {
+        bail!("{program} failed (code {}):\n{}", out.status.code().unwrap_or(-1), tail(&text, 15));
+    }
+    Ok(text)
+}
+
+/// The last `n` non-empty lines, for a readable report.
+fn tail(text: &str, n: usize) -> String {
+    let lines: Vec<&str> = text.lines().map(str::trim_end).filter(|l| !l.trim().is_empty()).collect();
+    let start = lines.len().saturating_sub(n);
+    lines[start..].join("\n")
+}
+
+/// Run a drive tool as administrator, after the guards.
+pub fn run_as_admin(conn: &rusqlite::Connection, op: DriveOp, typed: Option<&str>) -> Result<String> {
+    guard(conn, &op, typed)?;
+    let r = crate::worker::run_elevated(&crate::worker::WorkerJob::Drive { op: op.clone() })?;
+    if r.ok {
+        Ok(r.message)
+    } else {
+        bail!("Could not {}: {}", op.describe(), r.message)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn letters_guards_and_tail() {
+        assert_eq!(letter("e:\\").unwrap(), 'E');
+        assert_eq!(letter("E").unwrap(), 'E');
+        assert!(letter("E:\\Pictures").is_err());
+        assert_eq!(tail("a\n\nb\nc\n", 2), "b\nc");
+        let op = DriveOp::Format { letter: "Q".into(), fs: "ntfs".into(), label: "x".into(), quick: true };
+        assert_eq!(op.describe(), "quick format Q: as ntfs");
+        let dir = std::env::temp_dir().join(format!("vault-backup-drives-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = db::Db::open(&dir).unwrap();
+        let c = db.conn().unwrap();
+        // The Windows drive is always refused.
+        if let Some(sys) = system_letter() {
+            let e = guard(&c, &DriveOp::Label { letter: sys.to_string(), label: "x".into() }, None).unwrap_err().to_string();
+            assert!(e.contains("Windows drive"), "{e}");
+        }
+        // A format needs the typed name (Q: does not exist here, so its
+        // "name" is the letter).
+        let e = guard(&c, &op, Some("wrong")).unwrap_err().to_string();
+        assert!(e.contains("Type the drive's name"), "{e}");
+        let e = guard(&c, &DriveOp::Format { letter: "Q".into(), fs: "hfs".into(), label: "x".into(), quick: true }, Some("Q")).unwrap_err().to_string();
+        assert!(e.contains("NTFS, exFAT or FAT32"), "{e}");
+    }
+}

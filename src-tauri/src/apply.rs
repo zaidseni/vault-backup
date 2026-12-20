@@ -1,15 +1,17 @@
 //! Carry out the approved changes for one target drive (a vault, the staging
 //! drive or the cloud folder) that is connected right now, as one session.
+//! Erasures and releases go first, then every copy runs through the engine
+//! (small files in parallel); a replaced file goes to the drive's trash.
 
 use crate::db::{self, Db};
+use crate::engine::{self, move_to_trash, CopyTask, EngineOptions, OnExisting};
 use crate::locations;
 use crate::models::*;
 use crate::scan::{mtime_secs, Cancelled, Sink};
-use crate::sync::{copy_file, move_to_trash};
 use anyhow::{anyhow, Result};
 use std::fs;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -24,7 +26,7 @@ impl std::error::Error for Waiting {}
 
 const EMIT_EVERY: Duration = Duration::from_millis(300);
 
-pub fn apply(db: &Db, app: &impl Sink, vault: &Location, cancel: Arc<AtomicBool>) {
+pub fn apply(db: &Db, app: &impl Sink, vault: &Location, cancel: Arc<AtomicBool>, pause: Arc<AtomicBool>, opts: &EngineOptions) {
     let mut prog = JobProgress {
         job_id: vault.id.clone(),
         phase: "applying".into(),
@@ -33,7 +35,7 @@ pub fn apply(db: &Db, app: &impl Sink, vault: &Location, cancel: Arc<AtomicBool>
     };
     let mut counts = Counts::default();
     let session = db.conn().and_then(|c| db::start_session(&c, &vault.id)).ok();
-    let result = apply_inner(db, app, vault, &cancel, &mut prog, &mut counts);
+    let result = apply_inner(db, app, vault, &cancel, &pause, opts, &mut prog, &mut counts);
     prog.done = true;
     prog.current.clear();
     prog.status = match result {
@@ -57,7 +59,24 @@ struct Counts {
     released: i64,
 }
 
-fn apply_inner(db: &Db, app: &impl Sink, vault: &Location, cancel: &AtomicBool, prog: &mut JobProgress, counts: &mut Counts) -> Result<()> {
+struct Tagged {
+    action: Action,
+    source_id: String,
+    size: i64,
+    mtime: i64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_inner(
+    db: &Db,
+    app: &impl Sink,
+    vault: &Location,
+    cancel: &AtomicBool,
+    pause: &AtomicBool,
+    opts: &EngineOptions,
+    prog: &mut JobProgress,
+    counts: &mut Counts,
+) -> Result<()> {
     let conn = db.conn()?;
     let actions = db::approved_actions_for(&conn, &vault.id)?;
     let disks = locations::list_disks();
@@ -71,56 +90,56 @@ fn apply_inner(db: &Db, app: &impl Sink, vault: &Location, cancel: &AtomicBool, 
     let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
     let seen = db::now();
     let mut last_emit = Instant::now();
+
+    // Pass 1: erasures and releases now; copies are checked and queued.
+    let mut tasks: Vec<CopyTask<Tagged>> = Vec::new();
     for a in actions {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
         prog.current = a.target_rel.clone();
-        let before = prog.bytes_done;
-        let outcome: Result<&'static str> = match a.kind.as_str() {
-            "delete" | "release" => {
+        let outcome: Result<Option<&'static str>> = match a.kind.as_str() {
+            "delete" | "release" => (|| {
                 move_to_trash(root, &a.target_rel, &stamp)?;
                 db::delete_file(&conn, &vault.id, &a.target_rel)?;
                 prog.deleted += 1;
                 if a.kind == "release" {
                     counts.released += 1;
-                    Ok("staged copy released to the staging drive's trash folder")
+                    Ok(Some("staged copy released to the staging drive's trash folder"))
                 } else {
                     counts.erased += 1;
-                    Ok("moved to the drive's trash folder")
+                    Ok(Some("moved to the drive's trash folder"))
                 }
-            }
-            "copy" | "replace" => {
-                match locs.iter().find(|l| l.id == a.source_location_id && l.online) {
-                    None => Err(Waiting(a.source_name.clone().unwrap_or_else(|| "the source drive".into())).into()),
-                    Some(src) => {
-                        let sp = Path::new(&src.root_path).join(&a.source_rel);
-                        let dp = root.join(&a.target_rel);
-                        (|| -> Result<&'static str> {
-                            let md = fs::metadata(&sp).map_err(|e| anyhow!("source file unreadable: {e}"))?;
-                            let mtime = mtime_secs(&md);
+            })(),
+            "copy" | "replace" | "conflict" => match locs.iter().find(|l| l.id == a.source_location_id && l.online) {
+                None => Err(Waiting(a.source_name.clone().unwrap_or_else(|| "the source drive".into())).into()),
+                Some(src) => {
+                    let sp = Path::new(&src.root_path).join(&a.source_rel);
+                    match fs::metadata(&sp) {
+                        Err(e) => Err(anyhow!("source file unreadable: {e}")),
+                        Ok(md) => {
                             let size = md.len() as i64;
-                            let hash = copy_file(&sp, &dp, mtime, true, cancel, |n| {
-                                prog.bytes_done += n;
-                                if last_emit.elapsed() > EMIT_EVERY {
-                                    app.apply(prog);
-                                    last_emit = Instant::now();
-                                }
-                            })?;
-                            db::upsert_file(&conn, &vault.id, &a.target_rel, size, mtime, hash.as_deref(), &seen)?;
-                            db::upsert_file(&conn, &src.id, &a.source_rel, size, mtime, hash.as_deref(), &seen)?;
-                            prog.copied += 1;
-                            if a.kind == "replace" { counts.replaced += 1 } else { counts.copied += 1 }
-                            Ok("copied and verified")
-                        })()
+                            let mtime = mtime_secs(&md);
+                            let known = db::file_hash(&conn, &src.id, &a.source_rel, size, mtime)?;
+                            tasks.push(CopyTask {
+                                src: sp,
+                                dst: root.join(&a.target_rel),
+                                size,
+                                mtime,
+                                known_hash: known,
+                                on_existing: OnExisting::Trash { root: root.to_path_buf(), stamp: stamp.clone() },
+                                tag: Tagged { source_id: src.id.clone(), size, mtime, action: a.clone() },
+                            });
+                            Ok(None) // decided when the copy finishes
+                        }
                     }
                 }
-            }
+            },
             other => Err(anyhow!("unknown change type '{other}'")),
         };
         match outcome {
-            Ok(note) => db::set_action_result(&conn, a.id, "done", Some(note))?,
-            Err(e) if e.is::<Cancelled>() => break,
+            Ok(None) => continue,
+            Ok(Some(note)) => db::set_action_result(&conn, a.id, "done", Some(note))?,
             Err(e) if e.is::<Waiting>() => {
                 prog.skipped += 1;
                 db::set_action_result(&conn, a.id, "approved", Some(&e.to_string()))?;
@@ -130,12 +149,70 @@ fn apply_inner(db: &Db, app: &impl Sink, vault: &Location, cancel: &AtomicBool, 
                 db::set_action_result(&conn, a.id, "failed", Some(&e.to_string()))?;
             }
         }
-        prog.bytes_done = before + a.size;
+        prog.bytes_done += a.size;
         prog.files_done += 1;
         if last_emit.elapsed() > EMIT_EVERY {
             app.apply(prog);
             last_emit = Instant::now();
         }
+    }
+
+    // Pass 2: the copies, through the engine.
+    let base_bytes = prog.bytes_done;
+    let moved = AtomicI64::new(0);
+    let mut db_error: Option<anyhow::Error> = None;
+    let mut denied: Vec<CopyItem> = Vec::new();
+    engine::run_copies(tasks, opts, cancel, pause, &moved, |event| {
+        if let Some(o) = event {
+            let a = &o.tag.action;
+            prog.current = a.target_rel.clone();
+            let result: Result<()> = match o.result {
+                Ok(c) => {
+                    let hash = c.hash.as_deref();
+                    db::upsert_file(&conn, &vault.id, &a.target_rel, o.tag.size, o.tag.mtime, hash, &seen)
+                        .and_then(|_| db::upsert_file(&conn, &o.tag.source_id, &a.source_rel, o.tag.size, o.tag.mtime, hash, &seen))
+                        .and_then(|_| {
+                            prog.copied += 1;
+                            if a.kind == "copy" && !c.replaced {
+                                counts.copied += 1;
+                            } else {
+                                counts.replaced += 1;
+                            }
+                            let note = match (c.hash.is_some(), c.replaced) {
+                                (true, true) => "copied and verified; the old copy went to the drive's trash folder",
+                                (true, false) => "copied and verified",
+                                (false, true) => "copied; the old copy went to the drive's trash folder",
+                                (false, false) => "copied",
+                            };
+                            db::set_action_result(&conn, a.id, "done", Some(note))
+                        })
+                }
+                Err(e) if e.is::<Cancelled>() => Ok(()),
+                Err(e) => {
+                    prog.failed += 1;
+                    if crate::worker::is_access_denied(&e) {
+                        denied.push(CopyItem { src: o.src.display().to_string(), dst: o.dst.display().to_string(), size: o.size, mtime: o.mtime });
+                    }
+                    db::set_action_result(&conn, a.id, "failed", Some(&e.to_string()))
+                }
+            };
+            if let Err(e) = result {
+                db_error.get_or_insert(e);
+            }
+            prog.files_done += 1;
+        }
+        prog.bytes_done = base_bytes + moved.load(Ordering::Relaxed);
+        if last_emit.elapsed() > EMIT_EVERY {
+            app.apply(prog);
+            last_emit = Instant::now();
+        }
+    });
+    if !denied.is_empty() {
+        app.denied(&DeniedFiles { op_id: format!("apply:{}", vault.id), items: denied, is_move: false, verify: opts.verify, trash_root: vault.root_path.clone() });
+    }
+    prog.bytes_done = base_bytes + moved.load(Ordering::Relaxed);
+    if let Some(e) = db_error {
+        return Err(e);
     }
     Ok(())
 }
@@ -145,57 +222,99 @@ mod tests {
     use super::*;
     use crate::scan::NoSink;
 
+    fn mk(id: &str, kind: &str, root: &Path) -> Location {
+        Location {
+            id: id.into(),
+            name: id.to_uppercase(),
+            kind: kind.into(),
+            root_path: root.to_string_lossy().into(),
+            created_at: db::now(),
+            ..Default::default()
+        }
+    }
+
+    fn act(kind: &str, target: &str, rel: &str, source: &str, size: i64) -> NewAction {
+        NewAction {
+            kind: kind.into(),
+            target_location_id: target.into(),
+            target_rel: rel.into(),
+            source_location_id: source.into(),
+            source_rel: rel.into(),
+            size,
+            reason: String::new(),
+        }
+    }
+
+    fn no_flags() -> (Arc<AtomicBool>, Arc<AtomicBool>) {
+        (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)))
+    }
+
     #[test]
     fn applies_copy_and_delete_and_waits_for_offline_sources() {
         let dir = std::env::temp_dir().join(format!("vault-backup-apply-{}", uuid::Uuid::new_v4()));
         let db = Db::open(&dir.join("data")).unwrap();
         let c = db.conn().unwrap();
-        let dev = dir.join("usb").join("to Backup");
         let vault = dir.join("vault");
-        fs::create_dir_all(dev.join("Pictures")).unwrap();
-        fs::create_dir_all(vault.join("Videos")).unwrap();
-        fs::write(dev.join("Pictures/new.jpg"), b"picture").unwrap();
-        fs::write(vault.join("Videos/dup.mp4"), b"dup").unwrap();
-        let mk = |id: &str, kind: &str, root: &Path| Location {
-            id: id.into(),
-            name: id.into(),
-            kind: kind.into(),
-            root_path: root.to_string_lossy().into(),
-            created_at: db::now(),
-            ..Default::default()
-        };
-        db::insert_location(&c, &mk("usb", "source", &dev)).unwrap();
+        let phone = dir.join("phone");
+        fs::create_dir_all(vault.join("Pictures")).unwrap();
+        fs::create_dir_all(phone.join("Pictures")).unwrap();
+        fs::write(phone.join("Pictures/new.jpg"), b"new photo").unwrap();
+        fs::write(vault.join("Pictures/dup.jpg"), b"dup").unwrap();
+        fs::write(phone.join("Documents.txt"), b"x").unwrap();
         db::insert_location(&c, &mk("vault", "vault", &vault)).unwrap();
-        db::insert_location(&c, &mk("ghost", "source", &dir.join("missing"))).unwrap();
-        db::upsert_file(&c, "vault", "Videos/dup.mp4", 3, 1, None, "s").unwrap();
-        let plan = vec![
-            NewAction { kind: "copy".into(), target_location_id: "vault".into(), target_rel: "Pictures/new.jpg".into(), source_location_id: "usb".into(), source_rel: "Pictures/new.jpg".into(), size: 7, reason: String::new() },
-            NewAction { kind: "delete".into(), target_location_id: "vault".into(), target_rel: "Videos/dup.mp4".into(), source_location_id: String::new(), source_rel: String::new(), size: 3, reason: String::new() },
-            NewAction { kind: "copy".into(), target_location_id: "vault".into(), target_rel: "Music/x.mp3".into(), source_location_id: "ghost".into(), source_rel: "Music/x.mp3".into(), size: 1, reason: String::new() },
-        ];
-        db::replace_pending_actions(&c, &plan).unwrap();
-        let ids: Vec<i64> = db::list_actions(&c, None, None, 10).unwrap().iter().map(|a| a.id).collect();
+        db::insert_location(&c, &mk("phone", "device", &phone)).unwrap();
+        db::insert_location(&c, &mk("usb", "device", &dir.join("missing"))).unwrap();
+        db::upsert_file(&c, "vault", "Pictures/dup.jpg", 3, 1, None, "s").unwrap();
+        db::replace_pending_actions(
+            &c,
+            &[
+                act("copy", "vault", "Pictures/new.jpg", "phone", 9),
+                act("delete", "vault", "Pictures/dup.jpg", "", 3),
+                act("copy", "vault", "Videos/far.mp4", "usb", 100),
+            ],
+        )
+        .unwrap();
+        let ids: Vec<i64> = db::list_actions(&c, Some("pending"), None, 10).unwrap().iter().map(|a| a.id).collect();
         db::set_actions_status(&c, &ids, "approved").unwrap();
-
         let mut v = mk("vault", "vault", &vault);
         v.online = true;
-        apply(&db, &NoSink, &v, Arc::new(AtomicBool::new(false)));
+        let (cancel, pause) = no_flags();
+        apply(&db, &NoSink, &v, cancel, pause, &EngineOptions::default());
 
-        assert_eq!(fs::read(vault.join("Pictures/new.jpg")).unwrap(), b"picture");
-        assert!(!vault.join("Videos/dup.mp4").exists());
-        assert!(vault.join(crate::locations::TRASH_DIR).is_dir());
-        let actions = db::list_actions(&c, None, None, 10).unwrap();
-        let status = |rel: &str| actions.iter().find(|a| a.target_rel == rel).unwrap().status.clone();
-        assert_eq!(status("Pictures/new.jpg"), "done");
-        assert_eq!(status("Videos/dup.mp4"), "done");
-        assert_eq!(status("Music/x.mp3"), "approved", "source offline: stays approved for later");
-        assert!(actions.iter().find(|a| a.target_rel == "Music/x.mp3").unwrap().note.as_deref().unwrap().contains("waiting"));
+        assert_eq!(fs::read(vault.join("Pictures/new.jpg")).unwrap(), b"new photo");
+        assert!(!vault.join("Pictures/dup.jpg").exists());
+        assert!(vault.join(crate::locations::TRASH_DIR).is_dir(), "deleted file went to the trash");
+        let actions = db::list_actions(&c, None, Some("vault"), 10).unwrap();
+        let status = |rel: &str| actions.iter().find(|a| a.target_rel == rel).unwrap().clone();
+        assert_eq!(status("Pictures/new.jpg").status, "done");
+        assert_eq!(status("Pictures/dup.jpg").status, "done");
+        let far = status("Videos/far.mp4");
+        assert_eq!(far.status, "approved", "offline source keeps the approval");
+        assert!(far.note.as_deref().unwrap_or("").contains("waiting for USB"));
         let hits = db::search_files(&c, "new.jpg", Some("vault"), 5).unwrap();
         assert_eq!(hits.len(), 1);
         assert!(hits[0].hash.is_some());
         let sessions = db::list_sessions(&c, 5).unwrap();
         assert_eq!(sessions.len(), 1);
         assert_eq!((sessions[0].copied, sessions[0].erased, sessions[0].waiting, sessions[0].status.as_str()), (1, 1, 1, "done"));
+
+        // A conflict approved by hand replaces the newer vault copy, which goes to the trash.
+        fs::write(vault.join("Pictures/new.jpg"), b"edited on the vault").unwrap();
+        db::replace_pending_actions(&c, &[act("conflict", "vault", "Pictures/new.jpg", "phone", 9)]).unwrap();
+        assert_eq!(db::set_actions_status_for_vault(&c, "vault", "pending", "approved").unwrap(), 0, "approve-all never approves a conflict");
+        let ids: Vec<i64> = db::list_actions(&c, Some("pending"), None, 10).unwrap().iter().map(|a| a.id).collect();
+        db::set_actions_status(&c, &ids, "approved").unwrap();
+        let (cancel, pause) = no_flags();
+        apply(&db, &NoSink, &v, cancel, pause, &EngineOptions::default());
+        assert_eq!(fs::read(vault.join("Pictures/new.jpg")).unwrap(), b"new photo");
+        let trashed: Vec<_> = walkdir::WalkDir::new(vault.join(crate::locations::TRASH_DIR))
+            .into_iter()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_type().is_file())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(trashed.contains(&"new.jpg".to_string()), "{trashed:?}");
+        assert_eq!(db::list_sessions(&c, 5).unwrap()[0].replaced, 1);
 
         // A release on the staging drive moves the staged copy to its trash.
         let stage = dir.join("stage");
@@ -208,7 +327,8 @@ mod tests {
         db::set_actions_status(&c, &ids, "approved").unwrap();
         let mut s = mk("stage", "staging", &stage);
         s.online = true;
-        apply(&db, &NoSink, &s, Arc::new(AtomicBool::new(false)));
+        let (cancel, pause) = no_flags();
+        apply(&db, &NoSink, &s, cancel, pause, &EngineOptions::default());
         assert!(!stage.join("Music/s.mp3").exists());
         assert!(stage.join(crate::locations::TRASH_DIR).is_dir());
         assert_eq!(db::location_stats(&c, "stage").unwrap().0, 0);

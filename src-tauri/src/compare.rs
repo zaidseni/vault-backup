@@ -154,6 +154,7 @@ mod tests {
             excludes: vec![],
             created_at: String::new(),
             last_run: None,
+            on_conflict: "newer_wins".into(),
         };
         let src = Location { id: "s".into(), root_path: s.to_string_lossy().into(), ..Default::default() };
         let dst = Location { id: "d".into(), root_path: d.to_string_lossy().into(), ..Default::default() };

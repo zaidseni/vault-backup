@@ -8,15 +8,38 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager};
 
-pub fn register(app: &AppHandle, key: &str) -> Result<Arc<AtomicBool>, String> {
+/// The two switches every operation watches.
+#[derive(Clone, Default)]
+pub struct OpFlags {
+    pub cancel: Arc<AtomicBool>,
+    pub pause: Arc<AtomicBool>,
+}
+
+pub fn register(app: &AppHandle, key: &str) -> Result<OpFlags, String> {
     let state = app.state::<AppState>();
     let mut ops = state.ops.lock().map_err(|e| e.to_string())?;
     if ops.contains_key(key) {
         return Err("This operation is already running".to_string());
     }
-    let cancel = Arc::new(AtomicBool::new(false));
-    ops.insert(key.to_string(), cancel.clone());
-    Ok(cancel)
+    let flags = OpFlags::default();
+    ops.insert(key.to_string(), flags.clone());
+    Ok(flags)
+}
+
+pub fn set_paused(app: &AppHandle, key: &str, paused: bool) {
+    if let Some(state) = app.try_state::<AppState>() {
+        if let Ok(ops) = state.ops.lock() {
+            if let Some(f) = ops.get(key) {
+                f.pause.store(paused, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+pub fn states(app: &AppHandle) -> Vec<OpState> {
+    app.try_state::<AppState>()
+        .and_then(|s| s.ops.lock().ok().map(|o| o.iter().map(|(k, f)| OpState { key: k.clone(), paused: f.pause.load(Ordering::Relaxed) }).collect()))
+        .unwrap_or_default()
 }
 
 pub fn unregister(app: &AppHandle, key: &str) {
@@ -36,8 +59,9 @@ pub fn is_running(app: &AppHandle, key: &str) -> bool {
 pub fn cancel(app: &AppHandle, key: &str) {
     if let Some(state) = app.try_state::<AppState>() {
         if let Ok(ops) = state.ops.lock() {
-            if let Some(c) = ops.get(key) {
-                c.store(true, Ordering::Relaxed);
+            if let Some(f) = ops.get(key) {
+                f.cancel.store(true, Ordering::Relaxed);
+                f.pause.store(false, Ordering::Relaxed);
             }
         }
     }
@@ -76,7 +100,7 @@ pub fn start_scan(app: &AppHandle, loc: Location, deep: bool) -> Result<String, 
         return Err(format!("'{}' is offline. Plug it in and try again.", loc.name));
     }
     let key = format!("scan:{}", loc.id);
-    let cancel = register(app, &key)?;
+    let cancel = register(app, &key)?.cancel;
     let app2 = app.clone();
     let key2 = key.clone();
     std::thread::spawn(move || {
@@ -93,12 +117,13 @@ pub fn start_apply(app: &AppHandle, vault: Location) -> Result<String, String> {
         return Err(format!("'{}' is offline. Plug it in and try again.", vault.name));
     }
     let key = format!("apply:{}", vault.id);
-    let cancel = register(app, &key)?;
+    let flags = register(app, &key)?;
     let app2 = app.clone();
     let key2 = key.clone();
     std::thread::spawn(move || {
         let db = app2.state::<AppState>().db.clone();
-        apply::apply(&db, &app2, &vault, cancel);
+        let opts = crate::schedule::engine_options_db(&db);
+        apply::apply(&db, &app2, &vault, flags.cancel, flags.pause, &opts);
         unregister(&app2, &key2);
         rebuild_plan(&app2);
     });
@@ -107,7 +132,7 @@ pub fn start_apply(app: &AppHandle, vault: Location) -> Result<String, String> {
 
 pub fn start_hash_candidates(app: &AppHandle) -> Result<String, String> {
     let key = "hash-candidates".to_string();
-    let cancel = register(app, &key)?;
+    let cancel = register(app, &key)?.cancel;
     let app2 = app.clone();
     let key2 = key.clone();
     std::thread::spawn(move || {
@@ -125,7 +150,7 @@ pub fn start_disconnect(app: &AppHandle, loc: Location) -> Result<String, String
         return Err(format!("'{}' is not connected.", loc.name));
     }
     let key = format!("disconnect:{}", loc.id);
-    let cancel = register(app, &key)?;
+    let cancel = register(app, &key)?.cancel;
     let app2 = app.clone();
     let key2 = key.clone();
     std::thread::spawn(move || {
@@ -166,6 +191,11 @@ pub fn start_disconnect(app: &AppHandle, loc: Location) -> Result<String, String
 pub fn on_attached(app: &AppHandle, loc: &Location) -> Option<LayoutReport> {
     let root = std::path::Path::new(&loc.root_path);
     crate::locations::refresh_marker(root, loc);
+    // Leftovers of a copy cut short (drive pulled, power lost).
+    let leftovers = crate::trash::clean_temp(root);
+    if leftovers > 0 {
+        eprintln!("{}: removed {leftovers} interrupted copies (.vbtmp)", loc.name);
+    }
     let report = match crate::roles::layout_for(&loc.kind, root) {
         Ok(r) => Some(r),
         Err(e) => {
@@ -173,8 +203,29 @@ pub fn on_attached(app: &AppHandle, loc: &Location) -> Option<LayoutReport> {
             None
         }
     };
+    let settings = app
+        .try_state::<AppState>()
+        .and_then(|s| s.db.conn().ok())
+        .and_then(|c| crate::schedule::settings(&c).ok());
+    if let Some(days) = settings.as_ref().map(|s| s.trash_keep_days).filter(|d| *d > 0) {
+        match crate::trash::purge_older_than(root, days) {
+            Ok(r) if r.purged > 0 => eprintln!("{}: purged {} files older than {days} days from the trash", loc.name, r.purged),
+            Ok(_) => {}
+            Err(e) => eprintln!("{}: trash purge failed: {e}", loc.name),
+        }
+    }
+    if settings.as_ref().is_some_and(|s| s.pause_auto_scans) {
+        return report;
+    }
     if let Some(deep) = crate::roles::auto_scan(&loc.kind) {
         let _ = start_scan(app, loc.clone(), deep);
     }
     report
+}
+
+pub fn auto_scans_paused(app: &AppHandle) -> bool {
+    app.try_state::<AppState>()
+        .and_then(|s| s.db.conn().ok())
+        .and_then(|c| crate::schedule::settings(&c).ok())
+        .is_some_and(|s| s.pause_auto_scans)
 }

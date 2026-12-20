@@ -65,6 +65,7 @@ export interface Job {
   mode: JobMode;
   verify: boolean;
   excludes: string[];
+  on_conflict: ConflictPolicy;
   created_at: string;
   last_run: Run | null;
 }
@@ -79,9 +80,46 @@ export interface JobInput {
   mode: JobMode;
   verify: boolean;
   excludes: string[];
+  on_conflict: ConflictPolicy;
 }
 
-export type ActionKind = "copy" | "replace" | "delete" | "release";
+/** What to do when the destination already has the file. */
+export type ConflictPolicy = "ask" | "newer_wins" | "replace_all" | "skip_existing" | "keep_both";
+export const CONFLICT_POLICIES: { value: ConflictPolicy; label: string; help: string }[] = [
+  { value: "ask", label: "Ask me", help: "A dialog for each file already there: replace, skip or keep both, with 'apply to all'." },
+  { value: "newer_wins", label: "Newer wins", help: "Replace an older copy, leave a newer one and report it (the backup rule)." },
+  { value: "replace_all", label: "Replace all", help: "Always replace what is there. The old file goes to the trash first." },
+  { value: "skip_existing", label: "Skip existing", help: "Never touch a file that is already there." },
+  { value: "keep_both", label: "Keep both", help: "Write the new one as 'name (2).ext'." },
+];
+
+export interface FileFacts {
+  path: string;
+  size: number;
+  mtime: number;
+}
+
+export interface ConflictQuestion {
+  id: string;
+  op_id: string;
+  rel: string;
+  incoming: FileFacts;
+  existing: FileFacts;
+  existing_newer: boolean;
+  remaining: number;
+}
+
+export interface ConflictAnswer {
+  choice: "replace" | "skip" | "keep_both" | "cancel";
+  apply_to_all: boolean;
+}
+
+export interface OpState {
+  key: string;
+  paused: boolean;
+}
+
+export type ActionKind = "copy" | "replace" | "delete" | "release" | "conflict";
 export type ActionStatus = "pending" | "approved" | "rejected" | "done" | "failed";
 
 export interface Action {
@@ -124,6 +162,12 @@ export interface Settings {
   notifications: boolean;
   recommend_weeks: number[];
   last_recommended: string | null;
+  verify_copies: boolean;
+  copy_parallel: number;
+  unbuffered_over_mb: number;
+  default_conflict: ConflictPolicy;
+  trash_keep_days: number;
+  pause_auto_scans: boolean;
 }
 
 export interface RecommendedSource {
@@ -151,6 +195,85 @@ export interface Recommendation {
   backup_day: boolean;
   next_backup_day: string | null;
   targets: RecommendedTarget[];
+}
+
+export interface CopyItem {
+  src: string;
+  dst: string;
+  size: number;
+  mtime: number;
+}
+
+export interface DeniedFiles {
+  op_id: string;
+  items: CopyItem[];
+  is_move: boolean;
+  verify: boolean;
+  trash_root: string;
+}
+
+export interface WorkerResult {
+  ok: boolean;
+  copied: number;
+  failed: number;
+  message: string;
+  errors: string[];
+}
+
+export interface DriveToolsInfo {
+  letter: string;
+  root: string;
+  name: string;
+  label: string;
+  file_system: string;
+  total_bytes: number;
+  free_bytes: number;
+  removable: boolean;
+  can_convert: boolean;
+  blockers: string[];
+}
+
+export type DriveOp =
+  | { op: "label"; letter: string; label: string }
+  | { op: "check"; letter: string; fix: boolean }
+  | { op: "convert"; letter: string }
+  | { op: "format"; letter: string; fs: "NTFS" | "exFAT" | "FAT32"; label: string; quick: boolean };
+
+export interface DirEntry {
+  name: string;
+  path: string;
+  is_dir: boolean;
+  size: number;
+  mtime: number;
+  hidden: boolean;
+  location_id: string | null;
+}
+
+export interface DirListing {
+  path: string;
+  parent: string | null;
+  entries: DirEntry[];
+}
+
+export interface FilesErrors {
+  op_id: string;
+  errors: string[];
+}
+
+export interface TrashBatch {
+  base: string;
+  stamp: string;
+  files: number;
+  bytes: number;
+}
+
+export interface TrashReport {
+  restored: number;
+  skipped: number;
+  purged: number;
+  failed: number;
+  bytes: number;
+  errors: string[];
 }
 
 export interface FolderVault {
@@ -257,7 +380,7 @@ export interface ScanProgress {
 export interface JobProgress {
   run_id: number;
   job_id: string;
-  phase: "scanning" | "copying" | "mirroring";
+  phase: "scanning" | "copying" | "mirroring" | "removing";
   files_done: number;
   files_total: number;
   bytes_done: number;
@@ -285,6 +408,9 @@ export const api = {
     invoke<string>("start_scan", { locationId, deep }),
   cancelOp: (opId: string) => invoke<void>("cancel_op", { opId }),
   activeOps: () => invoke<string[]>("active_ops"),
+  opStates: () => invoke<OpState[]>("op_states"),
+  pauseOp: (opId: string, paused: boolean) => invoke<void>("pause_op", { opId, paused }),
+  answerConflict: (id: string, answer: ConflictAnswer) => invoke<void>("answer_conflict", { id, answer }),
 
   listJobs: () => invoke<Job[]>("list_jobs"),
   saveJob: (job: JobInput) => invoke<Job>("save_job", { job }),
@@ -325,6 +451,22 @@ export const api = {
   getSettings: () => invoke<Settings>("get_settings"),
   setSettings: (settings: Settings) => invoke<Settings>("set_settings", { settings }),
   recommendation: () => invoke<Recommendation>("recommendation"),
+  listTrash: (locationId: string) => invoke<TrashBatch[]>("list_trash", { locationId }),
+  listDir: (path: string) => invoke<DirListing>("list_dir", { path }),
+  makeDir: (parent: string, name: string) => invoke<string>("make_dir", { parent, name }),
+  renamePath: (path: string, newName: string) => invoke<string>("rename_path", { path, newName }),
+  deleteToTrash: (paths: string[]) => invoke<TrashReport>("delete_to_trash", { paths }),
+  fileChecksum: (path: string) => invoke<string>("file_checksum", { path }),
+  startTransfer: (sources: string[], destDir: string, isMove: boolean, policy?: ConflictPolicy) =>
+    invoke<string>("start_transfer", { sources, destDir, isMove, policy: policy ?? null }),
+  revealPath: (path: string) => invoke<void>("reveal_path", { path }),
+  retryElevated: (d: DeniedFiles) => invoke<WorkerResult>("retry_elevated", { items: d.items, isMove: d.is_move, verify: d.verify, trashRoot: d.trash_root }),
+  driveInfo: (drive: string) => invoke<DriveToolsInfo>("drive_info", { drive }),
+  driveTool: (op: DriveOp, typed?: string) => invoke<string>("drive_tool", { op, typed: typed ?? null }),
+  restoreTrash: (locationId: string, base: string, stamp: string) =>
+    invoke<TrashReport>("restore_trash", { locationId, base, stamp }),
+  purgeTrash: (locationId: string, base?: string, stamp?: string) =>
+    invoke<TrashReport>("purge_trash", { locationId, base: base ?? null, stamp: stamp ?? null }),
 
   pickFolder: async (title?: string): Promise<string | null> => {
     const picked = await open({ directory: true, multiple: false, title });
@@ -339,6 +481,16 @@ export const api = {
     listen<JobProgress>("apply-progress", (e) => cb(e.payload)),
   onDriveEvent: (cb: (e: DriveEvent) => void): Promise<UnlistenFn> =>
     listen<DriveEvent>("drive-event", (e) => cb(e.payload)),
+  onDeniedFiles: (cb: (d: DeniedFiles) => void): Promise<UnlistenFn> =>
+    listen<DeniedFiles>("denied-files", (e) => cb(e.payload)),
+  onFilesProgress: (cb: (p: JobProgress) => void): Promise<UnlistenFn> =>
+    listen<JobProgress>("files-progress", (e) => cb(e.payload)),
+  onFilesErrors: (cb: (e: FilesErrors) => void): Promise<UnlistenFn> =>
+    listen<FilesErrors>("files-errors", (e) => cb(e.payload)),
+  onConflictQuestion: (cb: (q: ConflictQuestion) => void): Promise<UnlistenFn> =>
+    listen<ConflictQuestion>("conflict-question", (e) => cb(e.payload)),
+  onConflictClosed: (cb: (id: string) => void): Promise<UnlistenFn> =>
+    listen<string>("conflict-closed", (e) => cb(e.payload)),
   onRecommendation: (cb: (r: Recommendation) => void): Promise<UnlistenFn> =>
     listen<Recommendation>("recommendation", (e) => cb(e.payload)),
   onNavigate: (cb: (page: string) => void): Promise<UnlistenFn> =>

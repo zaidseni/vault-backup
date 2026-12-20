@@ -1,0 +1,544 @@
+//! The Files page (docs/DESIGN-v3-draft.md §4.4): browse any drive or
+//! folder, copy or move selections through the engine with the conflict
+//! policy, rename, make folders, and delete to the drive's trash. Copies
+//! into or out of a registered location end with a quick rescan so the
+//! catalog follows.
+
+use crate::db;
+use crate::engine::{self, CopyTask, EngineOptions, Existing, OnExisting, Policy, Resolution};
+use crate::locations::{self, TRASH_DIR};
+use crate::models::*;
+use crate::scan::{mtime_secs, Cancelled, Sink};
+use crate::{ops, schedule, AppState};
+use anyhow::{anyhow, bail, Result};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Emitter, Manager};
+use walkdir::WalkDir;
+
+const EMIT_EVERY: Duration = Duration::from_millis(300);
+
+/// The drive root of a path ("E:\" or "\\server\share\").
+pub fn drive_root(path: &Path) -> PathBuf {
+    let mut root = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::Prefix(p) => root.push(p.as_os_str()),
+            Component::RootDir => {
+                root.push(std::path::MAIN_SEPARATOR_STR);
+                break;
+            }
+            _ => break,
+        }
+    }
+    if root.as_os_str().is_empty() {
+        path.ancestors().last().map(|p| p.to_path_buf()).unwrap_or_default()
+    } else {
+        root
+    }
+}
+
+fn checked(path: &str) -> Result<PathBuf> {
+    let p = PathBuf::from(path.trim());
+    if !p.is_absolute() {
+        bail!("Only full paths are allowed (for example E:\\Pictures)");
+    }
+    Ok(p)
+}
+
+/// Contents of a folder; an empty path lists the drives and registered
+/// locations.
+pub fn list_dir(conn: &rusqlite::Connection, path: &str) -> Result<DirListing> {
+    if path.trim().is_empty() {
+        let mut entries = Vec::new();
+        for d in locations::list_disks() {
+            entries.push(DirEntry {
+                name: if d.name.is_empty() { d.mount_point.clone() } else { format!("{} ({})", d.name, d.mount_point.trim_end_matches('\\')) },
+                path: d.mount_point.clone(),
+                is_dir: true,
+                size: d.total_bytes as i64 - d.free_bytes as i64,
+                mtime: 0,
+                hidden: false,
+                location_id: None,
+            });
+        }
+        for l in db::list_locations(conn)? {
+            if !Path::new(&l.root_path).is_dir() {
+                continue;
+            }
+            let role = match l.kind.as_str() {
+                "vault" => "vault",
+                "staging" => "staging drive",
+                "cloud" => "cloud folder",
+                "device" => "device",
+                _ => "ignored",
+            };
+            entries.push(DirEntry { name: format!("{} · {role}", l.name), path: l.root_path.clone(), is_dir: true, size: 0, mtime: 0, hidden: false, location_id: Some(l.id.clone()) });
+        }
+        return Ok(DirListing { path: String::new(), parent: None, entries });
+    }
+    let dir = checked(path)?;
+    if !dir.is_dir() {
+        bail!("Folder not found: {}", dir.display());
+    }
+    let mut entries = Vec::new();
+    for e in fs::read_dir(&dir)?.flatten() {
+        let md = match e.metadata() {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        let name = e.file_name().to_string_lossy().to_string();
+        let hidden = name.starts_with('.') || is_hidden(&md);
+        entries.push(DirEntry {
+            name,
+            path: e.path().to_string_lossy().to_string(),
+            is_dir: md.is_dir(),
+            size: if md.is_dir() { 0 } else { md.len() as i64 },
+            mtime: mtime_secs(&md),
+            hidden,
+            location_id: None,
+        });
+    }
+    entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+    let parent = dir.parent().map(|p| p.to_string_lossy().to_string()).or(Some(String::new()));
+    Ok(DirListing { path: dir.to_string_lossy().to_string(), parent, entries })
+}
+
+#[cfg(windows)]
+fn is_hidden(md: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const HIDDEN: u32 = 0x2;
+    const SYSTEM: u32 = 0x4;
+    md.file_attributes() & (HIDDEN | SYSTEM) != 0
+}
+
+#[cfg(not(windows))]
+fn is_hidden(_md: &fs::Metadata) -> bool {
+    false
+}
+
+pub fn make_dir(parent: &str, name: &str) -> Result<String> {
+    let name = name.trim();
+    if name.is_empty() || name.contains(['/', '\\']) {
+        bail!("Give the folder a plain name");
+    }
+    let p = checked(parent)?.join(name);
+    if p.exists() {
+        bail!("Something called '{name}' is already there");
+    }
+    fs::create_dir(&p)?;
+    Ok(p.to_string_lossy().to_string())
+}
+
+pub fn rename(path: &str, new_name: &str) -> Result<String> {
+    let new_name = new_name.trim();
+    if new_name.is_empty() || new_name.contains(['/', '\\']) {
+        bail!("Give it a plain name");
+    }
+    let p = checked(path)?;
+    let target = p.with_file_name(new_name);
+    if target.exists() && !same_file_case_change(&p, &target) {
+        bail!("Something called '{new_name}' is already there");
+    }
+    fs::rename(&p, &target)?;
+    Ok(target.to_string_lossy().to_string())
+}
+
+fn same_file_case_change(a: &Path, b: &Path) -> bool {
+    a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+}
+
+/// Move files and folders to the trash of their drive, keeping their
+/// relative path.
+pub fn delete_to_trash(paths: &[String]) -> Result<TrashReport> {
+    let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
+    let mut report = TrashReport::default();
+    for p in paths {
+        let path = checked(p)?;
+        let root = drive_root(&path);
+        let Ok(rel) = path.strip_prefix(&root) else {
+            report.failed += 1;
+            report.errors.push(format!("{}: outside its drive?", path.display()));
+            continue;
+        };
+        if rel.as_os_str().is_empty() || rel.components().any(|c| c.as_os_str() == TRASH_DIR) {
+            report.failed += 1;
+            report.errors.push(format!("{}: cannot trash a drive root or the trash itself", path.display()));
+            continue;
+        }
+        let (files, bytes) = if path.is_dir() {
+            WalkDir::new(&path).into_iter().filter_map(Result::ok).filter(|e| e.file_type().is_file()).fold((0, 0), |(n, b), e| (n + 1, b + e.metadata().map(|m| m.len() as i64).unwrap_or(0)))
+        } else {
+            (1, fs::metadata(&path).map(|m| m.len() as i64).unwrap_or(0))
+        };
+        match engine::move_to_trash(&root, &rel.to_string_lossy().replace('\\', "/"), &stamp) {
+            Ok(()) => {
+                report.purged += files; // "purged" doubles as "moved" here
+                report.bytes += bytes;
+            }
+            Err(e) => {
+                report.failed += 1;
+                if report.errors.len() < 50 {
+                    report.errors.push(format!("{}: {e}", path.display()));
+                }
+            }
+        }
+    }
+    Ok(report)
+}
+
+pub fn checksum(path: &str) -> Result<String> {
+    engine::hash_path(&checked(path)?)
+}
+
+// ------------------------------------------------------------ copy / move
+
+pub struct Transfer {
+    pub sources: Vec<String>,
+    pub dest_dir: String,
+    pub is_move: bool,
+    pub policy: Policy,
+}
+
+/// Start a copy or move as a background operation. Returns the op key.
+pub fn start_transfer(app: &AppHandle, t: Transfer) -> Result<String, String> {
+    let dest = checked(&t.dest_dir).map_err(|e| e.to_string())?;
+    if !dest.is_dir() {
+        return Err(format!("Destination folder not found: {}", dest.display()));
+    }
+    for s in &t.sources {
+        let sp = checked(s).map_err(|e| e.to_string())?;
+        if !sp.exists() {
+            return Err(format!("Not found: {}", sp.display()));
+        }
+        if sp.is_dir() && dest.starts_with(&sp) {
+            return Err(format!("Cannot {} a folder into itself ({})", if t.is_move { "move" } else { "copy" }, sp.display()));
+        }
+    }
+    let key = format!("files:{}", uuid::Uuid::new_v4());
+    let flags = ops::register(app, &key)?;
+    let app2 = app.clone();
+    let key2 = key.clone();
+    std::thread::spawn(move || {
+        let state = app2.state::<AppState>();
+        let opts = schedule::engine_options_db(&state.db);
+        let mut prog = JobProgress { job_id: key2.clone(), phase: "scanning".into(), status: "running".into(), ..Default::default() };
+        let mut errors: Vec<String> = Vec::new();
+        let result = run_transfer(&app2, &key2, &t, &opts, &flags.cancel, &flags.pause, &mut prog, &mut errors);
+        prog.done = true;
+        prog.current.clear();
+        prog.status = match result {
+            Ok(()) if flags.cancel.load(Ordering::Relaxed) => "cancelled".into(),
+            Ok(()) if prog.failed > 0 => "done_with_errors".into(),
+            Ok(()) => "done".into(),
+            Err(e) if e.is::<Cancelled>() => "cancelled".into(),
+            Err(e) => {
+                errors.push(e.to_string());
+                "failed".into()
+            }
+        };
+        let _ = app2.emit("files-progress", &prog);
+        if !errors.is_empty() {
+            let _ = app2.emit("files-errors", &FilesErrors { op_id: key2.clone(), errors: errors.clone() });
+        }
+        ops::unregister(&app2, &key2);
+        // The catalog follows: registered locations touched by the transfer are rescanned.
+        rescan_touched(&app2, &t);
+    });
+    Ok(key)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_transfer(app: &AppHandle, key: &str, t: &Transfer, opts: &EngineOptions, cancel: &AtomicBool, pause: &AtomicBool, prog: &mut JobProgress, errors: &mut Vec<String>) -> Result<()> {
+    let dest = PathBuf::from(&t.dest_dir);
+    let dest_root = drive_root(&dest);
+    let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
+    let mut last_emit = Instant::now();
+    let emit = |prog: &JobProgress| {
+        let _ = app.emit("files-progress", prog);
+    };
+
+    // Phase 1: enumerate. A folder goes in whole, under its own name.
+    struct Item {
+        src: PathBuf,
+        dst: PathBuf,
+        size: i64,
+        mtime: i64,
+    }
+    let mut items: Vec<Item> = Vec::new();
+    let mut source_dirs: Vec<PathBuf> = Vec::new();
+    for s in &t.sources {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Cancelled.into());
+        }
+        let sp = PathBuf::from(s);
+        let name = sp.file_name().ok_or_else(|| anyhow!("{} has no name", sp.display()))?;
+        if sp.is_dir() {
+            // Same drive and moving: one rename does it all.
+            if t.is_move && drive_root(&sp) == dest_root && !dest.join(name).exists() {
+                match fs::rename(&sp, dest.join(name)) {
+                    Ok(()) => {
+                        prog.copied += 1;
+                        continue;
+                    }
+                    Err(_) => {} // fall through to copy + delete
+                }
+            }
+            source_dirs.push(sp.clone());
+            for e in WalkDir::new(&sp).follow_links(false).into_iter().filter_map(Result::ok) {
+                if !e.file_type().is_file() {
+                    continue;
+                }
+                let rel = e.path().strip_prefix(&sp)?.to_path_buf();
+                let md = e.metadata()?;
+                items.push(Item { src: e.path().to_path_buf(), dst: dest.join(name).join(rel), size: md.len() as i64, mtime: mtime_secs(&md) });
+                prog.files_total += 1;
+                prog.bytes_total += md.len() as i64;
+            }
+        } else {
+            let md = fs::metadata(&sp)?;
+            items.push(Item { src: sp.clone(), dst: dest.join(name), size: md.len() as i64, mtime: mtime_secs(&md) });
+            prog.files_total += 1;
+            prog.bytes_total += md.len() as i64;
+        }
+        if last_emit.elapsed() > EMIT_EVERY {
+            emit(prog);
+            last_emit = Instant::now();
+        }
+    }
+    emit(prog);
+
+    // Phase 2: decisions, then the copies.
+    prog.phase = "copying".into();
+    let mut sticky: Option<Resolution> = None;
+    let total = items.len();
+    struct Tag {
+        src: PathBuf,
+        rel: String,
+    }
+    let mut tasks: Vec<CopyTask<Tag>> = Vec::new();
+    for (i, it) in items.into_iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Cancelled.into());
+        }
+        let rel = it.dst.strip_prefix(&dest).map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| it.dst.display().to_string());
+        // Moving onto itself (same path): nothing to do.
+        if it.src == it.dst {
+            prog.skipped += 1;
+            prog.files_done += 1;
+            prog.bytes_done += it.size;
+            continue;
+        }
+        // Same drive and moving a single file: rename when the way is clear.
+        if t.is_move && drive_root(&it.src) == dest_root && !it.dst.exists() {
+            if let Some(parent) = it.dst.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            if fs::rename(&it.src, &it.dst).is_ok() {
+                prog.copied += 1;
+                prog.files_done += 1;
+                prog.bytes_done += it.size;
+                continue;
+            }
+        }
+        let dst_md = fs::metadata(&it.dst).ok();
+        let existing = engine::compare(it.size, it.mtime, dst_md.as_ref().map(|m| (m.len() as i64, mtime_secs(m))));
+        let mut res = engine::resolve(t.policy, existing);
+        if res == Resolution::Ask {
+            res = match sticky {
+                Some(r) => r,
+                None => {
+                    let md = dst_md.as_ref().expect("a conflict has a destination file");
+                    let q = ConflictQuestion {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        op_id: key.to_string(),
+                        rel: rel.clone(),
+                        incoming: FileFacts { path: it.src.display().to_string(), size: it.size, mtime: it.mtime },
+                        existing: FileFacts { path: it.dst.display().to_string(), size: md.len() as i64, mtime: mtime_secs(md) },
+                        existing_newer: existing == Existing::Newer,
+                        remaining: (total - i - 1) as i64,
+                    };
+                    let answer = app.ask_conflict(&q, cancel);
+                    let r = match answer.choice.as_str() {
+                        "replace" => Resolution::Replace,
+                        "keep_both" => Resolution::KeepBoth,
+                        "cancel" => {
+                            cancel.store(true, Ordering::Relaxed);
+                            return Err(Cancelled.into());
+                        }
+                        _ => Resolution::Skip,
+                    };
+                    if answer.apply_to_all {
+                        sticky = Some(r);
+                    }
+                    r
+                }
+            };
+        }
+        match res {
+            Resolution::Copy | Resolution::Replace | Resolution::KeepBoth => {
+                let dst = if res == Resolution::KeepBoth { engine::unique_name(&it.dst) } else { it.dst.clone() };
+                tasks.push(CopyTask {
+                    tag: Tag { src: it.src.clone(), rel },
+                    src: it.src,
+                    dst,
+                    size: it.size,
+                    mtime: it.mtime,
+                    known_hash: None,
+                    on_existing: OnExisting::Trash { root: dest_root.clone(), stamp: stamp.clone() },
+                });
+            }
+            Resolution::Skip | Resolution::Conflict => {
+                if res == Resolution::Conflict {
+                    prog.conflicts += 1;
+                    if errors.len() < 2000 {
+                        errors.push(format!("{rel}: the copy at the destination is newer and was left untouched"));
+                    }
+                } else {
+                    prog.skipped += 1;
+                }
+                prog.files_done += 1;
+                prog.bytes_done += it.size;
+            }
+            Resolution::Ask => unreachable!(),
+        }
+        if last_emit.elapsed() > EMIT_EVERY {
+            emit(prog);
+            last_emit = Instant::now();
+        }
+    }
+
+    let base = prog.bytes_done;
+    let moved = AtomicI64::new(0);
+    let mut moved_sources: Vec<PathBuf> = Vec::new();
+    let mut denied: Vec<CopyItem> = Vec::new();
+    engine::run_copies(tasks, opts, cancel, pause, &moved, |event| {
+        if let Some(o) = event {
+            prog.current = o.tag.rel.clone();
+            match o.result {
+                Ok(_) => {
+                    prog.copied += 1;
+                    if t.is_move {
+                        moved_sources.push(o.tag.src);
+                    }
+                }
+                Err(e) if e.is::<Cancelled>() => {}
+                Err(e) => {
+                    prog.failed += 1;
+                    if crate::worker::is_access_denied(&e) {
+                        denied.push(CopyItem { src: o.src.display().to_string(), dst: o.dst.display().to_string(), size: o.size, mtime: o.mtime });
+                    }
+                    if errors.len() < 2000 {
+                        errors.push(format!("{}: {e}", o.tag.rel));
+                    }
+                }
+            }
+            prog.files_done += 1;
+        }
+        prog.bytes_done = base + moved.load(Ordering::Relaxed);
+        if last_emit.elapsed() > EMIT_EVERY {
+            emit(prog);
+            last_emit = Instant::now();
+        }
+    });
+    prog.bytes_done = base + moved.load(Ordering::Relaxed);
+    if !denied.is_empty() {
+        app.denied(&DeniedFiles { op_id: key.to_string(), items: denied, is_move: t.is_move, verify: opts.verify, trash_root: dest_root.display().to_string() });
+    }
+
+    // Phase 3: a move removes what was copied, then the emptied folders.
+    if t.is_move && !cancel.load(Ordering::Relaxed) {
+        prog.phase = "removing".into();
+        for s in moved_sources {
+            if let Err(e) = fs::remove_file(&s) {
+                prog.failed += 1;
+                if errors.len() < 2000 {
+                    errors.push(format!("{}: copied, but the original could not be removed: {e}", s.display()));
+                }
+            }
+        }
+        for d in source_dirs {
+            let mut dirs: Vec<PathBuf> = WalkDir::new(&d).into_iter().filter_map(Result::ok).filter(|e| e.file_type().is_dir()).map(|e| e.into_path()).collect();
+            dirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+            for dir in dirs {
+                let _ = fs::remove_dir(&dir); // only when empty
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Quick-scan every registered location a transfer touched.
+fn rescan_touched(app: &AppHandle, t: &Transfer) {
+    let mut touched: Vec<String> = vec![t.dest_dir.clone()];
+    touched.extend(t.sources.iter().cloned());
+    rescan_paths(app, &touched);
+}
+
+/// Quick-scan every online registered location that holds one of `touched`.
+pub fn rescan_paths(app: &AppHandle, touched: &[String]) {
+    let Some(state) = app.try_state::<AppState>() else { return };
+    let Ok(conn) = state.db.conn() else { return };
+    let Ok(mut locs) = db::list_locations(&conn) else { return };
+    drop(conn);
+    let disks = locations::list_disks();
+    for l in locs.iter_mut() {
+        locations::resolve(l, &disks);
+        if !l.online || l.kind == crate::roles::IGNORED {
+            continue;
+        }
+        let root = Path::new(&l.root_path);
+        if touched.iter().any(|p| Path::new(p).starts_with(root)) {
+            let _ = ops::start_scan(app, l.clone(), false);
+        }
+    }
+}
+
+/// Reveal a path in Explorer.
+pub fn reveal(app: &AppHandle, path: &str) -> Result<()> {
+    use tauri_plugin_opener::OpenerExt;
+    let p = checked(path)?;
+    if p.is_dir() {
+        app.opener().open_path(p.to_string_lossy().to_string(), None::<&str>).map_err(|e| anyhow!(e.to_string()))
+    } else {
+        app.opener().reveal_item_in_dir(&p).map_err(|e| anyhow!(e.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drive_roots_and_trash_delete() {
+        assert_eq!(drive_root(Path::new("E:\\Pictures\\a.jpg")), PathBuf::from("E:\\"));
+        assert_eq!(drive_root(Path::new("\\\\nas\\share\\x\\y")), PathBuf::from("\\\\nas\\share\\"));
+        let dir = std::env::temp_dir().join(format!("vault-backup-files-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(dir.join("a/b")).unwrap();
+        fs::write(dir.join("a/b/f.txt"), b"hello").unwrap();
+        fs::write(dir.join("g.txt"), b"hi").unwrap();
+        let made = make_dir(&dir.to_string_lossy(), "new folder").unwrap();
+        assert!(Path::new(&made).is_dir());
+        assert!(make_dir(&dir.to_string_lossy(), "new folder").is_err());
+        let renamed = rename(&dir.join("g.txt").to_string_lossy(), "h.txt").unwrap();
+        assert!(Path::new(&renamed).exists());
+        let r = delete_to_trash(&[dir.join("a").to_string_lossy().to_string(), renamed.clone()]).unwrap();
+        assert_eq!((r.purged, r.failed, r.bytes), (2, 0, 7));
+        assert!(!dir.join("a").exists());
+        assert!(!Path::new(&renamed).exists());
+        let root = drive_root(&dir);
+        let rel = dir.strip_prefix(&root).unwrap();
+        let batches = crate::trash::list(&root).unwrap();
+        let mine: Vec<_> = batches.iter().filter(|b| b.base.is_empty()).collect();
+        assert!(!mine.is_empty());
+        // Put it back and clean up.
+        let newest = mine.iter().max_by_key(|b| b.stamp.clone()).unwrap();
+        let restored = crate::trash::restore(&root, "", &newest.stamp).unwrap();
+        assert!(restored.restored >= 2, "{restored:?}");
+        assert_eq!(fs::read(dir.join("a/b/f.txt")).unwrap(), b"hello");
+        let _ = rel;
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

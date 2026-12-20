@@ -1,9 +1,10 @@
 import { useEffect, useState } from "react";
 import { confirm } from "@tauri-apps/plugin-dialog";
-import { api, errorText, type DiskInfo, type Location, type LocationKind, type RoleChange } from "../api";
+import { api, errorText, type DiskInfo, type Location, type LocationKind, type RoleChange, type TrashBatch } from "../api";
 import { formatBytes, formatCount, formatDate, timeAgo } from "../format";
 import type { Store } from "../store";
 import { Empty, KindBadge, OnlineDot, Progress, ROLE_LABEL, roleLabel } from "../components/ui";
+import DriveTools from "../components/DriveTools";
 
 const KIND_HELP: Record<LocationKind, string> = {
   vault: "Final storage. The seven standard folders are created at its root, it gets a full scan whenever it is connected, and it only ever receives changes you approved.",
@@ -148,6 +149,48 @@ export default function Locations({ store }: { store: Store }) {
     }
   };
 
+  const [trash, setTrash] = useState<Record<string, TrashBatch[] | undefined>>({});
+
+  const loadTrash = async (l: Location) => {
+    try {
+      const rows = await api.listTrash(l.id);
+      setTrash((t) => ({ ...t, [l.id]: rows }));
+    } catch (e) {
+      store.toast(errorText(e), "error");
+    }
+  };
+  const toggleTrash = async (l: Location) => {
+    if (trash[l.id]) {
+      setTrash((t) => ({ ...t, [l.id]: undefined }));
+      return;
+    }
+    await loadTrash(l);
+  };
+  const restoreBatch = async (l: Location, b: TrashBatch) => {
+    try {
+      const r = await api.restoreTrash(l.id, b.base, b.stamp);
+      const parts = [`${formatCount(r.restored)} restored`];
+      if (r.skipped) parts.push(`${formatCount(r.skipped)} left in the trash (a file is back in their place)`);
+      if (r.failed) parts.push(`${formatCount(r.failed)} failed`);
+      store.toast(`${l.name}: ${parts.join(", ")}${r.restored ? "; rescanning" : ""}`, r.failed ? "error" : "success");
+      await loadTrash(l);
+    } catch (e) {
+      store.toast(errorText(e), "error");
+    }
+  };
+  const purgeBatch = async (l: Location, b: TrashBatch | null) => {
+    const what = b ? `the batch of ${formatDate(stampToIso(b.stamp))} (${formatCount(b.files)} files, ${formatBytes(b.bytes)})` : `everything in the trash of ${l.name}`;
+    const ok = await confirm(`Delete ${what} for good? This cannot be undone.`, { title: "Empty trash", kind: "warning", okLabel: "Delete for good", cancelLabel: "Keep" });
+    if (!ok) return;
+    try {
+      const r = await api.purgeTrash(l.id, b?.base, b?.stamp);
+      store.toast(`${l.name}: ${formatCount(r.purged)} files (${formatBytes(r.bytes)}) deleted for good${r.failed ? `, ${r.failed} failed` : ""}`, r.failed ? "error" : "success");
+      await loadTrash(l);
+    } catch (e) {
+      store.toast(errorText(e), "error");
+    }
+  };
+
   const toggleHistory = async (l: Location) => {
     if (history[l.id]) {
       setHistory((h) => ({ ...h, [l.id]: undefined }));
@@ -278,6 +321,24 @@ export default function Locations({ store }: { store: Store }) {
                       Scanning… {formatCount(live.files)} files, {formatBytes(live.bytes)} <span className="muted ellipsis">{live.current}</span>
                     </div>
                   )}
+                  {trash[l.id] && (
+                    <div className="subpanel">
+                      <div className="row-between">
+                        <b className="small">Trash on this drive</b>
+                        {trash[l.id]!.length > 0 && <button className="btn btn-sm btn-ghost danger" onClick={() => purgeBatch(l, null)}>Empty trash</button>}
+                      </div>
+                      {trash[l.id]!.length === 0 && <div className="small muted">Empty. Erased and released files land here, in a folder per batch, until you restore or delete them.</div>}
+                      {trash[l.id]!.map((b) => (
+                        <div key={`${b.base}/${b.stamp}`} className="row-between small">
+                          <span>{formatDate(stampToIso(b.stamp))}{b.base ? ` · in ${b.base}` : ""} · {formatCount(b.files)} files · {formatBytes(b.bytes)}</span>
+                          <span className="row">
+                            <button className="btn btn-sm" onClick={() => restoreBatch(l, b)}>Restore</button>
+                            <button className="btn btn-sm btn-ghost danger" onClick={() => purgeBatch(l, b)}>Delete for good</button>
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                   {history[l.id] && (
                     <ul className="role-history small muted">
                       {history[l.id]!.length === 0 && <li>Registered as {roleLabel(l.kind).toLowerCase()} on {formatDate(l.created_at)}; no role changes.</li>}
@@ -298,6 +359,9 @@ export default function Locations({ store }: { store: Store }) {
                     <button className="btn btn-sm" disabled={!l.online || !!store.scans[l.id] || !!(store.applies[l.id] && !store.applies[l.id].done)} title="Refresh its record, then eject it" onClick={() => disconnect(l)}>Safe disconnect</button>
                   )}
                   <button className="btn btn-sm btn-ghost" disabled={!l.online} onClick={() => checkFolders(l)}>Check folders</button>
+                  {l.kind !== "device" && (
+                    <button className="btn btn-sm btn-ghost" disabled={!l.online} title="Erased and released files wait here until you restore or delete them" onClick={() => toggleTrash(l)}>{trash[l.id] ? "Hide trash" : "Trash"}</button>
+                  )}
                   <button className="btn btn-sm btn-ghost" onClick={() => setEditing(l)}>Edit</button>
                   <button className="btn btn-sm btn-ghost" onClick={() => toggleHistory(l)}>{history[l.id] ? "Hide history" : "History"}</button>
                   <button className="btn btn-sm btn-ghost danger" onClick={() => remove(l)}>Remove</button>
@@ -357,6 +421,8 @@ export default function Locations({ store }: { store: Store }) {
           </div>
         </div>
       )}
+
+      <DriveTools store={store} />
     </div>
   );
 }
@@ -366,4 +432,10 @@ function suggestName(path: string, disks: DiskInfo[]): string {
   if (d?.name) return d.name;
   const parts = path.replace(/[\\/]+$/, "").split(/[\\/]/);
   return parts[parts.length - 1] || path;
+}
+
+/** Trash batches are named like 2026-12-20_10-15-30 (local time). */
+function stampToIso(stamp: string): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})_(\d{2})-(\d{2})-(\d{2})$/.exec(stamp);
+  return m ? `${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}` : stamp;
 }

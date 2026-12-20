@@ -206,7 +206,8 @@ Prompts (modal, one at a time): new drive role, scan now, vault changes waiting,
 | 1 | **Roles and layout** (done 2026-12-20) | Staging and cloud roles; persistent ignore; role change with history; retire a vault; sweep confirmed inside `to Backup` only. Planner already treats the staging drive and retired vaults as sources. |
 | 2 | **Staging flow** (done 2026-12-20) | Device → staging copies; staging → vault batches with the per-folder vault assignment; direct copy only as the marked exception; `Documents` ↔ OneDrive; staged copies released to the staging trash once the vault copy is in place; session log on the Overview page. |
 | 3 | **Schedule** (done 2026-12-20) | Backup days on chosen Sundays (1st and 3rd by default) with a reminder that pairs each vault with the drives holding its waiting files; tray icon, close to tray, start with Windows; Windows notifications; Settings and Sessions pages. |
-| 4 | **Hardening** | Tests with the real drives; trash browser and purge; long paths; interrupted-copy cleanup. |
+| 4 | **Hardening** (done 2026-12-20) | Trash browser and purge; interrupted-copy cleanup (`.vbtmp` temp files); retention setting. |
+| v3 | **Control** (done 2026-12-20) | Fast native copy engine with verify, pause and stop; overwrite with conflict dialog everywhere; Files page (two-pane copy/move); Activity page; run as administrator only when needed; drive tools (label, check, convert, format); copy, trash and scan settings. See `docs/DESIGN-v3-draft.md`. |
 | 5 | **Installer** | Signed or unsigned `.exe`, release on GitHub, README for installation. |
 
 ## 14. Decisions (2026-12-20)
@@ -218,7 +219,7 @@ Prompts (modal, one at a time): new drive role, scan now, vault changes waiting,
 | 3 | Is staging mandatory | **Preferred, direct allowed.** Staging when connected; a direct device → vault copy may be proposed when staging is away, clearly marked. |
 | 4 | Second copy | **`Documents` get their second copy in OneDrive** (cloud role). Everything else is single-copy on one vault. |
 | 5 | Vault root tidiness | Default kept: non-standard items at a vault root are **left alone and reported**, not moved. |
-| 6 | Trash retention on vaults | Default kept: **kept until purged by hand** from the trash browser. |
+| 6 | Trash retention on vaults | **Kept until purged by hand** by default; an optional "delete trash after N days" setting purges on attach (v3). |
 
 ## 15. What exists today and what changes
 

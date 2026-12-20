@@ -53,7 +53,31 @@ pub fn settings(conn: &Connection) -> Result<Settings> {
         notifications: flag("notifications", true),
         recommend_weeks: weeks,
         last_recommended: map.get("last_recommended").cloned(),
+        verify_copies: flag("verify_copies", true),
+        copy_parallel: num(&map, "copy_parallel", 4).clamp(1, 16) as u32,
+        unbuffered_over_mb: num(&map, "unbuffered_over_mb", 1024).max(1) as u32,
+        default_conflict: map.get("default_conflict").cloned().filter(|v| crate::engine::Policy::ALL.contains(&v.as_str())).unwrap_or_else(|| "ask".to_string()),
+        trash_keep_days: num(&map, "trash_keep_days", 0) as u32,
+        pause_auto_scans: flag("pause_auto_scans", false),
     })
+}
+
+fn num(map: &std::collections::HashMap<String, String>, key: &str, default: i64) -> i64 {
+    map.get(key).and_then(|v| v.parse().ok()).unwrap_or(default).max(0)
+}
+
+pub fn engine_options(s: &Settings) -> crate::engine::EngineOptions {
+    crate::engine::EngineOptions {
+        verify: s.verify_copies,
+        parallel: s.copy_parallel as usize,
+        unbuffered_over: (s.unbuffered_over_mb as u64) << 20,
+        ..Default::default()
+    }
+}
+
+/// The engine options from the catalog's settings, defaults if unreadable.
+pub fn engine_options_db(db: &db::Db) -> crate::engine::EngineOptions {
+    db.conn().ok().and_then(|c| settings(&c).ok()).map(|s| engine_options(&s)).unwrap_or_default()
 }
 
 pub fn save_settings(conn: &Connection, s: &Settings) -> Result<()> {
@@ -62,6 +86,13 @@ pub fn save_settings(conn: &Connection, s: &Settings) -> Result<()> {
     db::set_setting(conn, "notifications", if s.notifications { "1" } else { "0" })?;
     let weeks: Vec<String> = s.recommend_weeks.iter().filter(|n| (1..=5).contains(*n)).map(|n| n.to_string()).collect();
     db::set_setting(conn, "recommend_weeks", &weeks.join(","))?;
+    db::set_setting(conn, "verify_copies", if s.verify_copies { "1" } else { "0" })?;
+    db::set_setting(conn, "copy_parallel", &s.copy_parallel.clamp(1, 16).to_string())?;
+    db::set_setting(conn, "unbuffered_over_mb", &s.unbuffered_over_mb.max(1).to_string())?;
+    let policy = crate::engine::Policy::parse(&s.default_conflict);
+    db::set_setting(conn, "default_conflict", if s.default_conflict == "ask" { "ask" } else { policy.as_str() })?;
+    db::set_setting(conn, "trash_keep_days", &s.trash_keep_days.to_string())?;
+    db::set_setting(conn, "pause_auto_scans", if s.pause_auto_scans { "1" } else { "0" })?;
     Ok(())
 }
 

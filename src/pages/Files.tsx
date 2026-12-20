@@ -1,0 +1,314 @@
+import { useCallback, useEffect, useRef, useState, type DragEvent } from "react";
+import { confirm } from "@tauri-apps/plugin-dialog";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { api, errorText, type ConflictPolicy, type DirEntry, type DirListing, CONFLICT_POLICIES } from "../api";
+import { formatBytes, formatCount, formatMtime } from "../format";
+import type { Store } from "../store";
+import { Progress } from "../components/ui";
+
+type Side = "left" | "right";
+
+interface PaneState {
+  path: string;
+  listing: DirListing | null;
+  selected: Set<string>;
+  anchor: string | null;
+  showHidden: boolean;
+  error: string | null;
+}
+
+const empty = (path: string): PaneState => ({ path, listing: null, selected: new Set(), anchor: null, showHidden: false, error: null });
+
+/** Two-pane file browser: copy and move go through the backup engine. */
+export default function Files({ store }: { store: Store }) {
+  const [panes, setPanes] = useState<Record<Side, PaneState>>({ left: empty(""), right: empty("") });
+  const [active, setActive] = useState<Side>("left");
+  const [policy, setPolicy] = useState<ConflictPolicy | "">("");
+  const [dropSide, setDropSide] = useState<Side | null>(null);
+  const [busy, setBusy] = useState(false);
+  const panesRef = useRef(panes);
+  panesRef.current = panes;
+
+  const load = useCallback(async (side: Side, path: string, keepSelection = false) => {
+    try {
+      const listing = await api.listDir(path);
+      setPanes((p) => ({ ...p, [side]: { ...p[side], path: listing.path, listing, selected: keepSelection ? new Set([...p[side].selected].filter((s) => listing.entries.some((e) => e.path === s))) : new Set(), anchor: keepSelection ? p[side].anchor : null, error: null } }));
+    } catch (e) {
+      setPanes((p) => ({ ...p, [side]: { ...p[side], error: errorText(e) } }));
+    }
+  }, []);
+
+  useEffect(() => {
+    void load("left", "");
+    void load("right", "");
+  }, [load]);
+
+  // Refresh both panes when a copy finishes.
+  const doneCount = Object.values(store.fileOps).filter((o) => o.done).length;
+  useEffect(() => {
+    void load("left", panesRef.current.left.path, true);
+    void load("right", panesRef.current.right.path, true);
+  }, [doneCount, load]);
+
+  // Files dropped from Explorer land in the pane under the cursor.
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    void getCurrentWebview().onDragDropEvent((event) => {
+      const payload = event.payload;
+      if (payload.type === "over" || payload.type === "enter") {
+        setDropSide(payload.position.x < window.innerWidth / 2 ? "left" : "right");
+      } else if (payload.type === "leave") {
+        setDropSide(null);
+      } else if (payload.type === "drop") {
+        const side: Side = payload.position.x < window.innerWidth / 2 ? "left" : "right";
+        setDropSide(null);
+        const dest = panesRef.current[side].path;
+        if (!dest) {
+          store.toast("Open a folder in that pane first", "error");
+          return;
+        }
+        void transfer(payload.paths, dest, false);
+      }
+    }).then((u) => { unlisten = u; });
+    return () => { if (unlisten) unlisten(); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const transfer = async (sources: string[], dest: string, isMove: boolean) => {
+    if (sources.length === 0) return;
+    setBusy(true);
+    try {
+      await api.startTransfer(sources, dest, isMove, policy || undefined);
+      store.toast(`${isMove ? "Moving" : "Copying"} ${formatCount(sources.length)} item${sources.length === 1 ? "" : "s"}…`);
+    } catch (e) {
+      store.toast(errorText(e), "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const other = (side: Side): Side => (side === "left" ? "right" : "left");
+
+  const select = (side: Side, entry: DirEntry, ev: React.MouseEvent) => {
+    setActive(side);
+    setPanes((p) => {
+      const pane = p[side];
+      const entries = (pane.listing?.entries ?? []).filter((e) => pane.showHidden || !e.hidden);
+      let selected = new Set(pane.selected);
+      let anchor = pane.anchor;
+      if (ev.shiftKey && anchor) {
+        const a = entries.findIndex((e) => e.path === anchor);
+        const b = entries.findIndex((e) => e.path === entry.path);
+        if (a >= 0 && b >= 0) {
+          const [lo, hi] = a < b ? [a, b] : [b, a];
+          if (!ev.ctrlKey) selected = new Set();
+          for (let i = lo; i <= hi; i++) selected.add(entries[i].path);
+        }
+      } else if (ev.ctrlKey) {
+        if (selected.has(entry.path)) selected.delete(entry.path); else selected.add(entry.path);
+        anchor = entry.path;
+      } else {
+        selected = new Set([entry.path]);
+        anchor = entry.path;
+      }
+      return { ...p, [side]: { ...pane, selected, anchor } };
+    });
+  };
+
+  const open = (side: Side, entry: DirEntry) => {
+    if (entry.is_dir) void load(side, entry.path);
+    else void api.revealPath(entry.path).catch((e) => store.toast(errorText(e), "error"));
+  };
+
+  const selectedEntries = (side: Side): DirEntry[] => {
+    const pane = panes[side];
+    return (pane.listing?.entries ?? []).filter((e) => pane.selected.has(e.path));
+  };
+
+  const newFolder = async (side: Side) => {
+    const name = window.prompt("Name of the new folder");
+    if (!name) return;
+    try {
+      await api.makeDir(panes[side].path, name);
+      await load(side, panes[side].path, true);
+    } catch (e) {
+      store.toast(errorText(e), "error");
+    }
+  };
+
+  const renameOne = async (side: Side) => {
+    const sel = selectedEntries(side);
+    if (sel.length !== 1) return;
+    const name = window.prompt("New name", sel[0].name);
+    if (!name || name === sel[0].name) return;
+    try {
+      await api.renamePath(sel[0].path, name);
+      await load(side, panes[side].path);
+    } catch (e) {
+      store.toast(errorText(e), "error");
+    }
+  };
+
+  const remove = async (side: Side) => {
+    const sel = selectedEntries(side);
+    if (sel.length === 0) return;
+    const ok = await confirm(`Move ${sel.length === 1 ? `"${sel[0].name}"` : `${sel.length} items`} to the drive's trash folder? They stay there until you empty the trash from Drives & vaults.`, { title: "Move to trash", kind: "warning", okLabel: "Move to trash", cancelLabel: "Keep" });
+    if (!ok) return;
+    try {
+      const r = await api.deleteToTrash(sel.map((e) => e.path));
+      store.toast(`${formatCount(r.purged)} file${r.purged === 1 ? "" : "s"} moved to the trash${r.failed ? `, ${r.failed} failed: ${r.errors[0] ?? ""}` : ""}`, r.failed ? "error" : "success");
+      await load(side, panes[side].path);
+      await load(other(side), panes[other(side)].path, true);
+    } catch (e) {
+      store.toast(errorText(e), "error");
+    }
+  };
+
+  const checksum = async (side: Side) => {
+    const sel = selectedEntries(side).filter((e) => !e.is_dir);
+    if (sel.length !== 1) return;
+    setBusy(true);
+    try {
+      const h = await api.fileChecksum(sel[0].path);
+      store.toast(`BLAKE3 of ${sel[0].name}: ${h}`, "info");
+    } catch (e) {
+      store.toast(errorText(e), "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const onDragStart = (side: Side, entry: DirEntry, ev: DragEvent) => {
+    const pane = panes[side];
+    const paths = pane.selected.has(entry.path) ? [...pane.selected] : [entry.path];
+    ev.dataTransfer.setData("application/x-vb-paths", JSON.stringify({ side, paths }));
+    ev.dataTransfer.effectAllowed = "copyMove";
+  };
+  const onDrop = (side: Side, ev: DragEvent) => {
+    ev.preventDefault();
+    setDropSide(null);
+    const raw = ev.dataTransfer.getData("application/x-vb-paths");
+    if (!raw) return;
+    const { side: from, paths } = JSON.parse(raw) as { side: Side; paths: string[] };
+    if (from === side || !panes[side].path) return;
+    void transfer(paths, panes[side].path, ev.shiftKey);
+  };
+
+  const ops = Object.entries(store.fileOps).sort((a, b) => Number(a[1].done) - Number(b[1].done));
+
+  return (
+    <div className="page">
+      <header className="page-head row-between">
+        <div>
+          <h1>Files</h1>
+          <p className="muted">Browse any drive, select, and copy or move to the other pane. Copies run through the same engine as backups: verified, replaced files go to the trash first, and the catalog follows. Drag from Explorer onto a pane to copy into it; hold Shift while dropping between panes to move.</p>
+        </div>
+        <label className="field" style={{ minWidth: 220 }}>
+          <span>When a file is already there</span>
+          <select value={policy} onChange={(e) => setPolicy(e.target.value as ConflictPolicy | "")}>
+            <option value="">Use the setting</option>
+            {CONFLICT_POLICIES.map((p) => <option key={p.value} value={p.value}>{p.label}</option>)}
+          </select>
+        </label>
+      </header>
+
+      <div className="files">
+        {(["left", "right"] as Side[]).map((side) => {
+          const pane = panes[side];
+          const entries = (pane.listing?.entries ?? []).filter((e) => pane.showHidden || !e.hidden);
+          const sel = selectedEntries(side);
+          const selBytes = sel.reduce((a, e) => a + (e.is_dir ? 0 : e.size), 0);
+          const atRoot = !pane.path;
+          return (
+            <section key={side} className={`pane ${active === side ? "pane-active" : ""} ${dropSide === side ? "pane-drop" : ""}`} onMouseDown={() => setActive(side)}
+              onDragOver={(ev) => { ev.preventDefault(); setDropSide(side); }} onDragLeave={() => setDropSide(null)} onDrop={(ev) => onDrop(side, ev)}>
+              <div className="pane-head">
+                <button className="btn btn-sm" title="Up one level" disabled={atRoot} onClick={() => load(side, pane.listing?.parent ?? "")}>↑</button>
+                <button className="btn btn-sm" title="Drives and registered locations" onClick={() => load(side, "")}>⌂</button>
+                <input value={pane.path} placeholder="Drives" onChange={(e) => setPanes((p) => ({ ...p, [side]: { ...p[side], path: e.target.value } }))} onKeyDown={(e) => { if (e.key === "Enter") void load(side, pane.path); }} />
+                <button className="btn btn-sm" title="Reload" onClick={() => load(side, pane.path, true)}>↻</button>
+              </div>
+              <div className="pane-tools">
+                <button className="btn btn-sm" disabled={busy || sel.length === 0 || !panes[other(side)].path} title={`Copy the selection to the ${other(side)} pane`} onClick={() => transfer(sel.map((e) => e.path), panes[other(side)].path, false)}>Copy →</button>
+                <button className="btn btn-sm" disabled={busy || sel.length === 0 || !panes[other(side)].path} title={`Move the selection to the ${other(side)} pane`} onClick={() => transfer(sel.map((e) => e.path), panes[other(side)].path, true)}>Move →</button>
+                <button className="btn btn-sm btn-ghost" disabled={atRoot} onClick={() => newFolder(side)}>New folder</button>
+                <button className="btn btn-sm btn-ghost" disabled={sel.length !== 1 || atRoot} onClick={() => renameOne(side)}>Rename</button>
+                <button className="btn btn-sm btn-ghost danger" disabled={sel.length === 0 || atRoot} onClick={() => remove(side)}>To trash</button>
+                <button className="btn btn-sm btn-ghost" disabled={sel.length !== 1 || sel[0]?.is_dir} onClick={() => checksum(side)}>Checksum</button>
+                <button className="btn btn-sm btn-ghost" disabled={atRoot} onClick={() => api.revealPath(pane.path).catch((e) => store.toast(errorText(e), "error"))}>Explorer</button>
+                <span className="grow" />
+                <label className="check small"><input type="checkbox" checked={pane.showHidden} onChange={(e) => setPanes((p) => ({ ...p, [side]: { ...p[side], showHidden: e.target.checked } }))} /><span>hidden</span></label>
+              </div>
+              <div className="pane-list">
+                {pane.error && <div className="callout warn" style={{ margin: 10 }}>{pane.error}</div>}
+                <table>
+                  <thead>
+                    <tr><th style={{ width: "55%" }}>Name</th><th className="right">Size</th><th>Modified</th></tr>
+                  </thead>
+                  <tbody>
+                    {entries.map((e) => (
+                      <tr key={e.path} className={`${pane.selected.has(e.path) ? "sel" : ""} ${e.hidden ? "hid" : ""}`} draggable={!atRoot}
+                        onClick={(ev) => select(side, e, ev)} onDoubleClick={() => open(side, e)} onDragStart={(ev) => onDragStart(side, e, ev)}>
+                        <td title={e.path}>{e.is_dir ? "▸ " : ""}{e.name}</td>
+                        <td className="right">{e.is_dir ? (atRoot && e.size ? formatBytes(e.size) + " used" : "") : formatBytes(e.size)}</td>
+                        <td className="muted">{e.mtime ? formatMtime(e.mtime) : ""}</td>
+                      </tr>
+                    ))}
+                    {entries.length === 0 && !pane.error && <tr><td colSpan={3} className="muted">Empty</td></tr>}
+                  </tbody>
+                </table>
+              </div>
+              <div className="pane-foot">
+                <span>{formatCount(entries.length)} item{entries.length === 1 ? "" : "s"}</span>
+                <span>{sel.length > 0 ? `${formatCount(sel.length)} selected · ${formatBytes(selBytes)}` : "Click, Ctrl-click, Shift-click to select · double-click to open"}</span>
+              </div>
+            </section>
+          );
+        })}
+      </div>
+
+      {ops.length > 0 && (
+        <div className="ops-bar">
+          {ops.map(([id, o]) => (
+            <div key={id} className="op-row">
+              <div>
+                <div className="row-between small">
+                  <span className={o.done ? "muted" : "accent"}>
+                    {o.phase === "scanning" && !o.done && `Looking through the selection… ${formatCount(o.files_total)} files`}
+                    {o.phase === "copying" && !o.done && `${formatCount(o.files_done)} / ${formatCount(o.files_total)} files`}
+                    {o.phase === "removing" && !o.done && "Removing the originals…"}
+                    {o.done && `${o.status.replace(/_/g, " ")}: ${formatCount(o.copied)} copied${o.skipped ? `, ${formatCount(o.skipped)} skipped` : ""}${o.conflicts ? `, ${formatCount(o.conflicts)} newer at the destination` : ""}${o.failed ? `, ${formatCount(o.failed)} failed` : ""}`}
+                  </span>
+                  <span className="muted">{formatBytes(o.bytes_done)} / {formatBytes(o.bytes_total)}</span>
+                </div>
+                {!o.done && <Progress value={o.bytes_done} total={o.bytes_total} />}
+                {!o.done && <div className="small muted ellipsis">{o.current}</div>}
+                {o.done && store.fileErrors[id] && (
+                  <details className="small"><summary>{store.fileErrors[id].length} message{store.fileErrors[id].length === 1 ? "" : "s"}</summary><ul className="role-history muted">{store.fileErrors[id].slice(0, 50).map((m, i) => <li key={i}>{m}</li>)}</ul></details>
+                )}
+              </div>
+              <div className="row">
+                {!o.done && <PauseButton opId={id} store={store} />}
+                {!o.done && <button className="btn btn-sm btn-danger" onClick={() => api.cancelOp(id)}>Stop</button>}
+                {o.done && <button className="btn btn-sm btn-ghost" onClick={() => store.dismissFileOp(id)}>Dismiss</button>}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function PauseButton({ opId, store }: { opId: string; store: Store }) {
+  const [paused, setPaused] = useState(false);
+  const toggle = async () => {
+    try {
+      await api.pauseOp(opId, !paused);
+      setPaused(!paused);
+    } catch (e) {
+      store.toast(errorText(e), "error");
+    }
+  };
+  return <button className="btn btn-sm" onClick={toggle}>{paused ? "Resume" : "Pause"}</button>;
+}

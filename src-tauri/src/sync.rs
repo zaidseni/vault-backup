@@ -4,21 +4,18 @@
 //! the destination instead of deleting them outright.
 
 use crate::db::{self, Db};
-use crate::locations::TRASH_DIR;
+use crate::engine::{self, move_to_trash, CopyTask, EngineOptions, Existing, OnExisting, Policy, Resolution};
 use crate::models::*;
-use crate::scan::{hash_file, mtime_secs, walk_files, Cancelled, Excluder, Sink, Walked};
+use crate::scan::{mtime_secs, walk_files, Cancelled, Excluder, Sink, Walked};
 use anyhow::{bail, Result};
 use std::collections::HashSet;
-use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const EMIT_EVERY: Duration = Duration::from_millis(300);
-/// FAT and exFAT store timestamps with 2 second granularity.
-const MTIME_TOLERANCE: i64 = 2;
 
 pub fn join_sub(root: &str, sub: &str) -> PathBuf {
     let sub = sub.trim().trim_matches(['/', '\\']);
@@ -40,31 +37,6 @@ pub fn join_rel(sub: &str, rel: &str) -> String {
     }
 }
 
-enum Decision {
-    Copy,
-    Skip,
-    /// The destination copy is newer than the source: never overwrite it
-    /// silently, report it instead.
-    Conflict,
-}
-
-fn decide(src: &Walked, dst_path: &Path) -> Decision {
-    match fs::metadata(dst_path) {
-        Err(_) => Decision::Copy,
-        Ok(md) => {
-            let dst_mtime = mtime_secs(&md);
-            let dst_size = md.len() as i64;
-            if dst_mtime > src.mtime + MTIME_TOLERANCE {
-                Decision::Conflict
-            } else if dst_size != src.size || src.mtime > dst_mtime + MTIME_TOLERANCE {
-                Decision::Copy
-            } else {
-                Decision::Skip
-            }
-        }
-    }
-}
-
 fn emit(app: &impl Sink, prog: &JobProgress) {
     app.job(prog);
 }
@@ -78,6 +50,8 @@ pub fn run_job(
     dst: &Location,
     run_id: i64,
     cancel: Arc<AtomicBool>,
+    pause: Arc<AtomicBool>,
+    opts: &EngineOptions,
 ) {
     let mut prog = JobProgress {
         run_id,
@@ -87,7 +61,7 @@ pub fn run_job(
         ..Default::default()
     };
     let mut errors: Vec<String> = Vec::new();
-    let result = execute(db, app, job, src, dst, &cancel, &mut prog, &mut errors);
+    let result = execute(db, app, job, src, dst, &cancel, &pause, opts, &mut prog, &mut errors);
     let status = match result {
         Ok(()) if cancel.load(Ordering::Relaxed) => "cancelled",
         Ok(()) if prog.failed > 0 => "done_with_errors",
@@ -115,6 +89,8 @@ fn execute(
     src: &Location,
     dst: &Location,
     cancel: &AtomicBool,
+    pause: &AtomicBool,
+    opts: &EngineOptions,
     prog: &mut JobProgress,
     errors: &mut Vec<String>,
 ) -> Result<()> {
@@ -146,51 +122,96 @@ fn execute(
     })?;
     emit(app, prog);
 
-    // Phase 2: copy new and changed files.
+    // Phase 2: decide what happens to every file (fast), then run the copies
+    // through the engine, small files in parallel. A file already at the
+    // destination follows the job's conflict policy; a replaced file goes to
+    // the destination folder's trash first.
     prog.phase = "copying".to_string();
+    let policy = Policy::parse(&job.on_conflict);
+    let mut sticky: Option<Resolution> = None;
     let mut src_set: HashSet<String> = HashSet::with_capacity(list.len());
-    let mut in_batch = 0usize;
+    let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
+    struct Planned {
+        rel: String,
+        src_rel: String,
+        dst_rel: String,
+        size: i64,
+        mtime: i64,
+    }
+    let mut tasks: Vec<CopyTask<Planned>> = Vec::new();
+    let total = list.len();
     conn.execute_batch("BEGIN")?;
-    for w in &list {
+    for (i, w) in list.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
         src_set.insert(w.rel.clone());
         let dst_path = dst_root.join(&w.rel);
-        prog.current = w.rel.clone();
-        let bytes_before = prog.bytes_done;
         let src_rel = join_rel(&job.source_subpath, &w.rel);
         let dst_rel = join_rel(&job.dest_subpath, &w.rel);
-        match decide(w, &dst_path) {
-            Decision::Copy => {
-                let copied = copy_file(&w.path, &dst_path, w.mtime, job.verify, cancel, |n| {
-                    prog.bytes_done += n;
-                    if last_emit.elapsed() > EMIT_EVERY {
-                        emit(app, prog);
-                        last_emit = Instant::now();
-                    }
-                });
-                match copied {
-                    Ok(hash) => {
-                        prog.copied += 1;
-                        db::upsert_file(&conn, &src.id, &src_rel, w.size, w.mtime, hash.as_deref(), &seen)?;
-                        db::upsert_file(&conn, &dst.id, &dst_rel, w.size, w.mtime, hash.as_deref(), &seen)?;
-                    }
-                    Err(e) if e.is::<Cancelled>() => break,
-                    Err(e) => {
-                        prog.failed += 1;
-                        if errors.len() < 2000 {
-                            errors.push(format!("{}: {e}", w.rel));
+        let dst_md = fs::metadata(&dst_path).ok();
+        let existing = engine::compare(w.size, w.mtime, dst_md.as_ref().map(|m| (m.len() as i64, mtime_secs(m))));
+        let mut res = engine::resolve(policy, existing);
+        if res == Resolution::Ask {
+            res = match sticky {
+                Some(r) => r,
+                None => {
+                    let md = dst_md.as_ref().expect("a conflict has a destination file");
+                    let q = ConflictQuestion {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        op_id: format!("job:{}", job.id),
+                        rel: w.rel.clone(),
+                        incoming: FileFacts { path: w.path.display().to_string(), size: w.size, mtime: w.mtime },
+                        existing: FileFacts { path: dst_path.display().to_string(), size: md.len() as i64, mtime: mtime_secs(md) },
+                        existing_newer: existing == Existing::Newer,
+                        remaining: (total - i - 1) as i64,
+                    };
+                    let answer = app.ask_conflict(&q, cancel);
+                    let r = match answer.choice.as_str() {
+                        "replace" => Resolution::Replace,
+                        "keep_both" => Resolution::KeepBoth,
+                        "cancel" => {
+                            cancel.store(true, Ordering::Relaxed);
+                            break;
                         }
+                        _ => Resolution::Skip,
+                    };
+                    if answer.apply_to_all {
+                        sticky = Some(r);
                     }
+                    r
                 }
+            };
+        }
+        match res {
+            Resolution::Copy | Resolution::Replace | Resolution::KeepBoth => {
+                let (dst_file, dst_rel) = if res == Resolution::KeepBoth {
+                    let unique = engine::unique_name(&dst_path);
+                    let rel = unique.strip_prefix(&dst_root).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_else(|_| w.rel.clone());
+                    (unique, join_rel(&job.dest_subpath, &rel))
+                } else {
+                    (dst_path, dst_rel)
+                };
+                tasks.push(CopyTask {
+                    tag: Planned { rel: w.rel.clone(), src_rel, dst_rel, size: w.size, mtime: w.mtime },
+                    src: w.path.clone(),
+                    dst: dst_file,
+                    size: w.size,
+                    mtime: w.mtime,
+                    known_hash: None,
+                    on_existing: OnExisting::Trash { root: dst_root.clone(), stamp: stamp.clone() },
+                });
             }
-            Decision::Skip => {
+            Resolution::Skip => {
                 prog.skipped += 1;
-                db::upsert_file(&conn, &src.id, &src_rel, w.size, w.mtime, None, &seen)?;
-                db::upsert_file(&conn, &dst.id, &dst_rel, w.size, w.mtime, None, &seen)?;
+                if existing == Existing::Same {
+                    db::upsert_file(&conn, &src.id, &src_rel, w.size, w.mtime, None, &seen)?;
+                    db::upsert_file(&conn, &dst.id, &dst_rel, w.size, w.mtime, None, &seen)?;
+                }
+                prog.files_done += 1;
+                prog.bytes_done += w.size;
             }
-            Decision::Conflict => {
+            Resolution::Conflict => {
                 prog.conflicts += 1;
                 if errors.len() < 2000 {
                     errors.push(format!(
@@ -198,14 +219,10 @@ fn execute(
                         w.rel, dst.name
                     ));
                 }
+                prog.files_done += 1;
+                prog.bytes_done += w.size;
             }
-        }
-        prog.bytes_done = bytes_before + w.size;
-        prog.files_done += 1;
-        in_batch += 1;
-        if in_batch >= 200 {
-            conn.execute_batch("COMMIT; BEGIN")?;
-            in_batch = 0;
+            Resolution::Ask => unreachable!("asked above"),
         }
         if last_emit.elapsed() > EMIT_EVERY {
             emit(app, prog);
@@ -213,6 +230,53 @@ fn execute(
         }
     }
     conn.execute_batch("COMMIT")?;
+
+    let base_bytes = prog.bytes_done;
+    let moved = AtomicI64::new(0);
+    let mut db_error: Option<anyhow::Error> = None;
+    let mut denied: Vec<CopyItem> = Vec::new();
+    conn.execute_batch("BEGIN")?;
+    engine::run_copies(tasks, opts, cancel, pause, &moved, |event| {
+        if let Some(o) = event {
+            prog.current = o.tag.rel.clone();
+            match o.result {
+                Ok(c) => {
+                    prog.copied += 1;
+                    let hash = c.hash.as_deref();
+                    if let Err(e) = db::upsert_file(&conn, &src.id, &o.tag.src_rel, o.tag.size, o.tag.mtime, hash, &seen)
+                        .and_then(|_| db::upsert_file(&conn, &dst.id, &o.tag.dst_rel, o.tag.size, o.tag.mtime, hash, &seen))
+                    {
+                        db_error.get_or_insert(e);
+                    }
+                }
+                Err(e) if e.is::<Cancelled>() => {}
+                Err(e) => {
+                    prog.failed += 1;
+                    if crate::worker::is_access_denied(&e) {
+                        denied.push(CopyItem { src: o.src.display().to_string(), dst: o.dst.display().to_string(), size: o.size, mtime: o.mtime });
+                    }
+                    if errors.len() < 2000 {
+                        errors.push(format!("{}: {e}", o.tag.rel));
+                    }
+                }
+            }
+            prog.files_done += 1;
+        }
+        prog.bytes_done = base_bytes + moved.load(Ordering::Relaxed);
+        if last_emit.elapsed() > EMIT_EVERY {
+            emit(app, prog);
+            last_emit = Instant::now();
+        }
+    });
+    conn.execute_batch("COMMIT")?;
+    if !denied.is_empty() {
+        app.denied(&DeniedFiles { op_id: format!("job:{}", job.id), items: denied, is_move: false, verify: opts.verify, trash_root: dst_root.display().to_string() });
+    }
+    if let Some(e) = db_error {
+        return Err(e);
+    }
+    prog.bytes_done = base_bytes + moved.load(Ordering::Relaxed);
+    prog.current.clear();
 
     // Phase 3: mirror mode moves files that no longer exist at the source
     // into a dated trash folder on the destination.
@@ -255,166 +319,9 @@ fn execute(
     Ok(())
 }
 
-/// Move a file under `root` into the dated trash folder on the same drive,
-/// keeping its relative path so it can be found again.
-pub(crate) fn move_to_trash(root: &Path, rel: &str, stamp: &str) -> std::io::Result<()> {
-    let target = root.join(TRASH_DIR).join(stamp).join(rel);
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::rename(root.join(rel), &target)
-}
-
-/// Copy `src` to `dst` through a temporary file, preserving the modified
-/// time. With `verify` the source is hashed while it streams and the written
-/// copy is hashed afterwards; a mismatch removes the copy and fails.
-pub(crate) fn copy_file(
-    src: &Path,
-    dst: &Path,
-    mtime: i64,
-    verify: bool,
-    cancel: &AtomicBool,
-    mut on_progress: impl FnMut(i64),
-) -> Result<Option<String>> {
-    if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let file_name = dst
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| "file".to_string());
-    let tmp = dst.with_file_name(format!("{file_name}.vbtmp"));
-    let src_hash = match copy_inner(src, &tmp, mtime, verify, cancel, &mut on_progress) {
-        Ok(h) => h,
-        Err(e) => {
-            let _ = fs::remove_file(&tmp);
-            return Err(e);
-        }
-    };
-    if dst.exists() {
-        if let Err(e) = fs::remove_file(dst) {
-            let _ = fs::remove_file(&tmp);
-            return Err(e.into());
-        }
-    }
-    if let Err(e) = fs::rename(&tmp, dst) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e.into());
-    }
-    if let Some(h) = src_hash {
-        let dst_hash = hash_file(dst)?;
-        if h != dst_hash {
-            let _ = fs::remove_file(dst);
-            bail!("checksum mismatch after copy (the bad copy was removed)");
-        }
-        return Ok(Some(h));
-    }
-    Ok(None)
-}
-
-fn copy_inner(
-    src: &Path,
-    tmp: &Path,
-    mtime: i64,
-    verify: bool,
-    cancel: &AtomicBool,
-    on_progress: &mut impl FnMut(i64),
-) -> Result<Option<String>> {
-    let mut input = File::open(src)?;
-    let mut out = File::create(tmp)?;
-    let mut hasher = if verify { Some(blake3::Hasher::new()) } else { None };
-    let mut buf = vec![0u8; 4 << 20];
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(Cancelled.into());
-        }
-        let n = input.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        out.write_all(&buf[..n])?;
-        if let Some(h) = hasher.as_mut() {
-            h.update(&buf[..n]);
-        }
-        on_progress(n as i64);
-    }
-    out.flush()?;
-    let modified = std::time::UNIX_EPOCH + Duration::from_secs(mtime.max(0) as u64);
-    out.set_modified(modified)?;
-    drop(out);
-    Ok(hasher.map(|h| h.finalize().to_hex().to_string()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn tmp_dir(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("vault-backup-test-{name}-{}", uuid::Uuid::new_v4()));
-        fs::create_dir_all(&d).unwrap();
-        d
-    }
-
-    #[test]
-    fn copy_preserves_mtime_and_verifies() {
-        let dir = tmp_dir("copy");
-        let src = dir.join("a.txt");
-        fs::write(&src, b"hello vault").unwrap();
-        let dst = dir.join("out").join("a.txt");
-        let mut streamed = 0i64;
-        let hash = copy_file(&src, &dst, 1_600_000_000, true, &AtomicBool::new(false), |n| streamed += n).unwrap();
-        assert!(hash.is_some(), "verify mode returns the checksum");
-        assert_eq!(streamed, 11);
-        assert_eq!(fs::read(&dst).unwrap(), b"hello vault");
-        assert_eq!(mtime_secs(&fs::metadata(&dst).unwrap()), 1_600_000_000);
-        assert!(!dir.join("out").join("a.txt.vbtmp").exists(), "temp file is renamed away");
-        assert_eq!(hash.unwrap(), hash_file(&dst).unwrap());
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn copy_overwrites_existing_destination() {
-        let dir = tmp_dir("overwrite");
-        let src = dir.join("a.txt");
-        let dst = dir.join("b.txt");
-        fs::write(&src, b"new content").unwrap();
-        fs::write(&dst, b"old").unwrap();
-        copy_file(&src, &dst, 1_700_000_000, false, &AtomicBool::new(false), |_| {}).unwrap();
-        assert_eq!(fs::read(&dst).unwrap(), b"new content");
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn cancelled_copy_leaves_no_temp_file() {
-        let dir = tmp_dir("cancel");
-        let src = dir.join("a.bin");
-        fs::write(&src, vec![7u8; 1024]).unwrap();
-        let dst = dir.join("out").join("a.bin");
-        let cancel = AtomicBool::new(true);
-        let err = copy_file(&src, &dst, 0, false, &cancel, |_| {}).unwrap_err();
-        assert!(err.is::<Cancelled>());
-        assert!(!dst.exists());
-        assert!(!dir.join("out").join("a.bin.vbtmp").exists());
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn decide_detects_copies_skips_and_conflicts() {
-        let dir = tmp_dir("decide");
-        let src = dir.join("s.bin");
-        fs::write(&src, b"1234").unwrap();
-        let dst = dir.join("d.bin");
-        fs::write(&dst, b"1234").unwrap();
-        let dst_mtime = mtime_secs(&fs::metadata(&dst).unwrap());
-        let walked = |mtime: i64, size: i64| Walked { rel: "s.bin".into(), size, mtime, path: src.clone() };
-        assert!(matches!(decide(&walked(dst_mtime, 4), &dst), Decision::Skip));
-        assert!(matches!(decide(&walked(dst_mtime + 1, 4), &dst), Decision::Skip), "within FAT tolerance");
-        assert!(matches!(decide(&walked(dst_mtime + 60, 4), &dst), Decision::Copy), "source newer");
-        assert!(matches!(decide(&walked(dst_mtime, 9), &dst), Decision::Copy), "size differs");
-        assert!(matches!(decide(&walked(dst_mtime - 60, 4), &dst), Decision::Conflict), "vault copy newer");
-        assert!(matches!(decide(&walked(dst_mtime, 4), &dir.join("missing.bin")), Decision::Copy));
-        fs::remove_dir_all(&dir).unwrap();
-    }
 
     #[test]
     fn join_rel_and_join_sub_normalise() {
@@ -429,7 +336,9 @@ mod tests {
 #[cfg(test)]
 mod end_to_end {
     use super::*;
+    use crate::locations::TRASH_DIR;
     use crate::scan::NoSink;
+    use std::fs::File;
     use std::time::{Duration, UNIX_EPOCH};
 
     fn write(path: &Path, content: &[u8], mtime: u64) {
@@ -486,6 +395,7 @@ mod end_to_end {
                 mode: "mirror".into(),
                 verify: true,
                 excludes: vec![],
+                on_conflict: "newer_wins".into(),
             },
         )
         .unwrap();
@@ -493,7 +403,7 @@ mod end_to_end {
         // First run: everything new is copied, the vault-edited file is a
         // conflict, nothing is trashed because the destination sub folder is new.
         let run_id = db::insert_run(&conn, &job.id, &db::now()).unwrap();
-        run_job(&db, &NoSink, &job, &src, &dst, run_id, Arc::new(AtomicBool::new(false)));
+        run_job(&db, &NoSink, &job, &src, &dst, run_id, Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)), &EngineOptions::default());
         let run = db::last_run(&conn, &job.id).unwrap().unwrap();
         assert_eq!(run.status, "done", "{:?}", run.errors);
         assert_eq!((run.copied, run.skipped, run.conflicts, run.deleted, run.failed), (3, 0, 0, 0, 0));
@@ -513,7 +423,7 @@ mod end_to_end {
         write(&d.join("Phone/edited.txt"), b"edited later on the vault", t + 500);
         write(&d.join("Phone/stale.txt"), b"gone from source", t);
         let run_id = db::insert_run(&conn, &job.id, &db::now()).unwrap();
-        run_job(&db, &NoSink, &job, &src, &dst, run_id, Arc::new(AtomicBool::new(false)));
+        run_job(&db, &NoSink, &job, &src, &dst, run_id, Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)), &EngineOptions::default());
         let run = db::last_run(&conn, &job.id).unwrap().unwrap();
         assert_eq!(run.status, "done", "{:?}", run.errors);
         assert_eq!((run.copied, run.skipped, run.conflicts, run.deleted, run.failed), (0, 2, 1, 1, 0));
@@ -532,7 +442,7 @@ mod end_to_end {
 
         // Cancelled before it starts: nothing copied, status recorded.
         let run_id = db::insert_run(&conn, &job.id, &db::now()).unwrap();
-        run_job(&db, &NoSink, &job, &src, &dst, run_id, Arc::new(AtomicBool::new(true)));
+        run_job(&db, &NoSink, &job, &src, &dst, run_id, Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(false)), &EngineOptions::default());
         assert_eq!(db::last_run(&conn, &job.id).unwrap().unwrap().status, "cancelled");
 
         // A scan of the vault catalogs the files and prunes nothing it saw.

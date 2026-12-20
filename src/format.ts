@@ -99,6 +99,8 @@ export function actionLabel(kind: string): string {
       return "Erase (to trash)";
     case "release":
       return "Release staged copy";
+    case "conflict":
+      return "Vault copy is newer";
     default:
       return kind;
   }

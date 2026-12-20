@@ -2,6 +2,9 @@ mod apply;
 mod commands;
 mod compare;
 mod db;
+mod drives;
+mod engine;
+mod files;
 mod layout;
 mod locations;
 mod models;
@@ -11,23 +14,27 @@ mod roles;
 mod scan;
 mod schedule;
 mod sync;
+mod trash;
 mod tray;
 mod watch;
+mod worker;
 
 use std::collections::HashMap;
-use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use tauri::Manager;
 
 /// Shared application state: the catalog database and the cancellation
 /// flags of every long-running operation (scans, hashing, backup runs).
 pub struct AppState {
     pub db: db::Db,
-    pub ops: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    pub ops: Mutex<HashMap<String, ops::OpFlags>>,
+    /// Conflict questions waiting for the window's answer, by question id.
+    pub questions: Mutex<HashMap<String, std::sync::mpsc::Sender<models::ConflictAnswer>>>,
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    worker::maybe_run_as_worker();
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
@@ -42,6 +49,7 @@ pub fn run() {
             app.manage(AppState {
                 db,
                 ops: Mutex::new(HashMap::new()),
+                questions: Mutex::new(HashMap::new()),
             });
             tray::setup(app.handle())?;
             watch::start(app.handle().clone());
@@ -60,9 +68,25 @@ pub fn run() {
             commands::get_settings,
             commands::set_settings,
             commands::recommendation,
+            commands::list_trash,
+            commands::list_dir,
+            commands::make_dir,
+            commands::rename_path,
+            commands::delete_to_trash,
+            commands::file_checksum,
+            commands::start_transfer,
+            commands::reveal_path,
+            commands::restore_trash,
+            commands::purge_trash,
             commands::remove_location,
             commands::start_scan,
             commands::cancel_op,
+            commands::pause_op,
+            commands::op_states,
+            commands::answer_conflict,
+            commands::retry_elevated,
+            commands::drive_info,
+            commands::drive_tool,
             commands::active_ops,
             commands::list_jobs,
             commands::save_job,

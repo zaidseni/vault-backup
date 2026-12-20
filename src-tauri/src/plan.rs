@@ -118,6 +118,12 @@ fn choose_vault<'a>(vaults: &[&'a Location]) -> Option<&'a Location> {
     vaults.iter().copied().max_by_key(|v| (v.online, v.free_bytes.unwrap_or(0)))
 }
 
+fn when(mtime: i64) -> String {
+    chrono::DateTime::from_timestamp(mtime, 0)
+        .map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_else(|| mtime.to_string())
+}
+
 fn up_to_date(existing: Option<(i64, i64)>, size: i64, mtime: i64) -> bool {
     matches!(existing, Some((s, m)) if s == size && m >= mtime - MTIME_TOLERANCE)
 }
@@ -170,9 +176,28 @@ fn route_sources(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) -> Resu
             .query_map(params![rel], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<rusqlite::Result<_>>()?;
         let holder = existing.iter().max_by_key(|e| (e.2, e.1));
-        if let Some((_, _, vmtime)) = holder {
+        if let Some((vid, _, vmtime)) = holder {
             if *vmtime > mtime + MTIME_TOLERANCE {
-                continue; // the vault has a newer version: nothing to back up
+                // The vault has a newer, different version (same-size older
+                // copies never get here: the candidate query treats them as
+                // covered). Devices and the cloud folder get a visible
+                // conflict the user decides (keep the vault's, or replace
+                // it); retired vaults simply have nothing to add.
+                if retired == 0 {
+                    out.push(action(
+                        "conflict",
+                        vid,
+                        &rel,
+                        &src_id,
+                        size,
+                        format!(
+                            "The vault's copy is newer than the one on {origin} (vault {}, {origin} {}). Keep the vault's copy, or replace it with this one.",
+                            when(*vmtime),
+                            when(mtime)
+                        ),
+                    ));
+                }
+                continue;
             }
         }
         let is_update = holder.is_some();
@@ -244,6 +269,18 @@ fn staging_to_vault(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) -> R
             .collect::<rusqlite::Result<_>>()?;
         if let Some((vid, _, vmtime)) = existing.iter().max_by_key(|e| (e.2, e.1)) {
             if *vmtime > mtime + MTIME_TOLERANCE {
+                out.push(action(
+                    "conflict",
+                    vid,
+                    &rel,
+                    &stage.id,
+                    size,
+                    format!(
+                        "The vault's copy is newer than the staged one (vault {}, staging drive {stage_name} {}). Keep the vault's copy, or replace it with the staged one.",
+                        when(*vmtime),
+                        when(mtime)
+                    ),
+                ));
                 continue;
             }
             out.push(action("replace", vid, &rel, &stage.id, size, format!("Newer version waiting on the staging drive {stage_name}; the vault copy is outdated")));
@@ -438,7 +475,7 @@ mod tests {
         db::upsert_file(&c, "phone", "Pictures/new.jpg", 10, t, None, "s").unwrap();          // on no vault -> copy to vaulta (online beats free)
         db::upsert_file(&c, "phone", "Documents/report.docx", 20, t + 100, None, "s").unwrap(); // vault a older -> replace on a
         db::upsert_file(&c, "phone", "Music/song.mp3", 30, t, None, "s").unwrap();             // vault a same -> nothing
-        db::upsert_file(&c, "phone", "Documents/old.txt", 5, t - 100, None, "s").unwrap();     // vault newer -> nothing
+        db::upsert_file(&c, "phone", "Documents/old.txt", 6, t - 100, None, "s").unwrap();     // vault newer and different -> conflict to decide
         // vault files
         db::upsert_file(&c, "vaulta", "Documents/report.docx", 19, t, None, "s").unwrap();
         db::upsert_file(&c, "vaulta", "Music/song.mp3", 30, t + 1, None, "s").unwrap();
@@ -451,8 +488,10 @@ mod tests {
         db::upsert_file(&c, "vaultb", "Unprocessed/IMG_1.jpg", 40, t + 10, Some("HH"), "s").unwrap();
 
         let n = rebuild(&db).unwrap();
-        assert_eq!(n, 4);
+        assert_eq!(n, 5);
         let actions = db::list_actions(&c, None, None, 100).unwrap();
+        let conflict = find(&actions, "conflict", "vaulta", "Documents/old.txt").expect("older device copy is a conflict");
+        assert!(conflict.reason.contains("newer than the one on PHONE"), "{}", conflict.reason);
         let new = find(&actions, "copy", "vaulta", "Pictures/new.jpg").expect("suggested vault");
         assert!(new.reason.contains("suggested by free space"), "{}", new.reason);
         assert!(find(&actions, "replace", "vaulta", "Documents/report.docx").is_some());
@@ -474,10 +513,16 @@ mod tests {
         db::delete_file(&c, "phone", "Pictures/new.jpg").unwrap();
         rebuild(&db).unwrap();
         let actions = db::list_actions(&c, None, None, 100).unwrap();
-        assert_eq!(actions.len(), 3);
+        assert_eq!(actions.len(), 4);
         assert_eq!(actions.iter().find(|a| a.id == clip).unwrap().status, "approved");
         let summary = db::plan_summary(&c, &db::list_locations(&c).unwrap()).unwrap();
-        assert_eq!((summary.pending, summary.approved), (2, 1));
+        assert_eq!((summary.pending, summary.approved), (3, 1));
+        // "Keep the vault's" is a rejection that survives rebuilds.
+        let conflict = find(&actions, "conflict", "vaulta", "Documents/old.txt").unwrap().id;
+        db::set_actions_status(&c, &[conflict], "rejected").unwrap();
+        rebuild(&db).unwrap();
+        let actions = db::list_actions(&c, None, None, 100).unwrap();
+        assert_eq!(actions.iter().find(|a| a.id == conflict).unwrap().status, "rejected");
         drop(c);
         drop(db);
         std::fs::remove_dir_all(&dir).unwrap();

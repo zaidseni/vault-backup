@@ -200,6 +200,12 @@ fn run(app: AppHandle) -> Result<()> {
             .filter(|(_, t)| t.elapsed() > SETTLE)
             .map(|(k, _)| k.clone())
             .collect();
+        if !due.is_empty() && ops::auto_scans_paused(&app) {
+            for id in &due {
+                dirty.remove(id);
+            }
+            continue_after_pause(&mut dirty);
+        }
         for id in due {
             if ops::is_running(&app, &format!("scan:{id}")) {
                 continue;
@@ -263,3 +269,7 @@ fn check_schedule(app: &AppHandle) -> Result<()> {
     }
     Ok(())
 }
+
+/// Automatic rescans are off: the dirty marks are dropped, the folders are
+/// picked up by the next manual scan.
+fn continue_after_pause(_dirty: &mut HashMap<String, Instant>) {}

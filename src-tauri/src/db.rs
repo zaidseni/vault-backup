@@ -97,7 +97,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     mode TEXT NOT NULL,
     verify INTEGER NOT NULL DEFAULT 0,
     excludes TEXT NOT NULL DEFAULT '[]',
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    on_conflict TEXT NOT NULL DEFAULT 'newer_wins'
 );
 CREATE TABLE IF NOT EXISTS runs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -215,6 +216,9 @@ fn migrate(c: &Connection) -> Result<()> {
     }
     // Devices used to be called "source".
     c.execute("UPDATE locations SET kind='device' WHERE kind='source'", [])?;
+    if !has_column(c, "jobs", "on_conflict")? {
+        c.execute("ALTER TABLE jobs ADD COLUMN on_conflict TEXT NOT NULL DEFAULT 'newer_wins'", [])?;
+    }
     Ok(())
 }
 
@@ -736,7 +740,7 @@ pub fn list_actions(
 pub fn approved_actions_for(c: &Connection, vault_id: &str) -> Result<Vec<Action>> {
     let mut st = c.prepare(&format!(
         "SELECT {ACTION_COLS} {ACTION_FROM} WHERE a.status = 'approved' AND a.target_location_id = ?1
-         ORDER BY CASE a.kind WHEN 'replace' THEN 0 WHEN 'copy' THEN 1 WHEN 'delete' THEN 2 ELSE 3 END, a.target_rel"
+         ORDER BY CASE a.kind WHEN 'replace' THEN 0 WHEN 'conflict' THEN 0 WHEN 'copy' THEN 1 WHEN 'delete' THEN 2 ELSE 3 END, a.target_rel"
     ))?;
     let rows = st.query_map(params![vault_id], row_action)?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -752,11 +756,27 @@ pub fn set_actions_status(c: &Connection, ids: &[i64], status: &str) -> Result<u
     Ok(n)
 }
 
+/// Bulk decision for one drive. Approving everything never approves a
+/// conflict (the vault's copy is newer): those take an explicit choice.
 pub fn set_actions_status_for_vault(c: &Connection, vault_id: &str, from: &str, to: &str) -> Result<usize> {
     Ok(c.execute(
-        "UPDATE actions SET status = ?1, updated_at = ?2 WHERE target_location_id = ?3 AND status = ?4",
+        "UPDATE actions SET status = ?1, updated_at = ?2 WHERE target_location_id = ?3 AND status = ?4
+         AND NOT (?1 = 'approved' AND kind = 'conflict')",
         params![to, now(), vault_id, from],
     )?)
+}
+
+/// The catalog's checksum of a file, if the file still has the recorded
+/// size and date (so the checksum is still true).
+pub fn file_hash(c: &Connection, location_id: &str, rel: &str, size: i64, mtime: i64) -> Result<Option<String>> {
+    let hash: Option<String> = c
+        .query_row(
+            "SELECT hash FROM files WHERE location_id = ?1 AND rel_path = ?2 AND size = ?3 AND mtime = ?4",
+            params![location_id, rel, size, mtime],
+            |r| r.get(0),
+        )
+        .unwrap_or(None);
+    Ok(hash)
 }
 
 pub fn set_action_result(c: &Connection, id: i64, status: &str, note: Option<&str>) -> Result<()> {
@@ -801,7 +821,7 @@ pub fn plan_summary(c: &Connection, locs: &[Location]) -> Result<PlanSummary> {
 
 // --------------------------------------------------------------------- jobs
 
-const JOB_COLS: &str = "id, name, source_location_id, source_subpath, dest_location_id, dest_subpath, mode, verify, excludes, created_at";
+const JOB_COLS: &str = "id, name, source_location_id, source_subpath, dest_location_id, dest_subpath, mode, verify, excludes, created_at, on_conflict";
 
 fn row_job(r: &Row) -> rusqlite::Result<Job> {
     let excludes: String = r.get(8)?;
@@ -815,6 +835,7 @@ fn row_job(r: &Row) -> rusqlite::Result<Job> {
         mode: r.get(6)?,
         verify: r.get::<_, i64>(7)? != 0,
         excludes: serde_json::from_str(&excludes).unwrap_or_default(),
+        on_conflict: r.get(10)?,
         created_at: r.get(9)?,
         last_run: None,
     })
@@ -854,7 +875,7 @@ pub fn save_job(c: &Connection, input: &JobInput) -> Result<Job> {
         Some(id) if !id.is_empty() => {
             c.execute(
                 "UPDATE jobs SET name=?1, source_location_id=?2, source_subpath=?3, dest_location_id=?4,
-                 dest_subpath=?5, mode=?6, verify=?7, excludes=?8 WHERE id=?9",
+                 dest_subpath=?5, mode=?6, verify=?7, excludes=?8, on_conflict=?9 WHERE id=?10",
                 params![
                     input.name,
                     input.source_location_id,
@@ -864,6 +885,7 @@ pub fn save_job(c: &Connection, input: &JobInput) -> Result<Job> {
                     input.mode,
                     input.verify as i64,
                     excludes,
+                    input.on_conflict,
                     id
                 ],
             )?;
@@ -872,7 +894,7 @@ pub fn save_job(c: &Connection, input: &JobInput) -> Result<Job> {
         _ => {
             let id = uuid::Uuid::new_v4().to_string();
             c.execute(
-                &format!("INSERT INTO jobs({JOB_COLS}) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)"),
+                &format!("INSERT INTO jobs({JOB_COLS}) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)"),
                 params![
                     id,
                     input.name,
@@ -883,7 +905,8 @@ pub fn save_job(c: &Connection, input: &JobInput) -> Result<Job> {
                     input.mode,
                     input.verify as i64,
                     excludes,
-                    now()
+                    now(),
+                    input.on_conflict
                 ],
             )?;
             id
@@ -1056,6 +1079,7 @@ mod tests {
             mode: "add".into(),
             verify: true,
             excludes: vec!["*.iso".into()],
+            on_conflict: "newer_wins".into(),
         };
         let job = save_job(&c, &input).unwrap();
         assert_eq!(job.excludes, vec!["*.iso".to_string()]);

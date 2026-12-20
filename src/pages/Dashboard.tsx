@@ -120,7 +120,7 @@ function ProtectionRow({ p, store, total = false }: { p: FolderProtection; store
   return (
     <div className={`prot-row ${total ? "strong" : ""}`} style={total ? { borderTop: "1px solid var(--line)", paddingTop: 10 } : undefined}>
       <span className="folder">{p.folder}</span>
-      <div className="prot-bar" onClick={() => store.go("catalog")} title={`${formatCount(p.second_copy)} with a second copy · ${formatCount(safeOnly)} on a vault only · ${formatCount(p.unprotected)} not yet on a vault`}>
+      <div className="prot-bar" onClick={() => { store.setFocusPath(p.folder === "All" || p.folder === "Other" ? "" : p.folder); store.go("library"); }} title={`${formatCount(p.second_copy)} with a second copy · ${formatCount(safeOnly)} on a vault only · ${formatCount(p.unprotected)} not yet on a vault`}>
         <span className="prot-safer" style={{ width: `${pct(p.second_copy)}%` }} title={`${formatCount(p.second_copy)} files, ${formatBytes(p.second_copy_bytes)}: on a vault and in the cloud`} />
         <span className="prot-safe" style={{ width: `${pct(safeOnly)}%` }} title={`${formatCount(safeOnly)} files, ${formatBytes(p.on_vault_bytes - p.second_copy_bytes)}: on a vault`} />
         <span className="prot-open" style={{ width: `${pct(p.unprotected)}%` }} title={`${formatCount(p.unprotected)} files, ${formatBytes(p.unprotected_bytes)}: only on a device or the staging drive`} />

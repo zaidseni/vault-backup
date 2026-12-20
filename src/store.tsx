@@ -1,6 +1,6 @@
 import type { DriveHealth, Job, JobProgress, Location, OpState, PlanSummary, ScanProgress } from "./api";
 
-export type Page = "dashboard" | "locations" | "pending" | "jobs" | "catalog" | "duplicates" | "sessions" | "settings" | "files" | "activity";
+export type Page = "dashboard" | "locations" | "pending" | "jobs" | "library" | "sessions" | "settings" | "files" | "activity";
 
 export interface Toast {
   id: number;
@@ -33,6 +33,9 @@ export interface Store {
   /** Drive whose panel the Drives page should open. */
   focusDrive: string | null;
   setFocusDrive: (id: string | null) => void;
+  /** Folder the Library should open on (empty string for everything). */
+  focusPath: string | null;
+  setFocusPath: (path: string | null) => void;
   /** Last health reading per location (Windows' flag and the app's own evidence; SMART when read). */
   health: Record<string, DriveHealth>;
   /** Re-read a drive's health; `smart` also runs smartctl as administrator. */

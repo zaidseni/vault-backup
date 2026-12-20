@@ -7,6 +7,7 @@ mod engine;
 mod files;
 mod health;
 mod layout;
+mod library;
 mod locations;
 mod models;
 mod ops;
@@ -118,7 +119,11 @@ pub fn run() {
             commands::list_runs,
             commands::compare_job,
             commands::search_files,
-            commands::list_duplicates,
+            commands::library_folder,
+            commands::library_search,
+            commands::space_report,
+            commands::dedup_pairs,
+            commands::dedup_erase,
             commands::start_hash_candidates,
             commands::list_actions,
             commands::set_actions_status,

@@ -669,71 +669,6 @@ pub fn search_files(
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
-/// Duplicate groups. `within` only reports copies inside the same location
-/// (real wasted space); `all` also reports the same file across locations,
-/// which for a backup set is usually intended.
-pub fn duplicates(c: &Connection, scope: &str, limit: i64) -> Result<DupResult> {
-    let within = scope != "all";
-    let group_sql = if within {
-        "SELECT location_id, hash, size, COUNT(*) AS n FROM files
-         WHERE hash IS NOT NULL AND size > 0
-         GROUP BY location_id, hash, size HAVING n > 1
-         ORDER BY (n - 1) * size DESC LIMIT ?1"
-    } else {
-        "SELECT '' AS location_id, hash, size, COUNT(*) AS n FROM files
-         WHERE hash IS NOT NULL AND size > 0
-         GROUP BY hash, size HAVING n > 1
-         ORDER BY (n - 1) * size DESC LIMIT ?1"
-    };
-    let mut st = c.prepare(group_sql)?;
-    let raw: Vec<(String, String, i64, i64)> = st
-        .query_map(params![limit], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-        })?
-        .collect::<rusqlite::Result<_>>()?;
-
-    let mut by_hash = c.prepare(&format!(
-        "SELECT {FILE_COLS} FROM files f JOIN locations l ON l.id = f.location_id
-         WHERE f.hash = ?1 AND (?2 = '' OR f.location_id = ?2)
-         ORDER BY l.kind, l.name, f.rel_path"
-    ))?;
-    let mut groups = Vec::with_capacity(raw.len());
-    for (loc, hash, size, n) in raw {
-        let entries = by_hash
-            .query_map(params![hash, loc], row_file)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        groups.push(DupGroup {
-            hash,
-            size,
-            wasted_bytes: (n - 1) * size,
-            entries,
-        });
-    }
-
-    let total_sql = if within {
-        "SELECT COALESCE(SUM((n - 1) * size), 0) FROM (
-            SELECT size, COUNT(*) n FROM files WHERE hash IS NOT NULL AND size > 0
-            GROUP BY location_id, hash, size HAVING n > 1)"
-    } else {
-        "SELECT COALESCE(SUM((n - 1) * size), 0) FROM (
-            SELECT size, COUNT(*) n FROM files WHERE hash IS NOT NULL AND size > 0
-            GROUP BY hash, size HAVING n > 1)"
-    };
-    let total_wasted: i64 = c.query_row(total_sql, [], |r| r.get(0))?;
-    let unhashed_candidates: i64 = c.query_row(
-        "SELECT COUNT(*) FROM files f WHERE f.hash IS NULL AND f.size > 0 AND f.size IN (
-            SELECT size FROM files g WHERE g.location_id = f.location_id AND g.size > 0
-            GROUP BY size HAVING COUNT(*) > 1)",
-        [],
-        |r| r.get(0),
-    )?;
-    Ok(DupResult {
-        groups,
-        unhashed_candidates,
-        total_wasted,
-    })
-}
-
 /// Files without a hash that share their size with another file in the same
 /// location: the only ones worth hashing to confirm duplicates.
 pub fn unhashed_candidates(c: &Connection) -> Result<Vec<(String, String, i64)>> {
@@ -797,13 +732,14 @@ pub fn replace_pending_actions(c: &Connection, desired: &[NewAction]) -> Result<
             st.execute(params![a.kind, a.target_location_id, a.target_rel, a.source_location_id, a.source_rel, a.size, a.reason, ts, stamp])?;
         }
         // A rejection is remembered as long as the file it concerns is in
-        // the catalog (the planner leaves rejected files out of its queries).
+        // the catalog (the planner leaves rejected files out of its queries);
+        // so is an erase the owner asked for from the Library.
         c.execute(
-            "DELETE FROM actions WHERE seen_stamp <> ?1 AND status NOT IN ('done', 'rejected')",
+            "DELETE FROM actions WHERE seen_stamp <> ?1 AND seen_stamp <> 'user' AND status NOT IN ('done', 'rejected')",
             params![stamp],
         )?;
         c.execute(
-            "DELETE FROM actions WHERE status = 'rejected' AND seen_stamp <> ?1 AND NOT EXISTS (
+            "DELETE FROM actions WHERE (status = 'rejected' OR seen_stamp = 'user') AND seen_stamp <> ?1 AND NOT EXISTS (
                 SELECT 1 FROM files f WHERE
                     (actions.kind IN ('delete', 'release') AND f.location_id = actions.target_location_id AND f.rel_path = actions.target_rel)
                  OR (actions.kind NOT IN ('delete', 'release') AND f.location_id = actions.source_location_id AND f.rel_path = actions.source_rel))",
@@ -821,6 +757,27 @@ pub fn replace_pending_actions(c: &Connection, desired: &[NewAction]) -> Result<
             Err(e)
         }
     }
+}
+
+/// Changes the owner asked for directly (Library erases): pending rows the
+/// planner keeps across rebuilds until the file they concern leaves the
+/// catalog. A row the planner already proposes keeps its decision.
+pub fn add_user_actions(c: &Connection, desired: &[NewAction]) -> Result<usize> {
+    let ts = now();
+    let mut st = c.prepare(
+        "INSERT INTO actions(kind, target_location_id, target_rel, source_location_id, source_rel, size, reason, status, created_at, updated_at, seen_stamp)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?8, 'user')
+         ON CONFLICT(kind, target_location_id, target_rel, source_location_id) DO UPDATE SET
+            status = CASE WHEN actions.status IN ('approved', 'rejected', 'pending') THEN actions.status ELSE 'pending' END,
+            note = CASE WHEN actions.status IN ('approved', 'rejected', 'pending') THEN actions.note ELSE NULL END,
+            reason = CASE WHEN actions.status IN ('approved', 'rejected', 'pending') THEN actions.reason ELSE excluded.reason END,
+            updated_at = CASE WHEN actions.status IN ('approved', 'rejected', 'pending') THEN actions.updated_at ELSE excluded.updated_at END",
+    )?;
+    let mut n = 0;
+    for a in desired {
+        n += st.execute(params![a.kind, a.target_location_id, a.target_rel, a.source_location_id, a.source_rel, a.size, a.reason, ts])?;
+    }
+    Ok(n)
 }
 
 pub fn list_actions(
@@ -1150,7 +1107,7 @@ mod tests {
     }
 
     #[test]
-    fn catalog_search_duplicates_and_prune() {
+    fn catalog_search_candidates_and_prune() {
         let (db, c, dir) = fresh();
         db_insert(&c);
         // search
@@ -1159,15 +1116,7 @@ mod tests {
         assert_eq!(search_files(&c, "x copy", None, 50).unwrap().len(), 1);
         assert_eq!(search_files(&c, "100%", None, 50).unwrap().len(), 1, "LIKE wildcards are escaped");
         assert_eq!(search_files(&c, "", Some("two"), 50).unwrap().len(), 1);
-        // duplicates
-        let within = duplicates(&c, "within", 10).unwrap();
-        assert_eq!(within.groups.len(), 1);
-        assert_eq!(within.groups[0].entries.len(), 2);
-        assert_eq!(within.total_wasted, 10);
-        assert_eq!(within.unhashed_candidates, 2);
-        let all = duplicates(&c, "all", 10).unwrap();
-        assert_eq!(all.groups[0].entries.len(), 3);
-        assert_eq!(all.total_wasted, 20);
+        // duplicate candidates (grouping itself lives in library.rs)
         assert_eq!(unhashed_candidates(&c).unwrap().len(), 2);
         // stats
         let (count, bytes, last) = location_stats(&c, "one").unwrap();

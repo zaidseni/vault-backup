@@ -7,8 +7,7 @@ import Dashboard from "./pages/Dashboard";
 import Locations from "./pages/Locations";
 import Pending from "./pages/Pending";
 import Jobs from "./pages/Jobs";
-import Catalog from "./pages/Catalog";
-import Duplicates from "./pages/Duplicates";
+import Library from "./pages/Library";
 import Sessions from "./pages/Sessions";
 import Settings from "./pages/Settings";
 import Files from "./pages/Files";
@@ -18,8 +17,7 @@ const NAV: { page: Page; label: string; icon: string }[] = [
   { page: "dashboard", label: "Overview", icon: "◫" },
   { page: "locations", label: "Drives & vaults", icon: "⛁" },
   { page: "pending", label: "Pending changes", icon: "☑" },
-  { page: "catalog", label: "Catalog", icon: "⌕" },
-  { page: "duplicates", label: "Duplicates", icon: "≡" },
+  { page: "library", label: "Library", icon: "▦" },
   { page: "jobs", label: "Manual jobs", icon: "⇄" },
   { page: "files", label: "Files", icon: "▤" },
   { page: "activity", label: "Activity", icon: "◔" },
@@ -54,6 +52,7 @@ export default function App() {
   }, [refreshOps]); // eslint-disable-line react-hooks/exhaustive-deps
   const [focusVault, setFocusVault] = useState<string | null>(null);
   const [focusDrive, setFocusDrive] = useState<string | null>(null);
+  const [focusPath, setFocusPath] = useState<string | null>(null);
   const [health, setHealth] = useState<Record<string, DriveHealth>>({});
   const checkHealth = useCallback(async (id: string, smart = false, deviceType?: string) => {
     try {
@@ -325,7 +324,7 @@ export default function App() {
     return () => { disposed = true; unlisteners.forEach((u) => u()); };
   }, [refresh, toast, pushPrompt, offerVaultReview]);
 
-  const store: Store = { locations, jobs, scans, runs, applies, fileOps, fileErrors, dismissFileOp, opStates, setPaused, plan, focusVault, setFocusVault, focusDrive, setFocusDrive, health, checkHealth, loading, refresh, refreshPlan, toast, go: setPage };
+  const store: Store = { locations, jobs, scans, runs, applies, fileOps, fileErrors, dismissFileOp, opStates, setPaused, plan, focusVault, setFocusVault, focusDrive, setFocusDrive, focusPath, setFocusPath, health, checkHealth, loading, refresh, refreshPlan, toast, go: setPage };
   const busy =
     Object.values(scans).filter((s) => !s.done).length +
     Object.values(runs).filter((r) => !r.done).length +
@@ -363,8 +362,7 @@ export default function App() {
         {page === "locations" && <Locations store={store} />}
         {page === "pending" && <Pending store={store} />}
         {page === "jobs" && <Jobs store={store} />}
-        {page === "catalog" && <Catalog store={store} />}
-        {page === "duplicates" && <Duplicates store={store} />}
+        {page === "library" && <Library store={store} />}
         {page === "sessions" && <Sessions store={store} />}
         {page === "files" && <Files store={store} />}
         {page === "activity" && <Activity store={store} />}

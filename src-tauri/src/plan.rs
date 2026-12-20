@@ -474,7 +474,8 @@ fn vault_same_path(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) -> Re
 }
 
 /// Same content under different names on two or more vaults: keep the copy
-/// that is not in Unprocessed and most recent, erase the rest.
+/// the keep rule picks (assigned vault, outside Unprocessed, shortest path,
+/// oldest), erase the rest.
 fn vault_same_content(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) -> Result<()> {
     let mut dups = conn.prepare(
         "SELECT f.hash FROM files f JOIN locations l ON l.id = f.location_id
@@ -500,7 +501,11 @@ fn vault_same_content(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) ->
         if distinct_paths.len() < 2 {
             continue; // same path everywhere: vault_same_path already handled it
         }
-        let Some(keep) = copies.iter().max_by_key(|c| (!c.1.starts_with("Unprocessed/"), c.3, std::cmp::Reverse(c.1.len()))) else { continue };
+        // The Library's keep rule, so both show the same keeper.
+        let Some(keep) = copies.iter().max_by_key(|c| {
+            let assigned = ctx.vault_for(&c.1).filter(|(_, a)| *a).map(|(v, _)| v.id.as_str());
+            crate::library::keeper_rank(&c.0, &c.1, c.3, assigned, false)
+        }) else { continue };
         let keep_name = ctx.name(&keep.0);
         if !ctx.is_fresh(&keep.0) {
             continue;

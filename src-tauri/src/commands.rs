@@ -826,10 +826,92 @@ pub fn search_files(
     .map_err(err)
 }
 
+// ------------------------------------------------------------------ library
+
+/// One folder of the Library: everything the catalog knows under `path`,
+/// merged across drives, with metrics (design v4 §6).
 #[tauri::command]
-pub fn list_duplicates(state: State<AppState>, scope: Option<String>, limit: Option<i64>) -> CmdResult<DupResult> {
-    let conn = state.db.conn().map_err(err)?;
-    db::duplicates(&conn, scope.as_deref().unwrap_or("within"), limit.unwrap_or(200).clamp(1, 2000)).map_err(err)
+pub async fn library_folder(state: State<'_, AppState>, path: String, limit: Option<usize>) -> CmdResult<FolderView> {
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = db.conn().map_err(err)?;
+        crate::library::folder_view(&conn, &path, limit.unwrap_or(2000).clamp(50, 10_000)).map_err(err)
+    })
+    .await
+    .map_err(err)?
+}
+
+#[tauri::command]
+pub async fn library_search(state: State<'_, AppState>, query: String, limit: Option<usize>) -> CmdResult<Vec<LibNode>> {
+    if query.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = db.conn().map_err(err)?;
+        crate::library::search(&conn, &query, limit.unwrap_or(500).clamp(10, 5000)).map_err(err)
+    })
+    .await
+    .map_err(err)?
+}
+
+/// Locations with their online flags resolved against the drives here now.
+fn resolved_locations(conn: &rusqlite::Connection) -> anyhow::Result<Vec<Location>> {
+    let mut locs = db::list_locations(conn)?;
+    let disks = locations::list_disks();
+    for l in locs.iter_mut() {
+        if locations::resolve(l, &disks) {
+            db::update_location_meta(conn, l)?;
+        }
+    }
+    Ok(locs)
+}
+
+/// Space per vault and what would free some.
+#[tauri::command]
+pub async fn space_report(state: State<'_, AppState>) -> CmdResult<SpaceReport> {
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = db.conn().map_err(err)?;
+        let locs = resolved_locations(&conn).map_err(err)?;
+        crate::library::space_report(&conn, &locs).map_err(err)
+    })
+    .await
+    .map_err(err)?
+}
+
+/// Duplicates on the vaults as folder pairs, keeper chosen by the keep rule.
+#[tauri::command]
+pub async fn dedup_pairs(state: State<'_, AppState>, opts: DedupOptions, limit: Option<usize>) -> CmdResult<DupReport> {
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = db.conn().map_err(err)?;
+        let locs = resolved_locations(&conn).map_err(err)?;
+        crate::library::dedup_pairs(&conn, &opts, &locs, limit.unwrap_or(300).clamp(10, 2000)).map_err(err)
+    })
+    .await
+    .map_err(err)?
+}
+
+/// Ask for one pair's extra copies to be erased: pending changes for the
+/// Pending page, never a direct delete.
+#[tauri::command]
+pub async fn dedup_erase(app: AppHandle, state: State<'_, AppState>, opts: DedupOptions, key: String) -> CmdResult<usize> {
+    let db = state.db.clone();
+    let n = tauri::async_runtime::spawn_blocking(move || {
+        let conn = db.conn().map_err(err)?;
+        let locs = resolved_locations(&conn).map_err(err)?;
+        crate::library::dedup_erase(&conn, &opts, &locs, &key).map_err(err)
+    })
+    .await
+    .map_err(err)??;
+    if n > 0 {
+        if let Some(summary) = ops::current_plan(&app) {
+            use tauri::Emitter;
+            let _ = app.emit("plan-updated", &summary);
+        }
+    }
+    Ok(n)
 }
 
 #[tauri::command]

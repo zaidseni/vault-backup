@@ -255,19 +255,158 @@ pub struct FileEntry {
     pub last_seen: String,
 }
 
+// ------------------------------------------------------------- the Library
+
+/// One drive's share of a Library row.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DupGroup {
-    pub hash: String,
-    pub size: i64,
-    pub wasted_bytes: i64,
-    pub entries: Vec<FileEntry>,
+pub struct Holder {
+    pub location_id: String,
+    pub files: i64,
+    pub bytes: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DupResult {
-    pub groups: Vec<DupGroup>,
-    pub unhashed_candidates: i64,
+/// One row of the Library: a folder or a file, merged across every drive.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LibNode {
+    pub name: String,
+    /// Path inside the standard layout, with `/`.
+    pub path: String,
+    pub is_dir: bool,
+    /// Distinct paths underneath (1 for a file).
+    pub files: i64,
+    pub bytes: i64,
+    /// Newest modification time underneath (seconds).
+    pub mtime: i64,
+    /// Extension family; empty for folders.
+    pub family: String,
+    /// Paths with a copy on a vault.
+    pub on_vault: i64,
+    /// Of those, paths also in the cloud folder.
+    pub in_cloud: i64,
+    /// Paths only on a device or the staging drive.
+    pub only_source: i64,
+    /// Paths whose vault copy has a checksum.
+    pub hashed: i64,
+    /// Files only: extra copies inside one of its drives or on another vault.
+    pub extra_copies: i64,
+    pub holders: Vec<Holder>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FamilyStat {
+    pub family: String,
+    pub files: i64,
+    pub bytes: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FolderView {
+    pub path: String,
+    /// The folder itself: totals and protection.
+    pub summary: LibNode,
+    pub families: Vec<FamilyStat>,
+    pub children: Vec<LibNode>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FolderBytes {
+    pub folder: String,
+    pub files: i64,
+    pub bytes: i64,
+}
+
+/// Files on a vault under a folder that is assigned to another vault.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Misplaced {
+    pub folder: String,
+    pub files: i64,
+    pub bytes: i64,
+    pub assigned_to: String,
+    pub assigned_name: String,
+}
+
+/// Space on one vault (or the staging drive) and what would free some.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DriveSpace {
+    pub location_id: String,
+    pub name: String,
+    pub kind: String,
+    pub online: bool,
+    pub total_bytes: Option<i64>,
+    pub free_bytes: Option<i64>,
+    pub used_files: i64,
+    pub used_bytes: i64,
+    pub by_folder: Vec<FolderBytes>,
+    /// Extra copies inside this drive (by checksum).
+    pub dup_files: i64,
+    pub dup_wasted: i64,
+    /// Erases and releases waiting in Pending for this drive.
+    pub pending_files: i64,
+    pub pending_bytes: i64,
+    pub misplaced: Vec<Misplaced>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SpaceReport {
+    pub drives: Vec<DriveSpace>,
+}
+
+/// How duplicates are grouped and which copy is kept (design v4 §7).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DedupOptions {
+    /// "within": extra copies inside one vault; "vaults": the same file on two vaults.
+    #[serde(default)]
+    pub scope: String,
+    /// Tie-break by the newest copy instead of the oldest.
+    #[serde(default)]
+    pub newest: bool,
+    /// Ignore files smaller than this (bytes).
+    #[serde(default)]
+    pub min_size: i64,
+    /// Only pairs with a side under this folder.
+    #[serde(default)]
+    pub prefix: Option<String>,
+    /// Only pairs with a side on this drive.
+    #[serde(default)]
+    pub location_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DupSample {
+    pub keep_rel: String,
+    pub other_rel: String,
+    pub size: i64,
+}
+
+/// Every duplicate between one keeper folder and one other folder, as one row.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DupPair {
+    pub key: String,
+    pub keep_location_id: String,
+    pub keep_name: String,
+    pub keep_folder: String,
+    pub other_location_id: String,
+    pub other_name: String,
+    pub other_folder: String,
+    /// Extra copies that would be erased.
+    pub files: i64,
+    pub bytes: i64,
+    /// Of those, erases already waiting or approved in Pending.
+    pub proposed: i64,
+    /// Copies the owner refused to erase earlier (left alone).
+    pub rejected: i64,
+    pub sample: Vec<DupSample>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DupReport {
+    pub pairs: Vec<DupPair>,
+    /// Duplicate groups behind the pairs.
+    pub groups: i64,
     pub total_wasted: i64,
+    pub unhashed_candidates: i64,
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

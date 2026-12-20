@@ -1,7 +1,8 @@
 # Vault Backup v4: design draft (2026-12-20)
 
-Status: decisions taken 2026-12-20 (section 11); **M6 built 2026-12-20**
-(uncommitted at the time of writing): icon-rail sidebar (`Ctrl+B`, remembered),
+Status: decisions taken 2026-12-20 (section 11); **M6 built and committed
+2026-12-20 (6925a72)**; **M7 built 2026-12-20** (see "M7 built" below).
+M6 delivered: icon-rail sidebar (`Ctrl+B`, remembered),
 `?` popovers instead of page paragraphs, drive identity by volume serial and
 hardware serial with "formatted drive" re-adoption, Drives & vaults as a table
 with in-place panels and collapsed groups, the "Is my data safe?" Overview
@@ -13,7 +14,35 @@ Files (not bundled yet: see M6 open items). Section 12 gives the order.
 
 M6 open items: bundle `smartctl.exe` with the GPL text and source archive;
 periodic SMART re-read (every 30 min) is not wired because each read is a UAC
-prompt; the Library (section 6) still opens the old Catalog from the bars.
+prompt.
+
+M7 built 2026-12-20: `src-tauri/src/library.rs` and `src/pages/Library.tsx`
+replace the Catalog and Duplicates pages (both deleted). **Browse**: one tree
+merged across every drive by path (case-insensitive), lazy folder loading,
+breadcrumbs, a search box over every drive, a metrics header per folder
+(files, bytes, protection bar on a vault / also in the cloud / only on a
+device or staging, size by extension family) and rows with name, size, files,
+*where* (one chip per drive, dashed when offline, with the share of the
+folder it holds), *protected*, checksum share, modified; a `×N` badge on
+files with extra copies inside one of their drives or on another vault.
+Folder actions: assign a standard folder's vault, "Duplicates here", open in
+Explorer on a connected drive. **Space**: per vault and staging drive a bar by
+standard folder over the drive's capacity, plus "would free space": extra
+copies inside the drive, erases waiting in Pending, folders assigned to
+another vault, the drive's trash (connected drives only). **Duplicates**:
+vaults only (devices and staging are sources); scopes *inside one vault* and
+*on two vaults*; the keep rule of section 7 (`library::keeper_rank`, now also
+used by the planner's same-content pass so both agree); groups clustered as
+(keeper folder, other folder) pairs with a sample of 12 files; tie-break
+oldest/newest and a minimum size, remembered in localStorage; each "Erase"
+creates pending `delete` actions with the keeper recorded (`seen_stamp =
+'user'`, kept across plan rebuilds until the file leaves the catalog) and
+nothing is erased until approved and applied, through the drive's trash.
+
+M7 left out: the head-hash prefilter (the catalog's full BLAKE3 is the cache),
+similar-photo matching, thumbnails, and "propose a move to another vault"
+(belongs with M8's rules). The Overview's protection bars open the Library at
+that folder.
 
 ## 0. What prompted it
 

@@ -418,17 +418,117 @@ export interface FileEntry {
   last_seen: string;
 }
 
-export interface DupGroup {
-  hash: string;
-  size: number;
-  wasted_bytes: number;
-  entries: FileEntry[];
+export interface Holder {
+  location_id: string;
+  files: number;
+  bytes: number;
 }
 
-export interface DupResult {
-  groups: DupGroup[];
-  unhashed_candidates: number;
+export type Family = "photos" | "video" | "audio" | "documents" | "archives" | "other";
+
+/** One row of the Library: a folder or a file, merged across every drive. */
+export interface LibNode {
+  name: string;
+  path: string;
+  is_dir: boolean;
+  files: number;
+  bytes: number;
+  mtime: number;
+  family: Family | "";
+  on_vault: number;
+  in_cloud: number;
+  only_source: number;
+  hashed: number;
+  extra_copies: number;
+  holders: Holder[];
+}
+
+export interface FamilyStat {
+  family: Family;
+  files: number;
+  bytes: number;
+}
+
+export interface FolderView {
+  path: string;
+  summary: LibNode;
+  families: FamilyStat[];
+  children: LibNode[];
+  truncated: boolean;
+}
+
+export interface FolderBytes {
+  folder: string;
+  files: number;
+  bytes: number;
+}
+
+export interface Misplaced {
+  folder: string;
+  files: number;
+  bytes: number;
+  assigned_to: string;
+  assigned_name: string;
+}
+
+export interface DriveSpace {
+  location_id: string;
+  name: string;
+  kind: LocationKind;
+  online: boolean;
+  total_bytes: number | null;
+  free_bytes: number | null;
+  used_files: number;
+  used_bytes: number;
+  by_folder: FolderBytes[];
+  dup_files: number;
+  dup_wasted: number;
+  pending_files: number;
+  pending_bytes: number;
+  misplaced: Misplaced[];
+}
+
+export interface SpaceReport {
+  drives: DriveSpace[];
+}
+
+export type DedupScope = "within" | "vaults";
+
+export interface DedupOptions {
+  scope: DedupScope;
+  newest: boolean;
+  min_size: number;
+  prefix?: string | null;
+  location_id?: string | null;
+}
+
+export interface DupSample {
+  keep_rel: string;
+  other_rel: string;
+  size: number;
+}
+
+export interface DupPair {
+  key: string;
+  keep_location_id: string;
+  keep_name: string;
+  keep_folder: string;
+  other_location_id: string;
+  other_name: string;
+  other_folder: string;
+  files: number;
+  bytes: number;
+  proposed: number;
+  rejected: number;
+  sample: DupSample[];
+}
+
+export interface DupReport {
+  pairs: DupPair[];
+  groups: number;
   total_wasted: number;
+  unhashed_candidates: number;
+  truncated: boolean;
 }
 
 export type DiffStatus =
@@ -518,8 +618,11 @@ export const api = {
       locationId: locationId ?? null,
       limit,
     }),
-  listDuplicates: (scope: "within" | "all", limit = 200) =>
-    invoke<DupResult>("list_duplicates", { scope, limit }),
+  libraryFolder: (path: string, limit = 2000) => invoke<FolderView>("library_folder", { path, limit }),
+  librarySearch: (query: string, limit = 500) => invoke<LibNode[]>("library_search", { query, limit }),
+  spaceReport: () => invoke<SpaceReport>("space_report"),
+  dedupPairs: (opts: DedupOptions, limit = 300) => invoke<DupReport>("dedup_pairs", { opts, limit }),
+  dedupErase: (opts: DedupOptions, key: string) => invoke<number>("dedup_erase", { opts, key }),
   startHashCandidates: () => invoke<string>("start_hash_candidates"),
 
   standardFolders: () => invoke<string[]>("standard_folders"),

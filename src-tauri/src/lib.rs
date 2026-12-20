@@ -25,6 +25,18 @@ use tauri::Manager;
 
 /// Shared application state: the catalog database and the cancellation
 /// flags of every long-running operation (scans, hashing, backup runs).
+/// "1.2 GB" style, for messages.
+pub fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut v = bytes as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i < UNITS.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 { format!("{bytes} B") } else { format!("{v:.1} {}", UNITS[i]) }
+}
+
 pub struct AppState {
     pub db: db::Db,
     pub ops: Mutex<HashMap<String, ops::OpFlags>>,
@@ -67,6 +79,11 @@ pub fn run() {
             commands::list_sessions,
             commands::get_settings,
             commands::set_settings,
+            commands::reset_settings,
+            commands::catalog_info,
+            commands::maintain,
+            commands::backup_catalog,
+            commands::open_data_folder,
             commands::recommendation,
             commands::list_trash,
             commands::list_dir,

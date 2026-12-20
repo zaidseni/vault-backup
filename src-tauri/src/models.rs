@@ -312,6 +312,39 @@ pub struct Settings {
     /// Days a trash batch is kept before automatic purge; 0 = only by hand.
     pub trash_keep_days: u32,
     pub pause_auto_scans: bool,
+    /// "system" | "dark" | "light".
+    #[serde(default = "default_theme")]
+    pub theme: String,
+    /// Text size in percent (90-130).
+    #[serde(default = "default_scale")]
+    pub ui_scale: u32,
+}
+
+fn default_theme() -> String {
+    "system".to_string()
+}
+
+fn default_scale() -> u32 {
+    100
+}
+
+/// Facts about the catalog and the app's data folder, for Settings.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CatalogInfo {
+    pub data_dir: String,
+    pub catalog_path: String,
+    pub catalog_bytes: i64,
+    pub files: i64,
+    pub locations: i64,
+    pub actions_pending: i64,
+    pub actions_approved: i64,
+    pub actions_done: i64,
+    pub scans: i64,
+    pub sessions: i64,
+    pub runs: i64,
+    pub worker_temp_files: i64,
+    pub worker_temp_bytes: i64,
+    pub quarantined_catalogs: i64,
 }
 
 /// A source drive that holds files waiting for a target.

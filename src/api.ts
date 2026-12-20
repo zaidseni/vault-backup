@@ -168,7 +168,28 @@ export interface Settings {
   default_conflict: ConflictPolicy;
   trash_keep_days: number;
   pause_auto_scans: boolean;
+  theme: "system" | "dark" | "light";
+  ui_scale: number;
 }
+
+export interface CatalogInfo {
+  data_dir: string;
+  catalog_path: string;
+  catalog_bytes: number;
+  files: number;
+  locations: number;
+  actions_pending: number;
+  actions_approved: number;
+  actions_done: number;
+  scans: number;
+  sessions: number;
+  runs: number;
+  worker_temp_files: number;
+  worker_temp_bytes: number;
+  quarantined_catalogs: number;
+}
+
+export type MaintenanceKind = "plan" | "history" | "worker_temp" | "compact" | "quarantined";
 
 export interface RecommendedSource {
   location_id: string;
@@ -450,6 +471,11 @@ export const api = {
   listSessions: (limit = 20) => invoke<Session[]>("list_sessions", { limit }),
   getSettings: () => invoke<Settings>("get_settings"),
   setSettings: (settings: Settings) => invoke<Settings>("set_settings", { settings }),
+  resetSettings: () => invoke<Settings>("reset_settings"),
+  catalogInfo: () => invoke<CatalogInfo>("catalog_info"),
+  maintain: (kind: MaintenanceKind) => invoke<string>("maintain", { kind }),
+  backupCatalog: (destDir: string) => invoke<string>("backup_catalog", { destDir }),
+  openDataFolder: () => invoke<void>("open_data_folder"),
   recommendation: () => invoke<Recommendation>("recommendation"),
   listTrash: (locationId: string) => invoke<TrashBatch[]>("list_trash", { locationId }),
   listDir: (path: string) => invoke<DirListing>("list_dir", { path }),

@@ -212,6 +212,21 @@ impl Db {
         eprintln!("catalog was corrupt and has been moved aside (.corrupt-{stamp})");
     }
 
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// A consistent copy of the catalog at `dest`, made by SQLite itself
+    /// (`VACUUM INTO`), safe while the app is running.
+    pub fn backup_to(&self, dest: &Path) -> Result<()> {
+        if dest.exists() {
+            anyhow::bail!("{} already exists", dest.display());
+        }
+        let conn = self.conn()?;
+        conn.execute("VACUUM INTO ?1", params![dest.to_string_lossy().to_string()])?;
+        Ok(())
+    }
+
     /// Open a fresh connection. Each long-running operation uses its own so
     /// scans, backup runs and UI queries never block each other.
     pub fn conn(&self) -> Result<Connection> {
@@ -391,6 +406,15 @@ pub fn all_settings(c: &Connection) -> Result<std::collections::HashMap<String, 
     let mut st = c.prepare("SELECT key, value FROM settings")?;
     let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+pub fn clear_settings(c: &Connection) -> Result<()> {
+    c.execute("DELETE FROM settings", [])?;
+    Ok(())
+}
+
+pub fn count(c: &Connection, sql: &str) -> Result<i64> {
+    Ok(c.query_row(sql, [], |r| r.get(0))?)
 }
 
 pub fn set_setting(c: &Connection, key: &str, value: &str) -> Result<()> {

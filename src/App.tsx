@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { applyAppearance, applySavedAppearance } from "./theme";
 import { api, errorText, type DriveEvent, type Job, type JobProgress, type Location, type PlanSummary, type ScanProgress } from "./api";
 import type { Page, Store, Toast } from "./store";
 import Prompts, { type Prompt, type PromptInput } from "./components/Prompts";
@@ -97,6 +98,12 @@ export default function App() {
     const timer = window.setInterval(() => void refresh(), 15000);
     return () => window.clearInterval(timer);
   }, [refresh]);
+
+  // Theme and text size: last used at once, then the saved setting.
+  useEffect(() => {
+    applySavedAppearance();
+    api.getSettings().then((s) => applyAppearance(s.theme, s.ui_scale)).catch(() => {});
+  }, []);
 
   // Offer to review a vault's changes once per connection, when nothing is
   // still scanning it.

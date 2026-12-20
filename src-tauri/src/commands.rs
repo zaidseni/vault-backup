@@ -8,7 +8,7 @@ use crate::trash;
 use anyhow::anyhow;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 
 type CmdResult<T> = Result<T, String>;
 
@@ -449,6 +449,154 @@ pub fn catalog_health(state: State<AppState>) -> CmdResult<String> {
         db::Health::Corrupt(d) => format!("damaged: {d}"),
         db::Health::Unavailable(d) => format!("could not be checked: {d}"),
     })
+}
+
+// ----------------------------------------------------------- maintenance
+
+#[tauri::command]
+pub fn reset_settings(app: AppHandle, state: State<AppState>) -> CmdResult<Settings> {
+    let conn = state.db.conn().map_err(err)?;
+    let s = schedule::reset_settings(&conn).map_err(err)?;
+    crate::tray::sync_autostart(&app, s.start_with_windows);
+    Ok(s)
+}
+
+fn worker_temp_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|b| std::path::PathBuf::from(b).join("vault-backup").join("worker"))
+}
+
+fn dir_totals(dir: &std::path::Path) -> (i64, i64) {
+    std::fs::read_dir(dir)
+        .map(|rd| rd.flatten().filter_map(|e| e.metadata().ok()).filter(|m| m.is_file()).fold((0, 0), |(n, b), m| (n + 1, b + m.len() as i64)))
+        .unwrap_or((0, 0))
+}
+
+/// Facts for the Settings page: where the data lives and how big it is.
+#[tauri::command]
+pub async fn catalog_info(app: AppHandle, state: State<'_, AppState>) -> CmdResult<CatalogInfo> {
+    let db = state.db.clone();
+    let data_dir = app.path().app_data_dir().map_err(err)?;
+    tauri::async_runtime::spawn_blocking(move || -> CmdResult<CatalogInfo> {
+        let conn = db.conn().map_err(err)?;
+        let size_of = |p: &std::path::Path| std::fs::metadata(p).map(|m| m.len() as i64).unwrap_or(0);
+        let path = db.path().to_path_buf();
+        let wal = std::path::PathBuf::from(format!("{}-wal", path.display()));
+        let (wt_files, wt_bytes) = worker_temp_dir().map(|d| dir_totals(&d)).unwrap_or((0, 0));
+        let quarantined = std::fs::read_dir(&data_dir)
+            .map(|rd| rd.flatten().filter(|e| e.file_name().to_string_lossy().contains(".corrupt-") && !e.file_name().to_string_lossy().ends_with("-wal") && !e.file_name().to_string_lossy().ends_with("-shm")).count() as i64)
+            .unwrap_or(0);
+        let q = |sql: &str| db::count(&conn, sql).map_err(err);
+        Ok(CatalogInfo {
+            data_dir: data_dir.to_string_lossy().to_string(),
+            catalog_path: path.to_string_lossy().to_string(),
+            catalog_bytes: size_of(&path) + size_of(&wal),
+            files: q("SELECT COUNT(*) FROM files")?,
+            locations: q("SELECT COUNT(*) FROM locations")?,
+            actions_pending: q("SELECT COUNT(*) FROM actions WHERE status = 'pending'")?,
+            actions_approved: q("SELECT COUNT(*) FROM actions WHERE status = 'approved'")?,
+            actions_done: q("SELECT COUNT(*) FROM actions WHERE status IN ('done', 'failed', 'rejected')")?,
+            scans: q("SELECT COUNT(*) FROM scans")?,
+            sessions: q("SELECT COUNT(*) FROM sessions")?,
+            runs: q("SELECT COUNT(*) FROM runs")?,
+            worker_temp_files: wt_files,
+            worker_temp_bytes: wt_bytes,
+            quarantined_catalogs: quarantined,
+        })
+    })
+    .await
+    .map_err(err)?
+}
+
+/// Housekeeping chosen on the Settings page. Nothing here touches a file
+/// on a drive; only the app's own records and temp files.
+#[tauri::command]
+pub async fn maintain(app: AppHandle, state: State<'_, AppState>, kind: String) -> CmdResult<String> {
+    let db = state.db.clone();
+    let busy = !ops::active(&app).is_empty();
+    let app2 = app.clone();
+    tauri::async_runtime::spawn_blocking(move || -> CmdResult<String> {
+        let conn = db.conn().map_err(err)?;
+        match kind.as_str() {
+            "plan" => {
+                if busy {
+                    return Err("Wait for the running operations to finish (or stop them) first".to_string());
+                }
+                let n = conn.execute("DELETE FROM actions WHERE status = 'pending'", []).map_err(err)?;
+                drop(conn);
+                ops::rebuild_plan(&app2);
+                Ok(format!("Cleared {n} proposed changes and rebuilt the plan from the catalog. Your approvals and rejections were kept."))
+            }
+            "history" => {
+                let a = conn.execute("DELETE FROM actions WHERE status IN ('done', 'failed')", []).map_err(err)?;
+                let s = conn.execute("DELETE FROM scans WHERE id NOT IN (SELECT MAX(id) FROM scans GROUP BY location_id)", []).map_err(err)?;
+                let cutoff = (chrono::Utc::now() - chrono::Duration::days(90)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                let r = conn.execute("DELETE FROM runs WHERE started_at < ?1", rusqlite::params![cutoff]).map_err(err)?;
+                let se = conn.execute("DELETE FROM sessions WHERE started_at < ?1", rusqlite::params![cutoff]).map_err(err)?;
+                Ok(format!("Removed {a} finished changes, {s} old scan entries, {r} job runs and {se} sessions older than 90 days. The latest scan of every drive was kept."))
+            }
+            "worker_temp" => {
+                let Some(dir) = worker_temp_dir() else { return Ok("No temp folder to clear".to_string()) };
+                let (n, b) = dir_totals(&dir);
+                if let Ok(rd) = std::fs::read_dir(&dir) {
+                    for e in rd.flatten() {
+                        let _ = std::fs::remove_file(e.path());
+                    }
+                }
+                Ok(format!("Removed {n} temp file(s), {}", crate::format_bytes(b as u64)))
+            }
+            "compact" => {
+                if busy {
+                    return Err("Wait for the running operations to finish (or stop them) first".to_string());
+                }
+                let before = std::fs::metadata(db.path()).map(|m| m.len()).unwrap_or(0);
+                conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA optimize;").map_err(err)?;
+                let after = std::fs::metadata(db.path()).map(|m| m.len()).unwrap_or(0);
+                Ok(format!("Catalog compacted: {} before, {} after", crate::format_bytes(before), crate::format_bytes(after)))
+            }
+            "quarantined" => {
+                let dir = db.path().parent().map(|p| p.to_path_buf()).ok_or("no data folder")?;
+                let mut n = 0;
+                if let Ok(rd) = std::fs::read_dir(&dir) {
+                    for e in rd.flatten() {
+                        if e.file_name().to_string_lossy().contains(".corrupt-") && std::fs::remove_file(e.path()).is_ok() {
+                            n += 1;
+                        }
+                    }
+                }
+                Ok(format!("Removed {n} file(s) of old, damaged catalogs"))
+            }
+            other => Err(format!("unknown maintenance task '{other}'")),
+        }
+    })
+    .await
+    .map_err(err)?
+}
+
+/// A copy of the catalog in `dest_dir`, named with the date. Keep one on a
+/// vault: retired-vault records, approvals and folder assignments live
+/// only in the catalog.
+#[tauri::command]
+pub async fn backup_catalog(state: State<'_, AppState>, dest_dir: String) -> CmdResult<String> {
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || -> CmdResult<String> {
+        let dir = std::path::PathBuf::from(dest_dir.trim());
+        if !dir.is_dir() {
+            return Err(format!("Folder not found: {}", dir.display()));
+        }
+        let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
+        let dest = dir.join(format!("vault-backup-catalog-{stamp}.sqlite"));
+        db.backup_to(&dest).map_err(err)?;
+        Ok(dest.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(err)?
+}
+
+#[tauri::command]
+pub fn open_data_folder(app: AppHandle) -> CmdResult<()> {
+    use tauri_plugin_opener::OpenerExt;
+    let dir = app.path().app_data_dir().map_err(err)?;
+    app.opener().open_path(dir.to_string_lossy().to_string(), None::<&str>).map_err(err)
 }
 
 // --------------------------------------------------------------------- plan

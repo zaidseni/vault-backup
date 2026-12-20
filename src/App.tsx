@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api, errorText, type Job, type JobProgress, type Location, type ScanProgress } from "./api";
+import { api, errorText, type DriveEvent, type Job, type JobProgress, type Location, type PlanSummary, type ScanProgress } from "./api";
 import type { Page, Store, Toast } from "./store";
+import Prompts, { type Prompt, type PromptInput } from "./components/Prompts";
 import Dashboard from "./pages/Dashboard";
 import Locations from "./pages/Locations";
+import Pending from "./pages/Pending";
 import Jobs from "./pages/Jobs";
 import Catalog from "./pages/Catalog";
 import Duplicates from "./pages/Duplicates";
@@ -10,9 +12,10 @@ import Duplicates from "./pages/Duplicates";
 const NAV: { page: Page; label: string; icon: string }[] = [
   { page: "dashboard", label: "Overview", icon: "◫" },
   { page: "locations", label: "Drives & vaults", icon: "⛁" },
-  { page: "jobs", label: "Backup jobs", icon: "⇄" },
+  { page: "pending", label: "Pending changes", icon: "☑" },
   { page: "catalog", label: "Catalog", icon: "⌕" },
   { page: "duplicates", label: "Duplicates", icon: "≡" },
+  { page: "jobs", label: "Manual jobs", icon: "⇄" },
 ];
 
 export default function App() {
@@ -21,21 +24,49 @@ export default function App() {
   const [jobs, setJobs] = useState<Job[]>([]);
   const [scans, setScans] = useState<Record<string, ScanProgress>>({});
   const [runs, setRuns] = useState<Record<string, JobProgress>>({});
+  const [applies, setApplies] = useState<Record<string, JobProgress>>({});
+  const [plan, setPlan] = useState<PlanSummary | null>(null);
+  const [focusVault, setFocusVault] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [toasts, setToasts] = useState<Toast[]>([]);
-  const toastId = useRef(0);
+  const [prompts, setPrompts] = useState<Prompt[]>([]);
+  const nextId = useRef(0);
+  const promptedVaults = useRef(new Set<string>());
+  const scansRef = useRef(scans);
+  scansRef.current = scans;
 
   const toast = useCallback((text: string, kind: Toast["kind"] = "info") => {
-    const id = ++toastId.current;
+    const id = ++nextId.current;
     setToasts((t) => [...t, { id, kind, text }]);
     window.setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), kind === "error" ? 9000 : 4500);
   }, []);
 
+  const pushPrompt = useCallback((p: PromptInput) => {
+    setPrompts((q) => {
+      const dupe = q.some((x) =>
+        (x.kind === "unknown-drive" && p.kind === "unknown-drive" && x.mount === p.mount) ||
+        (x.kind === "scan-device" && p.kind === "scan-device" && x.location.id === p.location.id) ||
+        (x.kind === "vault-plan" && p.kind === "vault-plan" && x.locationId === p.locationId),
+      );
+      return dupe ? q : [...q, { ...p, id: ++nextId.current } as Prompt];
+    });
+  }, []);
+  const dismiss = useCallback((id: number) => setPrompts((q) => q.filter((p) => p.id !== id)), []);
+
+  const refreshPlan = useCallback(async () => {
+    try {
+      setPlan(await api.planSummary());
+    } catch (e) {
+      toast(errorText(e), "error");
+    }
+  }, [toast]);
+
   const refresh = useCallback(async () => {
     try {
-      const [locs, jbs] = await Promise.all([api.listLocations(), api.listJobs()]);
+      const [locs, jbs, pl] = await Promise.all([api.listLocations(), api.listJobs(), api.planSummary()]);
       setLocations(locs);
       setJobs(jbs);
+      setPlan(pl);
     } catch (e) {
       toast(errorText(e), "error");
     } finally {
@@ -45,14 +76,27 @@ export default function App() {
 
   useEffect(() => {
     void refresh();
-    // Re-check which drives are plugged in every 15 seconds.
     const timer = window.setInterval(() => void refresh(), 15000);
     return () => window.clearInterval(timer);
   }, [refresh]);
 
+  // Offer to review a vault's changes once per connection, when nothing is
+  // still scanning it.
+  const offerVaultReview = useCallback(
+    (p: PlanSummary) => {
+      for (const v of p.vaults) {
+        const scanning = scansRef.current[v.location_id] && !scansRef.current[v.location_id].done;
+        if (v.online && v.pending + v.approved > 0 && !scanning && !promptedVaults.current.has(v.location_id)) {
+          promptedVaults.current.add(v.location_id);
+          pushPrompt({ kind: "vault-plan", locationId: v.location_id, name: v.name, pending: v.pending, approved: v.approved, bytes: v.bytes });
+        }
+      }
+    },
+    [pushPrompt],
+  );
+
   useEffect(() => {
-    let unScan: (() => void) | undefined;
-    let unJob: (() => void) | undefined;
+    const unlisteners: (() => void)[] = [];
     void api.onScanProgress((p) => {
       setScans((s) => ({ ...s, [p.location_id]: p }));
       if (p.done) {
@@ -60,47 +104,86 @@ export default function App() {
         else if (p.location_id === "candidates") toast(`Hashed ${p.files.toLocaleString()} candidate files`, "success");
         else toast(`Scan finished: ${p.files.toLocaleString()} files`, "success");
         void refresh();
-        window.setTimeout(
-          () =>
-            setScans((s) => {
-              const copy = { ...s };
-              if (copy[p.location_id]?.done) delete copy[p.location_id];
-              return copy;
-            }),
-          4000,
-        );
+        window.setTimeout(() => setScans((s) => {
+          const copy = { ...s };
+          if (copy[p.location_id]?.done) delete copy[p.location_id];
+          return copy;
+        }), 4000);
       }
-    }).then((u) => (unScan = u));
+    }).then((u) => unlisteners.push(u));
     void api.onJobProgress((p) => {
       setRuns((r) => ({ ...r, [p.job_id]: p }));
       if (p.done) {
         const kind = p.status === "done" ? "success" : p.status === "cancelled" ? "info" : "error";
-        toast(
-          `Backup ${p.status.replace(/_/g, " ")}: ${p.copied.toLocaleString()} copied, ${p.skipped.toLocaleString()} unchanged` +
-            (p.failed ? `, ${p.failed} failed` : "") +
-            (p.conflicts ? `, ${p.conflicts} conflicts` : ""),
-          kind,
-        );
+        toast(`Backup ${p.status.replace(/_/g, " ")}: ${p.copied.toLocaleString()} copied, ${p.skipped.toLocaleString()} unchanged` + (p.failed ? `, ${p.failed} failed` : "") + (p.conflicts ? `, ${p.conflicts} conflicts` : ""), kind);
         void refresh();
-        window.setTimeout(
-          () =>
-            setRuns((r) => {
-              const copy = { ...r };
-              if (copy[p.job_id]?.done) delete copy[p.job_id];
-              return copy;
-            }),
-          6000,
-        );
+        window.setTimeout(() => setRuns((r) => {
+          const copy = { ...r };
+          if (copy[p.job_id]?.done) delete copy[p.job_id];
+          return copy;
+        }), 6000);
       }
-    }).then((u) => (unJob = u));
-    return () => {
-      unScan?.();
-      unJob?.();
-    };
-  }, [refresh, toast]);
+    }).then((u) => unlisteners.push(u));
+    void api.onApplyProgress((p) => {
+      setApplies((r) => ({ ...r, [p.job_id]: p }));
+      if (p.done) {
+        const kind = p.status === "done" ? "success" : p.status === "cancelled" ? "info" : "error";
+        toast(`Vault changes ${p.status.replace(/_/g, " ")}: ${p.copied.toLocaleString()} copied, ${p.deleted.toLocaleString()} erased` + (p.skipped ? `, ${p.skipped} waiting for a source drive` : "") + (p.failed ? `, ${p.failed} failed` : ""), kind);
+        void refresh();
+        window.setTimeout(() => setApplies((r) => {
+          const copy = { ...r };
+          if (copy[p.job_id]?.done) delete copy[p.job_id];
+          return copy;
+        }), 6000);
+      }
+    }).then((u) => unlisteners.push(u));
+    void api.onDriveEvent((e: DriveEvent) => {
+      switch (e.kind) {
+        case "unknown":
+          pushPrompt({ kind: "unknown-drive", mount: e.mount_point, disk: e.disk });
+          break;
+        case "attached":
+          if (e.location) {
+            if (e.location.kind === "vault") {
+              toast(`${e.location.name} connected. Checking its folders and scanning it.${e.message ? ` (${e.message})` : ""}`, "success");
+            } else {
+              pushPrompt({ kind: "scan-device", location: e.location, message: e.message });
+            }
+          }
+          void refresh();
+          break;
+        case "detached":
+          if (e.location) {
+            promptedVaults.current.delete(e.location.id);
+            toast(`${e.location.name} disconnected`);
+          }
+          void refresh();
+          break;
+        case "ejected":
+          toast(e.message ?? "Drive ejected", "success");
+          void refresh();
+          break;
+        case "eject_failed":
+          pushPrompt({ kind: "notice", title: "Record updated, eject did not work", text: e.message ?? "", tone: "warn" });
+          break;
+        case "catalog_corrupt":
+          pushPrompt({ kind: "catalog-corrupt", text: e.message ?? "" });
+          break;
+      }
+    }).then((u) => unlisteners.push(u));
+    void api.onPlanUpdated((p) => {
+      setPlan(p);
+      offerVaultReview(p);
+    }).then((u) => unlisteners.push(u));
+    return () => unlisteners.forEach((u) => u());
+  }, [refresh, toast, pushPrompt, offerVaultReview]);
 
-  const store: Store = { locations, jobs, scans, runs, loading, refresh, toast, go: setPage };
-  const busy = Object.values(scans).filter((s) => !s.done).length + Object.values(runs).filter((r) => !r.done).length;
+  const store: Store = { locations, jobs, scans, runs, applies, plan, focusVault, setFocusVault, loading, refresh, refreshPlan, toast, go: setPage };
+  const busy =
+    Object.values(scans).filter((s) => !s.done).length +
+    Object.values(runs).filter((r) => !r.done).length +
+    Object.values(applies).filter((r) => !r.done).length;
+  const waiting = plan ? plan.pending + plan.approved : 0;
 
   return (
     <div className="shell">
@@ -117,21 +200,24 @@ export default function App() {
             <button key={n.page} className={`nav-item ${page === n.page ? "active" : ""}`} onClick={() => setPage(n.page)}>
               <span className="nav-icon">{n.icon}</span>
               {n.label}
-              {n.page === "jobs" && busy > 0 && <span className="nav-badge">{busy}</span>}
+              {n.page === "pending" && waiting > 0 && <span className="nav-badge">{waiting > 999 ? "999+" : waiting}</span>}
+              {n.page === "jobs" && Object.values(runs).some((r) => !r.done) && <span className="nav-badge">●</span>}
             </button>
           ))}
         </nav>
         <div className="sidebar-foot">
-          {busy > 0 ? <span className="pulse">{busy} operation{busy > 1 ? "s" : ""} running</span> : <span className="muted">Idle</span>}
+          {busy > 0 ? <span className="pulse">{busy} operation{busy > 1 ? "s" : ""} running</span> : <span className="muted">Watching for drives</span>}
         </div>
       </aside>
       <main className="content">
         {page === "dashboard" && <Dashboard store={store} />}
         {page === "locations" && <Locations store={store} />}
+        {page === "pending" && <Pending store={store} />}
         {page === "jobs" && <Jobs store={store} />}
         {page === "catalog" && <Catalog store={store} />}
         {page === "duplicates" && <Duplicates store={store} />}
       </main>
+      <Prompts prompts={prompts} dismiss={dismiss} store={store} />
       <div className="toasts">
         {toasts.map((t) => (
           <div key={t.id} className={`toast toast-${t.kind}`} onClick={() => setToasts((x) => x.filter((y) => y.id !== t.id))}>

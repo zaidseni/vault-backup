@@ -20,6 +20,7 @@ use walkdir::WalkDir;
 pub trait Sink: Sync {
     fn scan(&self, p: &ScanProgress);
     fn job(&self, p: &JobProgress);
+    fn apply(&self, p: &JobProgress);
 }
 
 impl Sink for AppHandle {
@@ -29,13 +30,19 @@ impl Sink for AppHandle {
     fn job(&self, p: &JobProgress) {
         let _ = self.emit("job-progress", p);
     }
+    fn apply(&self, p: &JobProgress) {
+        let _ = self.emit("apply-progress", p);
+    }
 }
 
+/// Progress sink that discards everything (tests, headless runs).
+#[allow(dead_code)]
 pub struct NoSink;
 
 impl Sink for NoSink {
     fn scan(&self, _p: &ScanProgress) {}
     fn job(&self, _p: &JobProgress) {}
+    fn apply(&self, _p: &JobProgress) {}
 }
 
 /// Raised when the user cancels a long operation.
@@ -63,6 +70,37 @@ pub const DEFAULT_EXCLUDES: &[&str] = &[
 ];
 
 const EMIT_EVERY: Duration = Duration::from_millis(400);
+
+/// Scans run one at a time: reading several USB drives flat out in parallel
+/// is no faster and has been seen to reset the whole bus.
+static SCAN_SLOT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn wait_for_slot(app: &impl Sink, prog: &mut ScanProgress, cancel: &AtomicBool) -> Result<std::sync::MutexGuard<'static, ()>> {
+    let mut announced = false;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Cancelled.into());
+        }
+        match SCAN_SLOT.try_lock() {
+            Ok(guard) => {
+                prog.current.clear();
+                return Ok(guard);
+            }
+            Err(std::sync::TryLockError::Poisoned(p)) => {
+                prog.current.clear();
+                return Ok(p.into_inner());
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if !announced {
+                    prog.current = "Waiting for another scan to finish…".to_string();
+                    app.scan(prog);
+                    announced = true;
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        }
+    }
+}
 
 /// Exclusion rules: plain names match any file or folder with that name,
 /// anything with glob characters or a slash is matched as a glob against the
@@ -152,7 +190,14 @@ where
         if cancel.load(Ordering::Relaxed) {
             return Err(Cancelled.into());
         }
-        let Ok(entry) = entry else { continue };
+        let entry = match entry {
+            Ok(e) => e,
+            // The root itself could not be read: the drive is not answering.
+            Err(e) if e.depth() == 0 => {
+                anyhow::bail!("cannot read {}: {}", root.display(), e.io_error().map(|io| io.to_string()).unwrap_or_else(|| e.to_string()))
+            }
+            Err(_) => continue,
+        };
         if !entry.file_type().is_file() {
             continue;
         }
@@ -199,7 +244,7 @@ pub fn scan_location(
         location_id: loc.id.clone(),
         ..Default::default()
     };
-    let result = scan_inner(db, app, loc, deep, &cancel, &mut prog);
+    let result = wait_for_slot(app, &mut prog, &cancel).and_then(|_guard| scan_inner(db, app, loc, deep, &cancel, &mut prog));
     prog.done = true;
     prog.current.clear();
     if let Err(e) = result {
@@ -222,11 +267,17 @@ fn scan_inner(
 ) -> Result<()> {
     let conn = db.conn()?;
     let root = Path::new(&loc.root_path);
+    let started = db::now();
+    let (previous_count, _, _) = db::location_stats(&conn, &loc.id)?;
+    let scan_id = db::insert_scan(&conn, &loc.id, &started, deep)?;
+    // Unique per scan, so two scans in the same second cannot be confused
+    // when stale entries are pruned afterwards.
+    let seen = format!("{started}#{scan_id}");
     if !root.is_dir() {
-        anyhow::bail!("Folder not reachable: {}", root.display());
+        let msg = format!("Folder not reachable: {}", root.display());
+        let _ = db::finish_scan(&conn, scan_id, "failed", 0, 0, Some(&msg));
+        anyhow::bail!(msg);
     }
-    let seen = db::now();
-    let scan_id = db::insert_scan(&conn, &loc.id, &seen, deep)?;
     let ex = Excluder::new(&[])?;
     let mut last_emit = Instant::now();
     let mut in_batch = 0usize;
@@ -257,15 +308,27 @@ fn scan_inner(
     match walk {
         Ok(()) => {
             conn.execute_batch("COMMIT")?;
+            // A drive that stops answering mid-scan looks like a drive that
+            // lost its files. Never throw the old record away on that basis.
+            let suspicious = (prog.files == 0 && previous_count > 0)
+                || (previous_count >= 100 && prog.files < previous_count / 2);
+            if suspicious {
+                let msg = format!(
+                    "{}: found {} files but the record had {}. The old record was kept; check the drive and scan again.",
+                    loc.name, prog.files, previous_count
+                );
+                db::finish_scan(&conn, scan_id, "incomplete", prog.files, prog.bytes, Some(&msg))?;
+                anyhow::bail!(msg);
+            }
             db::prune_files(&conn, &loc.id, &seen)?;
-            db::finish_scan(&conn, scan_id, "done", prog.files, prog.bytes)?;
+            db::finish_scan(&conn, scan_id, "done", prog.files, prog.bytes, None)?;
             Ok(())
         }
         Err(e) => {
             // Keep what was cataloged so far, but do not prune.
             let _ = conn.execute_batch("COMMIT");
             let status = if e.is::<Cancelled>() { "cancelled" } else { "failed" };
-            let _ = db::finish_scan(&conn, scan_id, status, prog.files, prog.bytes);
+            let _ = db::finish_scan(&conn, scan_id, status, prog.files, prog.bytes, Some(&e.to_string()));
             Err(e)
         }
     }
@@ -370,6 +433,54 @@ mod tests {
         let f = dir.join("f.bin");
         std::fs::write(&f, b"vault").unwrap();
         assert_eq!(hash_file(&f).unwrap(), blake3::hash(b"vault").to_hex().to_string());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod safety_tests {
+    use super::*;
+    use crate::db::Db;
+
+    #[test]
+    fn scan_keeps_record_when_drive_answers_with_nothing() {
+        let dir = std::env::temp_dir().join(format!("vault-backup-safety-{}", uuid::Uuid::new_v4()));
+        let db = Db::open(&dir.join("data")).unwrap();
+        let c = db.conn().unwrap();
+        let root = dir.join("drive");
+        std::fs::create_dir_all(root.join("Documents")).unwrap();
+        for i in 0..5 {
+            std::fs::write(root.join(format!("Documents/f{i}.txt")), b"x").unwrap();
+        }
+        let loc = Location { id: "d".into(), name: "D".into(), kind: "vault".into(), root_path: root.to_string_lossy().into(), created_at: db::now(), online: true, ..Default::default() };
+        db::insert_location(&c, &loc).unwrap();
+        scan_location(&db, &NoSink, "scan:d", &loc, false, Arc::new(AtomicBool::new(false)));
+        assert_eq!(db::location_stats(&c, "d").unwrap().0, 5);
+
+        // Drive "goes away": the folder is renamed, the root is unreadable.
+        let hidden = dir.join("drive-gone");
+        std::fs::rename(&root, &hidden).unwrap();
+        scan_location(&db, &NoSink, "scan:d", &loc, false, Arc::new(AtomicBool::new(false)));
+        assert_eq!(db::location_stats(&c, "d").unwrap().0, 5, "unreadable root must not prune");
+        let status: String = c.query_row("SELECT status FROM scans ORDER BY id DESC LIMIT 1", [], |r| r.get(0)).unwrap();
+        assert_eq!(status, "failed");
+
+        // Drive comes back empty (or answers with nothing): record kept, scan marked incomplete.
+        std::fs::create_dir_all(&root).unwrap();
+        scan_location(&db, &NoSink, "scan:d", &loc, false, Arc::new(AtomicBool::new(false)));
+        assert_eq!(db::location_stats(&c, "d").unwrap().0, 5);
+        let (status, error): (String, Option<String>) = c.query_row("SELECT status, error FROM scans ORDER BY id DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(status, "incomplete");
+        assert!(error.unwrap().contains("old record was kept"));
+
+        // A genuinely emptied small folder is still pruned normally (below the guard threshold needs previous > 0 and files == 0 -> kept), so one real file left prunes the rest.
+        std::fs::rename(&hidden, &dir.join("tmp")).unwrap();
+        std::fs::create_dir_all(root.join("Documents")).unwrap();
+        std::fs::write(root.join("Documents/f0.txt"), b"x").unwrap();
+        scan_location(&db, &NoSink, "scan:d", &loc, false, Arc::new(AtomicBool::new(false)));
+        assert_eq!(db::location_stats(&c, "d").unwrap().0, 1, "small records are pruned normally");
+        drop(c);
+        drop(db);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

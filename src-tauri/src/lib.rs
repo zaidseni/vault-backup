@@ -1,10 +1,15 @@
+mod apply;
 mod commands;
 mod compare;
 mod db;
+mod layout;
 mod locations;
 mod models;
+mod ops;
+mod plan;
 mod scan;
 mod sync;
+mod watch;
 
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
@@ -30,6 +35,7 @@ pub fn run() {
                 db,
                 ops: Mutex::new(HashMap::new()),
             });
+            watch::start(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -50,6 +56,17 @@ pub fn run() {
             commands::search_files,
             commands::list_duplicates,
             commands::start_hash_candidates,
+            commands::list_actions,
+            commands::set_actions_status,
+            commands::decide_all,
+            commands::apply_actions,
+            commands::rebuild_plan,
+            commands::plan_summary,
+            commands::prepare_disconnect,
+            commands::check_layout,
+            commands::standard_folders,
+            commands::reset_catalog,
+            commands::catalog_health,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

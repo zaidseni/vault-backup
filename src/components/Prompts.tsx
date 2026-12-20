@@ -1,0 +1,169 @@
+import { useState } from "react";
+import { api, errorText, type DiskInfo, type Location, type LocationKind } from "../api";
+import { formatBytes, formatCount } from "../format";
+import type { Store } from "../store";
+
+export type Prompt =
+  | { id: number; kind: "unknown-drive"; mount: string; disk: DiskInfo | null }
+  | { id: number; kind: "scan-device"; location: Location; message: string | null }
+  | { id: number; kind: "vault-plan"; locationId: string; name: string; pending: number; approved: number; bytes: number }
+  | { id: number; kind: "notice"; title: string; text: string; tone: "info" | "warn" }
+  | { id: number; kind: "catalog-corrupt"; text: string };
+
+type DistributiveOmit<T, K extends keyof never> = T extends unknown ? Omit<T, K> : never;
+/** A prompt before it is queued (the queue assigns the id). */
+export type PromptInput = DistributiveOmit<Prompt, "id">;
+
+export default function Prompts({ prompts, dismiss, store }: { prompts: Prompt[]; dismiss: (id: number) => void; store: Store }) {
+  const current = prompts[0];
+  if (!current) return null;
+  return (
+    <div className="modal-backdrop">
+      <div className="modal">
+        {current.kind === "unknown-drive" && <UnknownDrive p={current} dismiss={dismiss} store={store} />}
+        {current.kind === "scan-device" && <ScanDevice p={current} dismiss={dismiss} store={store} />}
+        {current.kind === "vault-plan" && <VaultPlanPrompt p={current} dismiss={dismiss} store={store} />}
+        {current.kind === "catalog-corrupt" && <CatalogCorrupt p={current} dismiss={dismiss} store={store} />}
+        {current.kind === "notice" && (
+          <>
+            <h3>{current.title}</h3>
+            <p className={current.tone === "warn" ? "warn" : ""}>{current.text}</p>
+            <div className="row-end">
+              <button className="btn btn-primary" onClick={() => dismiss(current.id)}>OK</button>
+            </div>
+          </>
+        )}
+        {prompts.length > 1 && <div className="small muted modal-count">{prompts.length - 1} more waiting</div>}
+      </div>
+    </div>
+  );
+}
+
+function UnknownDrive({ p, dismiss, store }: { p: Extract<Prompt, { kind: "unknown-drive" }>; dismiss: (id: number) => void; store: Store }) {
+  const [name, setName] = useState(p.disk?.name || p.mount.replace(/[\\/]+$/, ""));
+  const [busy, setBusy] = useState(false);
+  const register = async (kind: LocationKind) => {
+    setBusy(true);
+    try {
+      await api.addLocation(name, kind, p.mount);
+      store.toast(kind === "vault" ? `${name} registered as a vault. Scanning it now.` : `${name} registered. Its "to Backup" folder is ready.`, "success");
+      await store.refresh();
+      dismiss(p.id);
+    } catch (e) {
+      store.toast(errorText(e), "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <>
+      <h3>New drive detected: {p.mount}</h3>
+      <p className="muted">
+        {p.disk?.name ? `"${p.disk.name}" · ` : ""}
+        {p.disk ? `${formatBytes(p.disk.total_bytes)} total, ${formatBytes(p.disk.free_bytes)} free${p.disk.removable ? ", removable" : ""}` : ""}
+      </p>
+      <label className="field">
+        <span>Name</span>
+        <input value={name} onChange={(e) => setName(e.target.value)} />
+      </label>
+      <div className="choice-grid">
+        <button className="choice" disabled={busy || !name.trim()} onClick={() => register("vault")}>
+          <b>This is a vault</b>
+          <span className="small muted">Backups live here. Music, Documents, Pictures, Movies, Videos, Others and Unprocessed are created at its root and a full scan starts.</span>
+        </button>
+        <button className="choice" disabled={busy || !name.trim()} onClick={() => register("source")}>
+          <b>Device to back up</b>
+          <span className="small muted">A "to Backup" folder with the same seven folders is created at {p.mount}. Whatever you put there is backed up to a vault.</span>
+        </button>
+      </div>
+      <div className="row-end">
+        <button className="btn btn-ghost" disabled={busy} onClick={() => dismiss(p.id)}>Ignore for now</button>
+      </div>
+    </>
+  );
+}
+
+function ScanDevice({ p, dismiss, store }: { p: Extract<Prompt, { kind: "scan-device" }>; dismiss: (id: number) => void; store: Store }) {
+  const scan = async () => {
+    try {
+      await api.startScan(p.location.id, false);
+    } catch (e) {
+      store.toast(errorText(e), "error");
+    }
+    dismiss(p.id);
+  };
+  return (
+    <>
+      <h3>{p.location.name} connected</h3>
+      <p className="muted">Its "to Backup" folder is in place{p.message ? ` (${p.message})` : ""}. Scan it now to find files that still need to reach a vault?</p>
+      <div className="row-end">
+        <button className="btn btn-ghost" onClick={() => dismiss(p.id)}>Later</button>
+        <button className="btn btn-primary" onClick={scan}>Scan now</button>
+      </div>
+    </>
+  );
+}
+
+function VaultPlanPrompt({ p, dismiss, store }: { p: Extract<Prompt, { kind: "vault-plan" }>; dismiss: (id: number) => void; store: Store }) {
+  const [busy, setBusy] = useState(false);
+  const review = () => {
+    store.setFocusVault(p.locationId);
+    store.go("pending");
+    dismiss(p.id);
+  };
+  const approveAll = async () => {
+    setBusy(true);
+    try {
+      await api.decideAll(p.locationId, "approved");
+      await api.applyActions(p.locationId);
+      store.toast(`Applying changes on ${p.name}…`, "success");
+      dismiss(p.id);
+    } catch (e) {
+      store.toast(errorText(e), "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <>
+      <h3>{p.name} has changes waiting</h3>
+      <p className="muted">
+        {formatCount(p.pending)} proposed change{p.pending === 1 ? "" : "s"}
+        {p.approved ? ` and ${formatCount(p.approved)} already approved` : ""} ({formatBytes(p.bytes)}). Review them, or approve everything and apply now. Erased files go to the vault's trash folder, never straight to deletion.
+      </p>
+      <div className="row-end">
+        <button className="btn btn-ghost" disabled={busy} onClick={() => dismiss(p.id)}>Later</button>
+        <button className="btn" disabled={busy} onClick={review}>Review changes</button>
+        <button className="btn btn-primary" disabled={busy} onClick={approveAll}>Approve all & apply</button>
+      </div>
+    </>
+  );
+}
+
+function CatalogCorrupt({ p, dismiss, store }: { p: Extract<Prompt, { kind: "catalog-corrupt" }>; dismiss: (id: number) => void; store: Store }) {
+  const [busy, setBusy] = useState(false);
+  const reset = async () => {
+    setBusy(true);
+    try {
+      await api.resetCatalog();
+      store.toast("Catalog reset. Connected drives are being registered again from their markers.", "success");
+      await store.refresh();
+      dismiss(p.id);
+    } catch (e) {
+      store.toast(errorText(e), "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <>
+      <h3>The catalog needs a reset</h3>
+      <p className="warn">{p.text}</p>
+      <p className="muted small">The catalog is only the app's record of what is on your drives; no files on any drive are touched. The damaged file is kept next to the new one.</p>
+      <div className="row-end">
+        <button className="btn btn-ghost" disabled={busy} onClick={() => dismiss(p.id)}>Later</button>
+        <button className="btn btn-primary" disabled={busy} onClick={reset}>{busy ? "Resetting…" : "Reset catalog"}</button>
+      </div>
+    </>
+  );
+}

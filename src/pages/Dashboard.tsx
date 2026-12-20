@@ -10,8 +10,7 @@ export default function Dashboard({ store }: { store: Store }) {
   const bytes = locations.reduce((a, l) => a + l.byte_count, 0);
   const vaults = locations.filter((l) => l.kind === "vault");
   const vaultFree = vaults.reduce((a, l) => a + (l.online ? l.free_bytes ?? 0 : 0), 0);
-  const problems = jobs.filter((j) => j.last_run && j.last_run.status !== "done" && j.last_run.status !== "running");
-
+  
   const run = async (id: string) => {
     try {
       await api.startJob(id);
@@ -31,8 +30,45 @@ export default function Dashboard({ store }: { store: Store }) {
         <Stat label="Drives connected" value={`${online} / ${locations.length}`} sub={`${vaults.length} vault${vaults.length === 1 ? "" : "s"}`} />
         <Stat label="Files cataloged" value={formatCount(files)} sub={formatBytes(bytes)} />
         <Stat label="Free on connected vaults" value={formatBytes(vaultFree)} />
-        <Stat label="Backup jobs" value={jobs.length} sub={problems.length ? `${problems.length} need attention` : "all healthy"} />
+        <Stat
+          label="Changes waiting"
+          value={formatCount((store.plan?.pending ?? 0) + (store.plan?.approved ?? 0))}
+          sub={store.plan ? `${formatCount(store.plan.pending)} to decide · ${formatCount(store.plan.approved)} approved` : undefined}
+        />
       </div>
+
+      {store.plan && store.plan.vaults.length > 0 && (
+        <section>
+          <div className="section-head">
+            <h2>Vault changes</h2>
+            <button className="btn btn-ghost" onClick={() => store.go("pending")}>Review</button>
+          </div>
+          <table className="table">
+            <thead>
+              <tr>
+                <th>Vault</th>
+                <th className="right">To decide</th>
+                <th className="right">Approved</th>
+                <th className="right">Size</th>
+                <th />
+              </tr>
+            </thead>
+            <tbody>
+              {store.plan.vaults.map((v) => (
+                <tr key={v.location_id}>
+                  <td className="strong"><OnlineDot online={v.online} /> {v.name}</td>
+                  <td className="right">{formatCount(v.pending)}</td>
+                  <td className="right">{formatCount(v.approved)}</td>
+                  <td className="right">{formatBytes(v.bytes)}</td>
+                  <td className="right">
+                    <button className="btn btn-sm" disabled={!v.pending && !v.approved} onClick={() => { store.setFocusVault(v.location_id); store.go("pending"); }}>Open</button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </section>
+      )}
 
       <section>
         <div className="section-head">
@@ -80,16 +116,13 @@ export default function Dashboard({ store }: { store: Store }) {
         )}
       </section>
 
+      {jobs.length > 0 && (
       <section>
         <div className="section-head">
-          <h2>Backup jobs</h2>
+          <h2>Manual jobs</h2>
           <button className="btn btn-ghost" onClick={() => store.go("jobs")}>Manage</button>
         </div>
-        {jobs.length === 0 ? (
-          <Empty title="No backup jobs yet">
-            A job copies one folder to a vault. Create your first one under <b>Backup jobs</b>.
-          </Empty>
-        ) : (
+        {(
           <table className="table">
             <thead>
               <tr>
@@ -135,6 +168,7 @@ export default function Dashboard({ store }: { store: Store }) {
           </table>
         )}
       </section>
+      )}
     </div>
   );
 }

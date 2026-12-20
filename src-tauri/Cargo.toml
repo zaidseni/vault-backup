@@ -26,6 +26,7 @@ chrono = "0.4"
 uuid = { version = "1", features = ["v4"] }
 sysinfo = "0.33"
 globset = "0.4"
+notify = "8"
 
 [profile.release]
 codegen-units = 1

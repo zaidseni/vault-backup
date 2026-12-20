@@ -174,3 +174,73 @@ pub struct JobProgress {
     pub done: bool,
     pub status: String,
 }
+
+/// A change the planner proposes for one vault. `kind` is "copy" (file is
+/// missing from every vault), "replace" (vault copy is outdated) or
+/// "delete" (duplicate of a newer or identical copy on another vault).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Action {
+    pub id: i64,
+    pub kind: String,
+    pub target_location_id: String,
+    pub target_name: String,
+    pub target_rel: String,
+    pub source_location_id: String,
+    pub source_name: Option<String>,
+    pub source_rel: String,
+    pub size: i64,
+    pub reason: String,
+    /// "pending" | "approved" | "rejected" | "done" | "failed"
+    pub status: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewAction {
+    pub kind: String,
+    pub target_location_id: String,
+    pub target_rel: String,
+    pub source_location_id: String,
+    pub source_rel: String,
+    pub size: i64,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VaultPlan {
+    pub location_id: String,
+    pub name: String,
+    pub online: bool,
+    pub pending: i64,
+    pub approved: i64,
+    pub bytes: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PlanSummary {
+    pub vaults: Vec<VaultPlan>,
+    pub pending: i64,
+    pub approved: i64,
+    pub done: i64,
+}
+
+/// Sent to the window when a drive appears, disappears or was ejected.
+/// `kind`: "unknown" (drive with no registration), "attached", "detached",
+/// "ejected", "eject_failed".
+#[derive(Debug, Clone, Serialize)]
+pub struct DriveEvent {
+    pub kind: String,
+    pub mount_point: String,
+    pub disk: Option<DiskInfo>,
+    pub location: Option<Location>,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LayoutReport {
+    pub root: String,
+    pub created: Vec<String>,
+    pub moved: Vec<String>,
+}

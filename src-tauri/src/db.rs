@@ -25,7 +25,8 @@ CREATE TABLE IF NOT EXISTS scans (
     files INTEGER NOT NULL DEFAULT 0,
     bytes INTEGER NOT NULL DEFAULT 0,
     deep INTEGER NOT NULL DEFAULT 0,
-    status TEXT NOT NULL
+    status TEXT NOT NULL,
+    error TEXT
 );
 CREATE TABLE IF NOT EXISTS files (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -39,6 +40,23 @@ CREATE TABLE IF NOT EXISTS files (
 );
 CREATE INDEX IF NOT EXISTS idx_files_hash ON files(hash);
 CREATE INDEX IF NOT EXISTS idx_files_loc_size ON files(location_id, size);
+CREATE INDEX IF NOT EXISTS idx_files_rel ON files(rel_path);
+CREATE TABLE IF NOT EXISTS actions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    target_location_id TEXT NOT NULL,
+    target_rel TEXT NOT NULL,
+    source_location_id TEXT NOT NULL DEFAULT '',
+    source_rel TEXT NOT NULL DEFAULT '',
+    size INTEGER NOT NULL DEFAULT 0,
+    reason TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    seen_stamp TEXT NOT NULL DEFAULT '',
+    note TEXT,
+    UNIQUE(kind, target_location_id, target_rel, source_location_id)
+);
 CREATE TABLE IF NOT EXISTS jobs (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -78,9 +96,64 @@ impl Db {
         let db = Db {
             path: dir.join("vault-backup.sqlite"),
         };
+        db.quarantine_if_corrupt();
         let conn = db.conn()?;
         conn.execute_batch(SCHEMA)?;
+        migrate(&conn)?;
         Ok(db)
+    }
+
+    /// Runs SQLite's quick check; `Ok(())` when the catalog is sound.
+    pub fn health(&self) -> std::result::Result<(), String> {
+        if !self.path.exists() {
+            return Ok(());
+        }
+        let rows = Connection::open(&self.path).and_then(|c| {
+            let mut st = c.prepare("PRAGMA quick_check")?;
+            let rows: Vec<String> = st.query_map([], |r| r.get::<_, String>(0))?.filter_map(Result::ok).collect();
+            Ok(rows)
+        });
+        match rows {
+            Ok(rows) if rows.len() == 1 && rows[0] == "ok" => Ok(()),
+            Ok(rows) => Err(rows.join("; ")),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// Move the catalog files aside and start from an empty catalog. Drives
+    /// are re-adopted from their marker files and rescanned.
+    pub fn quarantine(&self) -> Result<String> {
+        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+        for suffix in ["", "-wal", "-shm"] {
+            let from = PathBuf::from(format!("{}{suffix}", self.path.display()));
+            if from.exists() {
+                let to = PathBuf::from(format!("{}.corrupt-{stamp}{suffix}", self.path.display()));
+                std::fs::rename(&from, &to)?;
+            }
+        }
+        let conn = self.conn()?;
+        conn.execute_batch(SCHEMA)?;
+        migrate(&conn)?;
+        eprintln!("catalog was moved aside (.corrupt-{stamp}) and recreated");
+        Ok(stamp)
+    }
+
+    /// A damaged catalog is moved aside instead of taking the app down: the
+    /// catalog is a cache, drives are re-adopted from their marker files and
+    /// rescanned.
+    fn quarantine_if_corrupt(&self) {
+        if self.health().is_ok() {
+            return;
+        }
+        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+        for suffix in ["", "-wal", "-shm"] {
+            let from = PathBuf::from(format!("{}{suffix}", self.path.display()));
+            if from.exists() {
+                let to = PathBuf::from(format!("{}.corrupt-{stamp}{suffix}", self.path.display()));
+                let _ = std::fs::rename(&from, &to);
+            }
+        }
+        eprintln!("catalog was corrupt and has been moved aside (.corrupt-{stamp})");
     }
 
     /// Open a fresh connection. Each long-running operation uses its own so
@@ -89,9 +162,22 @@ impl Db {
         let conn = Connection::open(&self.path)?;
         conn.busy_timeout(std::time::Duration::from_secs(30))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "synchronous", "FULL")?;
         Ok(conn)
     }
+}
+
+/// Additive schema changes for catalogs created by older versions.
+fn migrate(c: &Connection) -> Result<()> {
+    let has_error: bool = c
+        .prepare("PRAGMA table_info(scans)")?
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(Result::ok)
+        .any(|col| col == "error");
+    if !has_error {
+        c.execute_batch("ALTER TABLE scans ADD COLUMN error TEXT")?;
+    }
+    Ok(())
 }
 
 pub fn now() -> String {
@@ -267,10 +353,10 @@ pub fn insert_scan(c: &Connection, location_id: &str, started: &str, deep: bool)
     Ok(c.last_insert_rowid())
 }
 
-pub fn finish_scan(c: &Connection, id: i64, status: &str, files: i64, bytes: i64) -> Result<()> {
+pub fn finish_scan(c: &Connection, id: i64, status: &str, files: i64, bytes: i64, error: Option<&str>) -> Result<()> {
     c.execute(
-        "UPDATE scans SET finished_at=?1, status=?2, files=?3, bytes=?4 WHERE id=?5",
-        params![now(), status, files, bytes, id],
+        "UPDATE scans SET finished_at=?1, status=?2, files=?3, bytes=?4, error=?5 WHERE id=?6",
+        params![now(), status, files, bytes, error, id],
     )?;
     Ok(())
 }
@@ -400,6 +486,155 @@ pub fn unhashed_candidates(c: &Connection) -> Result<Vec<(String, String, i64)>>
     )?;
     let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+// ------------------------------------------------------------------ actions
+
+const ACTION_COLS: &str = "a.id, a.kind, a.target_location_id, lt.name, a.target_rel, a.source_location_id, ls.name, a.source_rel, a.size, a.reason, a.status, a.created_at, a.updated_at, a.note";
+const ACTION_FROM: &str = "FROM actions a JOIN locations lt ON lt.id = a.target_location_id LEFT JOIN locations ls ON ls.id = a.source_location_id";
+
+fn row_action(r: &Row) -> rusqlite::Result<Action> {
+    Ok(Action {
+        id: r.get(0)?,
+        kind: r.get(1)?,
+        target_location_id: r.get(2)?,
+        target_name: r.get(3)?,
+        target_rel: r.get(4)?,
+        source_location_id: r.get(5)?,
+        source_name: r.get(6)?,
+        source_rel: r.get(7)?,
+        size: r.get(8)?,
+        reason: r.get(9)?,
+        status: r.get(10)?,
+        created_at: r.get(11)?,
+        updated_at: r.get(12)?,
+        note: r.get(13)?,
+    })
+}
+
+/// Make the stored plan match `desired`. Rows the user already approved or
+/// rejected keep that decision; everything else becomes pending; proposals
+/// that no longer apply are dropped. Finished rows stay as history unless the
+/// same change is needed again.
+pub fn replace_pending_actions(c: &Connection, desired: &[NewAction]) -> Result<usize> {
+    let stamp = uuid::Uuid::new_v4().to_string();
+    let ts = now();
+    c.execute_batch("BEGIN")?;
+    let result = (|| -> Result<()> {
+        let mut st = c.prepare(
+            "INSERT INTO actions(kind, target_location_id, target_rel, source_location_id, source_rel, size, reason, status, created_at, updated_at, seen_stamp)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?8, ?9)
+             ON CONFLICT(kind, target_location_id, target_rel, source_location_id) DO UPDATE SET
+                source_rel = excluded.source_rel,
+                size = excluded.size,
+                reason = excluded.reason,
+                seen_stamp = excluded.seen_stamp,
+                status = CASE WHEN actions.status IN ('approved', 'rejected', 'pending') THEN actions.status ELSE 'pending' END,
+                note = CASE WHEN actions.status IN ('approved', 'rejected', 'pending') THEN actions.note ELSE NULL END,
+                updated_at = CASE WHEN actions.status IN ('approved', 'rejected', 'pending') THEN actions.updated_at ELSE excluded.updated_at END",
+        )?;
+        for a in desired {
+            st.execute(params![a.kind, a.target_location_id, a.target_rel, a.source_location_id, a.source_rel, a.size, a.reason, ts, stamp])?;
+        }
+        c.execute(
+            "DELETE FROM actions WHERE seen_stamp <> ?1 AND status <> 'done'",
+            params![stamp],
+        )?;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => {
+            c.execute_batch("COMMIT")?;
+            Ok(desired.len())
+        }
+        Err(e) => {
+            let _ = c.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
+}
+
+pub fn list_actions(
+    c: &Connection,
+    status: Option<&str>,
+    location_id: Option<&str>,
+    limit: i64,
+) -> Result<Vec<Action>> {
+    let mut sql = format!("SELECT {ACTION_COLS} {ACTION_FROM} WHERE 1=1");
+    let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+    if let Some(s) = status {
+        sql.push_str(" AND a.status = ?");
+        args.push(Box::new(s.to_string()));
+    }
+    if let Some(l) = location_id {
+        sql.push_str(" AND a.target_location_id = ?");
+        args.push(Box::new(l.to_string()));
+    }
+    sql.push_str(" ORDER BY lt.name, CASE a.kind WHEN 'replace' THEN 0 WHEN 'copy' THEN 1 ELSE 2 END, a.target_rel LIMIT ?");
+    args.push(Box::new(limit));
+    let mut st = c.prepare(&sql)?;
+    let rows = st.query_map(rusqlite::params_from_iter(args.iter().map(|a| a.as_ref())), row_action)?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+pub fn approved_actions_for(c: &Connection, vault_id: &str) -> Result<Vec<Action>> {
+    let mut st = c.prepare(&format!(
+        "SELECT {ACTION_COLS} {ACTION_FROM} WHERE a.status = 'approved' AND a.target_location_id = ?1
+         ORDER BY CASE a.kind WHEN 'replace' THEN 0 WHEN 'copy' THEN 1 ELSE 2 END, a.target_rel"
+    ))?;
+    let rows = st.query_map(params![vault_id], row_action)?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+pub fn set_actions_status(c: &Connection, ids: &[i64], status: &str) -> Result<usize> {
+    let mut n = 0;
+    let mut st = c.prepare("UPDATE actions SET status = ?1, updated_at = ?2, note = NULL WHERE id = ?3 AND status <> 'done'")?;
+    let ts = now();
+    for id in ids {
+        n += st.execute(params![status, ts, id])?;
+    }
+    Ok(n)
+}
+
+pub fn set_actions_status_for_vault(c: &Connection, vault_id: &str, from: &str, to: &str) -> Result<usize> {
+    Ok(c.execute(
+        "UPDATE actions SET status = ?1, updated_at = ?2 WHERE target_location_id = ?3 AND status = ?4",
+        params![to, now(), vault_id, from],
+    )?)
+}
+
+pub fn set_action_result(c: &Connection, id: i64, status: &str, note: Option<&str>) -> Result<()> {
+    c.execute(
+        "UPDATE actions SET status = ?1, note = ?2, updated_at = ?3 WHERE id = ?4",
+        params![status, note, now(), id],
+    )?;
+    Ok(())
+}
+
+pub fn plan_summary(c: &Connection, locs: &[Location]) -> Result<PlanSummary> {
+    let mut summary = PlanSummary::default();
+    let mut st = c.prepare(
+        "SELECT target_location_id, status, COUNT(*), COALESCE(SUM(size), 0) FROM actions GROUP BY target_location_id, status",
+    )?;
+    let rows: Vec<(String, String, i64, i64)> = st
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for l in locs.iter().filter(|l| l.kind == "vault") {
+        let mut vp = VaultPlan { location_id: l.id.clone(), name: l.name.clone(), online: l.online, pending: 0, approved: 0, bytes: 0 };
+        for (loc, status, n, bytes) in rows.iter().filter(|r| r.0 == l.id) {
+            let _ = loc;
+            match status.as_str() {
+                "pending" => { vp.pending += n; vp.bytes += bytes; }
+                "approved" => { vp.approved += n; vp.bytes += bytes; }
+                _ => {}
+            }
+        }
+        summary.pending += vp.pending;
+        summary.approved += vp.approved;
+        summary.vaults.push(vp);
+    }
+    summary.done = rows.iter().filter(|r| r.1 == "done").map(|r| r.2).sum();
+    Ok(summary)
 }
 
 // --------------------------------------------------------------------- jobs
@@ -624,7 +859,7 @@ mod tests {
         assert_eq!(location_stats(&c, "one").unwrap().0, 1);
         // scans
         let id = insert_scan(&c, "one", &now(), true).unwrap();
-        finish_scan(&c, id, "done", 1, 11).unwrap();
+        finish_scan(&c, id, "done", 1, 11, None).unwrap();
         assert!(location_stats(&c, "one").unwrap().2.is_some());
         delete_location(&c, "one").unwrap();
         assert_eq!(list_locations(&c).unwrap().len(), 1);
@@ -682,5 +917,38 @@ mod tests {
         drop(c);
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod diagnostics {
+    use super::*;
+
+    /// Manual diagnostic: `VB_DB_COPY=<folder with vault-backup.sqlite> cargo test -- --ignored diag_open`
+    /// opens a copy of a real catalog the way the app does and reports what happened.
+    #[test]
+    #[ignore]
+    fn diag_open_real_copy() {
+        let Ok(dir) = std::env::var("VB_DB_COPY") else { return };
+        let dir = PathBuf::from(dir);
+        let path = dir.join("vault-backup.sqlite");
+        let check = Connection::open(&path).and_then(|c| {
+            let mut st = c.prepare("PRAGMA quick_check")?;
+            let rows: Vec<String> = st.query_map([], |r| r.get::<_, String>(0))?.filter_map(Result::ok).collect();
+            Ok(rows)
+        });
+        eprintln!("quick_check via rusqlite: {check:?}");
+        let db = Db::open(&dir);
+        eprintln!("Db::open -> {:?}", db.as_ref().map(|_| "ok").map_err(|e| e.to_string()));
+        if let Ok(db) = db {
+            let c = db.conn().unwrap();
+            let cols: Vec<String> = c.prepare("PRAGMA table_info(scans)").unwrap().query_map([], |r| r.get::<_, String>(1)).unwrap().filter_map(Result::ok).collect();
+            eprintln!("scans columns after open: {cols:?}");
+            let n: i64 = c.query_row("SELECT COUNT(*) FROM locations", [], |r| r.get(0)).unwrap_or(-1);
+            eprintln!("locations rows: {n}");
+        }
+        for f in std::fs::read_dir(&dir).unwrap().flatten() {
+            eprintln!("file: {} ({} bytes)", f.file_name().to_string_lossy(), f.metadata().map(|m| m.len()).unwrap_or(0));
+        }
     }
 }

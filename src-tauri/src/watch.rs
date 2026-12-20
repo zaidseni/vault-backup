@@ -1,0 +1,205 @@
+//! Background coordinator: notices drives coming and going, enforces the
+//! folder layout, starts the automatic scans, and watches every connected
+//! "to Backup" folder so changes there turn into pending vault changes.
+
+use crate::models::*;
+use crate::{db, locations, ops, AppState};
+use anyhow::Result;
+use notify::{RecursiveMode, Watcher};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Emitter, Manager};
+
+const POLL: Duration = Duration::from_secs(2);
+const SETTLE: Duration = Duration::from_secs(6);
+
+pub fn start(app: AppHandle) {
+    std::thread::spawn(move || {
+        // Give the window time to register its event listeners.
+        std::thread::sleep(Duration::from_secs(3));
+        if let Err(e) = run(app) {
+            eprintln!("drive watcher stopped: {e}");
+        }
+    });
+}
+
+fn is_system_drive(mount: &str) -> bool {
+    let sys = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+    mount.trim_end_matches(['\\', '/']).eq_ignore_ascii_case(sys.trim_end_matches(['\\', '/']))
+}
+
+/// A drive that carries a marker from an earlier catalog (for example after
+/// the catalog had to be reset) is registered again without asking.
+fn adopt_from_marker(state: &AppState, locs: &[Location], mount: &str) -> bool {
+    let candidates = [PathBuf::from(mount), Path::new(mount).join(crate::layout::TO_BACKUP)];
+    for root in candidates {
+        let Some(marker) = locations::read_marker_full(&root) else { continue };
+        if locs.iter().any(|l| l.id == marker.id) {
+            return false;
+        }
+        let kind = marker.kind.clone().unwrap_or_else(|| "vault".to_string());
+        let loc = Location {
+            id: marker.id.clone(),
+            name: marker.name.clone(),
+            kind,
+            root_path: root.to_string_lossy().to_string(),
+            created_at: marker.created_at.clone(),
+            ..Default::default()
+        };
+        if let Ok(conn) = state.db.conn() {
+            if db::insert_location(&conn, &loc).is_ok() {
+                eprintln!("re-adopted {} from its marker at {}", loc.name, loc.root_path);
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn run(app: AppHandle) -> Result<()> {
+    let (tx, rx) = mpsc::channel::<PathBuf>();
+    let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+        if let Ok(ev) = res {
+            for p in ev.paths {
+                let _ = tx.send(p);
+            }
+        }
+    })?;
+    let mut known_mounts: HashSet<String> = HashSet::new();
+    let mut online: HashSet<String> = HashSet::new();
+    let mut watched: HashMap<String, PathBuf> = HashMap::new();
+    let mut dirty: HashMap<String, Instant> = HashMap::new();
+    let mut prompted: HashSet<String> = HashSet::new();
+    let mut first = true;
+    let mut ticks: u64 = 0;
+    let mut corruption_reported = false;
+
+    loop {
+        // Catalog health every ~5 minutes (and on the first pass).
+        if ticks % 150 == 0 && !corruption_reported {
+            let state = app.state::<AppState>();
+            if let Err(detail) = state.db.health() {
+                corruption_reported = true;
+                let _ = app.emit(
+                    "drive-event",
+                    &DriveEvent {
+                        kind: "catalog_corrupt".into(),
+                        mount_point: String::new(),
+                        disk: None,
+                        location: None,
+                        message: Some(format!("The catalog database failed its integrity check ({detail}). Reset it to start a fresh record; your drives are re-registered from their marker files and rescanned.")),
+                    },
+                );
+            }
+        }
+        ticks += 1;
+
+        while let Ok(p) = rx.try_recv() {
+            if let Some((id, _)) = watched.iter().find(|(_, root)| p.starts_with(root)) {
+                dirty.insert(id.clone(), Instant::now());
+            }
+        }
+
+        let disks = locations::list_disks();
+        let mounts: HashSet<String> = disks.iter().map(|d| d.mount_point.clone()).collect();
+        let state = app.state::<AppState>();
+        let conn = state.db.conn()?;
+        let mut locs = db::list_locations(&conn)?;
+        for l in locs.iter_mut() {
+            if locations::resolve(l, &disks) {
+                let _ = db::update_location_meta(&conn, l);
+            }
+        }
+        drop(conn);
+
+        // Drives that just appeared and are not registered.
+        for m in mounts.difference(&known_mounts) {
+            let disk = disks.iter().find(|d| &d.mount_point == m).cloned();
+            if adopt_from_marker(&state, &locs, m) {
+                // Registered in an earlier catalog: picked up on the next pass.
+                continue;
+            }
+            let registered = locs.iter().any(|l| l.online && Path::new(&l.root_path).starts_with(m));
+            let removable = disk.as_ref().map(|d| d.removable).unwrap_or(false);
+            if registered || is_system_drive(m) || (first && !removable) {
+                continue;
+            }
+            if prompted.insert(m.clone()) {
+                let _ = app.emit(
+                    "drive-event",
+                    &DriveEvent { kind: "unknown".into(), mount_point: m.clone(), disk, location: None, message: None },
+                );
+            }
+        }
+        for m in known_mounts.difference(&mounts) {
+            prompted.remove(m);
+        }
+
+        // Registered locations going online or offline.
+        for l in &locs {
+            let was = online.contains(&l.id);
+            if l.online && !was {
+                online.insert(l.id.clone());
+                let report = ops::on_attached(&app, l);
+                if l.kind != "vault" {
+                    let root = PathBuf::from(&l.root_path);
+                    if watcher.watch(&root, RecursiveMode::Recursive).is_ok() {
+                        watched.insert(l.id.clone(), root);
+                    }
+                }
+                let message = report.map(|r| {
+                    let mut parts = Vec::new();
+                    if !r.created.is_empty() {
+                        parts.push(format!("created {}", r.created.join(", ")));
+                    }
+                    if !r.moved.is_empty() {
+                        parts.push(format!("moved {} item(s) into Unprocessed", r.moved.len()));
+                    }
+                    parts.join("; ")
+                });
+                let _ = app.emit(
+                    "drive-event",
+                    &DriveEvent {
+                        kind: "attached".into(),
+                        mount_point: l.root_path.clone(),
+                        disk: locations::disk_for(Path::new(&l.root_path), &disks).cloned(),
+                        location: Some(l.clone()),
+                        message: message.filter(|m| !m.is_empty()),
+                    },
+                );
+            } else if !l.online && was {
+                online.remove(&l.id);
+                dirty.remove(&l.id);
+                if let Some(root) = watched.remove(&l.id) {
+                    let _ = watcher.unwatch(&root);
+                }
+                let _ = app.emit(
+                    "drive-event",
+                    &DriveEvent { kind: "detached".into(), mount_point: l.root_path.clone(), disk: None, location: Some(l.clone()), message: None },
+                );
+            }
+        }
+
+        // Folders that changed and have been quiet for a moment get rescanned.
+        let due: Vec<String> = dirty
+            .iter()
+            .filter(|(_, t)| t.elapsed() > SETTLE)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for id in due {
+            if ops::is_running(&app, &format!("scan:{id}")) {
+                continue;
+            }
+            dirty.remove(&id);
+            if let Some(l) = locs.iter().find(|l| l.id == id) {
+                let _ = ops::start_scan(&app, l.clone(), false);
+            }
+        }
+
+        known_mounts = mounts;
+        first = false;
+        std::thread::sleep(POLL);
+    }
+}

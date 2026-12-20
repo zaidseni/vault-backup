@@ -1,17 +1,26 @@
 //! Tauri commands: the thin layer the React frontend calls.
 
 use crate::models::*;
-use crate::{compare, db, locations, scan, sync, AppState};
+use crate::{compare, db, layout, locations, ops, AppState};
 use anyhow::anyhow;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use tauri::{AppHandle, Manager, State};
+use std::sync::atomic::AtomicBool;
+use tauri::{AppHandle, State};
 
 type CmdResult<T> = Result<T, String>;
 
 fn err<E: std::fmt::Display>(e: E) -> String {
     e.to_string()
+}
+
+fn load_location(conn: &rusqlite::Connection, id: &str) -> CmdResult<Location> {
+    let mut loc = db::get_location(conn, id)
+        .map_err(err)?
+        .ok_or_else(|| "Location not found".to_string())?;
+    if locations::resolve(&mut loc, &locations::list_disks()) {
+        db::update_location_meta(conn, &loc).map_err(err)?;
+    }
+    Ok(loc)
 }
 
 /// Load both ends of a job and make sure they are reachable right now.
@@ -36,29 +45,16 @@ fn resolve_pair(conn: &rusqlite::Connection, job: &Job) -> anyhow::Result<(Locat
     Ok((s, d))
 }
 
-fn register_op(state: &AppState, key: &str) -> CmdResult<Arc<AtomicBool>> {
-    let mut ops = state.ops.lock().map_err(err)?;
-    if ops.contains_key(key) {
-        return Err("This operation is already running".to_string());
-    }
-    let cancel = Arc::new(AtomicBool::new(false));
-    ops.insert(key.to_string(), cancel.clone());
-    Ok(cancel)
-}
-
-fn unregister_op(app: &AppHandle, key: &str) {
-    if let Some(state) = app.try_state::<AppState>() {
-        if let Ok(mut ops) = state.ops.lock() {
-            ops.remove(key);
-        }
-    }
-}
-
 // ---------------------------------------------------------------- locations
 
 #[tauri::command]
 pub fn list_disks() -> Vec<DiskInfo> {
     locations::list_disks()
+}
+
+#[tauri::command]
+pub fn standard_folders() -> Vec<String> {
+    layout::STANDARD_FOLDERS.iter().map(|s| s.to_string()).collect()
 }
 
 #[tauri::command]
@@ -79,60 +75,65 @@ pub fn list_locations(state: State<AppState>) -> CmdResult<Vec<Location>> {
     Ok(locs)
 }
 
+/// Register a drive or folder. Vaults are used as chosen and get the
+/// standard folders at their root; devices and synced folders are tracked
+/// through a `to Backup` folder inside the chosen path, created on demand.
 #[tauri::command]
 pub fn add_location(
+    app: AppHandle,
     state: State<AppState>,
     name: String,
     kind: String,
     root_path: String,
 ) -> CmdResult<Location> {
-    let root_path = root_path.trim().to_string();
-    let root = Path::new(&root_path);
-    if !root.is_dir() {
-        return Err(format!("Folder does not exist: {root_path}"));
+    let chosen = Path::new(root_path.trim());
+    if !chosen.is_dir() {
+        return Err(format!("Folder does not exist: {}", chosen.display()));
     }
     let name = name.trim().to_string();
     if name.is_empty() {
         return Err("Give the location a name".to_string());
     }
+    if !matches!(kind.as_str(), "vault" | "source" | "cloud") {
+        return Err("Unknown location type".to_string());
+    }
+    let root = layout::location_root_for(&kind, chosen);
+    std::fs::create_dir_all(&root).map_err(|e| format!("Cannot create {}: {e}", root.display()))?;
     let conn = state.db.conn().map_err(err)?;
-    if let Some(existing) = locations::read_marker(root) {
+    if let Some(existing) = locations::read_marker(&root) {
         if let Some(other) = db::get_location(&conn, &existing).map_err(err)? {
-            return Err(format!(
-                "This folder is already registered as '{}'",
-                other.name
-            ));
+            return Err(format!("This folder is already registered as '{}'", other.name));
         }
     }
     let id = uuid::Uuid::new_v4().to_string();
     // A read-only device cannot take a marker; it is then tracked by path.
-    let _ = locations::write_marker(root, &id, &name);
+    let _ = locations::write_marker(&root, &id, &name, &kind);
     let mut loc = Location {
         id,
         name,
         kind,
-        root_path,
+        root_path: root.to_string_lossy().to_string(),
         created_at: db::now(),
         ..Default::default()
     };
     locations::resolve(&mut loc, &locations::list_disks());
     db::insert_location(&conn, &loc).map_err(err)?;
+    drop(conn);
+    // The watcher will notice the new location on its next pass and run the
+    // layout check plus the automatic scan; rebuild the plan right away so
+    // the UI counts are current.
+    ops::rebuild_plan(&app);
     Ok(loc)
 }
 
 #[tauri::command]
-pub fn update_location(
-    state: State<AppState>,
-    id: String,
-    name: String,
-    kind: String,
-) -> CmdResult<()> {
+pub fn update_location(state: State<AppState>, id: String, name: String, kind: String) -> CmdResult<()> {
     let conn = state.db.conn().map_err(err)?;
     db::update_location(&conn, &id, name.trim(), &kind).map_err(err)
 }
 
 #[tauri::command]
-pub fn remove_location(state: State<AppState>, id: String) -> CmdResult<()> {
+pub fn remove_location(app: AppHandle, state: State<AppState>, id: String) -> CmdResult<()> {
     let conn = state.db.conn().map_err(err)?;
     if let Some(loc) = db::get_location(&conn, &id).map_err(err)? {
         let root = Path::new(&loc.root_path);
@@ -140,51 +141,141 @@ pub fn remove_location(state: State<AppState>, id: String) -> CmdResult<()> {
             let _ = std::fs::remove_file(root.join(locations::MARKER));
         }
     }
-    db::delete_location(&conn, &id).map_err(err)
-}
-
-#[tauri::command]
-pub fn start_scan(
-    app: AppHandle,
-    state: State<AppState>,
-    location_id: String,
-    deep: bool,
-) -> CmdResult<String> {
-    let conn = state.db.conn().map_err(err)?;
-    let mut loc = db::get_location(&conn, &location_id)
-        .map_err(err)?
-        .ok_or_else(|| "Location not found".to_string())?;
-    if locations::resolve(&mut loc, &locations::list_disks()) {
-        db::update_location_meta(&conn, &loc).map_err(err)?;
-    }
-    if !loc.online {
-        return Err(format!("'{}' is offline. Plug it in and try again.", loc.name));
-    }
-    let key = format!("scan:{location_id}");
-    let cancel = register_op(&state, &key)?;
-    let db = state.db.clone();
-    let app2 = app.clone();
-    let key2 = key.clone();
-    std::thread::spawn(move || {
-        scan::scan_location(&db, &app2, &key2, &loc, deep, cancel);
-        unregister_op(&app2, &key2);
-    });
-    Ok(key)
-}
-
-#[tauri::command]
-pub fn cancel_op(state: State<AppState>, op_id: String) -> CmdResult<()> {
-    let ops = state.ops.lock().map_err(err)?;
-    if let Some(cancel) = ops.get(&op_id) {
-        cancel.store(true, Ordering::Relaxed);
-    }
+    db::delete_location(&conn, &id).map_err(err)?;
+    drop(conn);
+    ops::rebuild_plan(&app);
     Ok(())
 }
 
 #[tauri::command]
-pub fn active_ops(state: State<AppState>) -> CmdResult<Vec<String>> {
-    let ops = state.ops.lock().map_err(err)?;
-    Ok(ops.keys().cloned().collect())
+pub fn check_layout(state: State<AppState>, location_id: String) -> CmdResult<LayoutReport> {
+    let conn = state.db.conn().map_err(err)?;
+    let loc = load_location(&conn, &location_id)?;
+    if !loc.online {
+        return Err(format!("'{}' is offline.", loc.name));
+    }
+    let root = Path::new(&loc.root_path);
+    if loc.kind == "vault" {
+        layout::ensure_vault(root).map_err(err)
+    } else {
+        layout::ensure_device(root).map_err(err)
+    }
+}
+
+#[tauri::command]
+pub fn start_scan(app: AppHandle, state: State<AppState>, location_id: String, deep: bool) -> CmdResult<String> {
+    let conn = state.db.conn().map_err(err)?;
+    let loc = load_location(&conn, &location_id)?;
+    drop(conn);
+    ops::start_scan(&app, loc, deep)
+}
+
+#[tauri::command]
+pub fn prepare_disconnect(app: AppHandle, state: State<AppState>, location_id: String) -> CmdResult<String> {
+    let conn = state.db.conn().map_err(err)?;
+    let loc = load_location(&conn, &location_id)?;
+    drop(conn);
+    ops::start_disconnect(&app, loc)
+}
+
+#[tauri::command]
+pub fn cancel_op(app: AppHandle, op_id: String) -> CmdResult<()> {
+    ops::cancel(&app, &op_id);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn active_ops(app: AppHandle) -> CmdResult<Vec<String>> {
+    Ok(ops::active(&app))
+}
+
+/// Move a damaged catalog aside and start over. Refused while an operation
+/// is writing to it.
+#[tauri::command]
+pub fn reset_catalog(app: AppHandle, state: State<AppState>) -> CmdResult<String> {
+    if !ops::active(&app).is_empty() {
+        return Err("Wait for the running operations to finish (or stop them) first".to_string());
+    }
+    let stamp = state.db.quarantine().map_err(err)?;
+    drop(state);
+    ops::rebuild_plan(&app);
+    Ok(stamp)
+}
+
+#[tauri::command]
+pub fn catalog_health(state: State<AppState>) -> CmdResult<String> {
+    state.db.health().map(|_| "ok".to_string())
+}
+
+// --------------------------------------------------------------------- plan
+
+#[tauri::command]
+pub fn list_actions(
+    state: State<AppState>,
+    status: Option<String>,
+    location_id: Option<String>,
+    limit: Option<i64>,
+) -> CmdResult<Vec<Action>> {
+    let conn = state.db.conn().map_err(err)?;
+    db::list_actions(
+        &conn,
+        status.as_deref().filter(|s| !s.is_empty()),
+        location_id.as_deref().filter(|s| !s.is_empty()),
+        limit.unwrap_or(2000).clamp(1, 20_000),
+    )
+    .map_err(err)
+}
+
+#[tauri::command]
+pub fn set_actions_status(app: AppHandle, state: State<AppState>, ids: Vec<i64>, status: String) -> CmdResult<usize> {
+    if !matches!(status.as_str(), "pending" | "approved" | "rejected") {
+        return Err("Status must be pending, approved or rejected".to_string());
+    }
+    let conn = state.db.conn().map_err(err)?;
+    let n = db::set_actions_status(&conn, &ids, &status).map_err(err)?;
+    drop(conn);
+    if let Some(summary) = ops::current_plan(&app) {
+        use tauri::Emitter;
+        let _ = app.emit("plan-updated", &summary);
+    }
+    Ok(n)
+}
+
+/// Approve or reject every pending change of one vault in one go.
+#[tauri::command]
+pub fn decide_all(app: AppHandle, state: State<AppState>, location_id: String, status: String) -> CmdResult<usize> {
+    if !matches!(status.as_str(), "approved" | "rejected") {
+        return Err("Status must be approved or rejected".to_string());
+    }
+    let conn = state.db.conn().map_err(err)?;
+    let n = db::set_actions_status_for_vault(&conn, &location_id, "pending", &status).map_err(err)?;
+    drop(conn);
+    if let Some(summary) = ops::current_plan(&app) {
+        use tauri::Emitter;
+        let _ = app.emit("plan-updated", &summary);
+    }
+    Ok(n)
+}
+
+#[tauri::command]
+pub fn apply_actions(app: AppHandle, state: State<AppState>, location_id: String) -> CmdResult<String> {
+    let conn = state.db.conn().map_err(err)?;
+    let loc = load_location(&conn, &location_id)?;
+    drop(conn);
+    ops::start_apply(&app, loc)
+}
+
+#[tauri::command]
+pub async fn rebuild_plan(app: AppHandle) -> CmdResult<PlanSummary> {
+    tauri::async_runtime::spawn_blocking(move || ops::rebuild_plan(&app))
+        .await
+        .map_err(err)?
+        .ok_or_else(|| "Could not rebuild the plan".to_string())
+}
+
+#[tauri::command]
+pub fn plan_summary(app: AppHandle) -> CmdResult<PlanSummary> {
+    ops::current_plan(&app).ok_or_else(|| "Could not read the plan".to_string())
 }
 
 // --------------------------------------------------------------------- jobs
@@ -201,8 +292,7 @@ pub fn save_job(state: State<AppState>, job: JobInput) -> CmdResult<Job> {
         return Err("Give the job a name".to_string());
     }
     if job.source_location_id == job.dest_location_id
-        && job.source_subpath.trim().trim_matches(['/', '\\'])
-            == job.dest_subpath.trim().trim_matches(['/', '\\'])
+        && job.source_subpath.trim().trim_matches(['/', '\\']) == job.dest_subpath.trim().trim_matches(['/', '\\'])
     {
         return Err("Source and destination are the same folder".to_string());
     }
@@ -227,20 +317,22 @@ pub fn start_job(app: AppHandle, state: State<AppState>, job_id: String) -> CmdR
         .ok_or_else(|| "Job not found".to_string())?;
     let (src, dst) = resolve_pair(&conn, &job).map_err(err)?;
     let key = format!("job:{}", job.id);
-    let cancel = register_op(&state, &key)?;
+    let cancel = ops::register(&app, &key)?;
     let run_id = match db::insert_run(&conn, &job.id, &db::now()) {
         Ok(id) => id,
         Err(e) => {
-            unregister_op(&app, &key);
+            ops::unregister(&app, &key);
             return Err(err(e));
         }
     };
+    drop(conn);
     let db = state.db.clone();
     let app2 = app.clone();
     let key2 = key.clone();
     std::thread::spawn(move || {
-        sync::run_job(&db, &app2, &job, &src, &dst, run_id, cancel);
-        unregister_op(&app2, &key2);
+        crate::sync::run_job(&db, &app2, &job, &src, &dst, run_id, cancel);
+        ops::unregister(&app2, &key2);
+        ops::rebuild_plan(&app2);
     });
     Ok(StartedRun { run_id, op_id: key })
 }
@@ -285,30 +377,12 @@ pub fn search_files(
 }
 
 #[tauri::command]
-pub fn list_duplicates(
-    state: State<AppState>,
-    scope: Option<String>,
-    limit: Option<i64>,
-) -> CmdResult<DupResult> {
+pub fn list_duplicates(state: State<AppState>, scope: Option<String>, limit: Option<i64>) -> CmdResult<DupResult> {
     let conn = state.db.conn().map_err(err)?;
-    db::duplicates(
-        &conn,
-        scope.as_deref().unwrap_or("within"),
-        limit.unwrap_or(200).clamp(1, 2000),
-    )
-    .map_err(err)
+    db::duplicates(&conn, scope.as_deref().unwrap_or("within"), limit.unwrap_or(200).clamp(1, 2000)).map_err(err)
 }
 
 #[tauri::command]
-pub fn start_hash_candidates(app: AppHandle, state: State<AppState>) -> CmdResult<String> {
-    let key = "hash-candidates".to_string();
-    let cancel = register_op(&state, &key)?;
-    let db = state.db.clone();
-    let app2 = app.clone();
-    let key2 = key.clone();
-    std::thread::spawn(move || {
-        scan::hash_candidates(&db, &app2, &key2, cancel);
-        unregister_op(&app2, &key2);
-    });
-    Ok(key)
+pub fn start_hash_candidates(app: AppHandle) -> CmdResult<String> {
+    ops::start_hash_candidates(&app)
 }

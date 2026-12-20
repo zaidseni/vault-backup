@@ -71,6 +71,56 @@ export interface JobInput {
   excludes: string[];
 }
 
+export type ActionKind = "copy" | "replace" | "delete";
+export type ActionStatus = "pending" | "approved" | "rejected" | "done" | "failed";
+
+export interface Action {
+  id: number;
+  kind: ActionKind;
+  target_location_id: string;
+  target_name: string;
+  target_rel: string;
+  source_location_id: string;
+  source_name: string | null;
+  source_rel: string;
+  size: number;
+  reason: string;
+  status: ActionStatus;
+  created_at: string;
+  updated_at: string;
+  note: string | null;
+}
+
+export interface VaultPlan {
+  location_id: string;
+  name: string;
+  online: boolean;
+  pending: number;
+  approved: number;
+  bytes: number;
+}
+
+export interface PlanSummary {
+  vaults: VaultPlan[];
+  pending: number;
+  approved: number;
+  done: number;
+}
+
+export interface DriveEvent {
+  kind: "unknown" | "attached" | "detached" | "ejected" | "eject_failed" | "catalog_corrupt";
+  mount_point: string;
+  disk: DiskInfo | null;
+  location: Location | null;
+  message: string | null;
+}
+
+export interface LayoutReport {
+  root: string;
+  created: string[];
+  moved: string[];
+}
+
 export interface StartedRun {
   run_id: number;
   op_id: string;
@@ -186,6 +236,21 @@ export const api = {
     invoke<DupResult>("list_duplicates", { scope, limit }),
   startHashCandidates: () => invoke<string>("start_hash_candidates"),
 
+  standardFolders: () => invoke<string[]>("standard_folders"),
+  resetCatalog: () => invoke<string>("reset_catalog"),
+  catalogHealth: () => invoke<string>("catalog_health"),
+  checkLayout: (locationId: string) => invoke<LayoutReport>("check_layout", { locationId }),
+  prepareDisconnect: (locationId: string) => invoke<string>("prepare_disconnect", { locationId }),
+  listActions: (status?: ActionStatus | "", locationId?: string | null, limit = 2000) =>
+    invoke<Action[]>("list_actions", { status: status || null, locationId: locationId ?? null, limit }),
+  setActionsStatus: (ids: number[], status: "pending" | "approved" | "rejected") =>
+    invoke<number>("set_actions_status", { ids, status }),
+  decideAll: (locationId: string, status: "approved" | "rejected") =>
+    invoke<number>("decide_all", { locationId, status }),
+  applyActions: (locationId: string) => invoke<string>("apply_actions", { locationId }),
+  rebuildPlan: () => invoke<PlanSummary>("rebuild_plan"),
+  planSummary: () => invoke<PlanSummary>("plan_summary"),
+
   pickFolder: async (title?: string): Promise<string | null> => {
     const picked = await open({ directory: true, multiple: false, title });
     return typeof picked === "string" ? picked : null;
@@ -195,6 +260,12 @@ export const api = {
     listen<ScanProgress>("scan-progress", (e) => cb(e.payload)),
   onJobProgress: (cb: (p: JobProgress) => void): Promise<UnlistenFn> =>
     listen<JobProgress>("job-progress", (e) => cb(e.payload)),
+  onApplyProgress: (cb: (p: JobProgress) => void): Promise<UnlistenFn> =>
+    listen<JobProgress>("apply-progress", (e) => cb(e.payload)),
+  onDriveEvent: (cb: (e: DriveEvent) => void): Promise<UnlistenFn> =>
+    listen<DriveEvent>("drive-event", (e) => cb(e.payload)),
+  onPlanUpdated: (cb: (p: PlanSummary) => void): Promise<UnlistenFn> =>
+    listen<PlanSummary>("plan-updated", (e) => cb(e.payload)),
 };
 
 export function errorText(e: unknown): string {

@@ -1,6 +1,6 @@
-import type { Job, JobProgress, Location, ScanProgress } from "./api";
+import type { Job, JobProgress, Location, PlanSummary, ScanProgress } from "./api";
 
-export type Page = "dashboard" | "locations" | "jobs" | "catalog" | "duplicates";
+export type Page = "dashboard" | "locations" | "pending" | "jobs" | "catalog" | "duplicates";
 
 export interface Toast {
   id: number;
@@ -15,6 +15,13 @@ export interface Store {
   scans: Record<string, ScanProgress>;
   /** Live backup progress keyed by job id. */
   runs: Record<string, JobProgress>;
+  /** Live apply progress keyed by vault id. */
+  applies: Record<string, JobProgress>;
+  plan: PlanSummary | null;
+  /** Vault the Pending page should open on. */
+  focusVault: string | null;
+  setFocusVault: (id: string | null) => void;
+  refreshPlan: () => Promise<void>;
   loading: boolean;
   refresh: () => Promise<void>;
   toast: (text: string, kind?: Toast["kind"]) => void;

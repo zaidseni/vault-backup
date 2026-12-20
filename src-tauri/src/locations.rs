@@ -10,11 +10,13 @@ use sysinfo::Disks;
 pub const MARKER: &str = ".vault-backup.json";
 pub const TRASH_DIR: &str = ".vault-backup-trash";
 
-#[derive(serde::Serialize, serde::Deserialize)]
-struct Marker {
-    id: String,
-    name: String,
-    created_at: String,
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct Marker {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub kind: Option<String>,
+    pub created_at: String,
 }
 
 pub fn list_disks() -> Vec<DiskInfo> {
@@ -32,15 +34,20 @@ pub fn list_disks() -> Vec<DiskInfo> {
         .collect()
 }
 
-pub fn read_marker(root: &Path) -> Option<String> {
+pub fn read_marker_full(root: &Path) -> Option<Marker> {
     let text = std::fs::read_to_string(root.join(MARKER)).ok()?;
-    serde_json::from_str::<Marker>(&text).ok().map(|m| m.id)
+    serde_json::from_str::<Marker>(&text).ok()
 }
 
-pub fn write_marker(root: &Path, id: &str, name: &str) -> Result<()> {
+pub fn read_marker(root: &Path) -> Option<String> {
+    read_marker_full(root).map(|m| m.id)
+}
+
+pub fn write_marker(root: &Path, id: &str, name: &str, kind: &str) -> Result<()> {
     let marker = Marker {
         id: id.to_string(),
         name: name.to_string(),
+        kind: Some(kind.to_string()),
         created_at: crate::db::now(),
     };
     std::fs::write(root.join(MARKER), serde_json::to_string_pretty(&marker)?)?;
@@ -101,4 +108,30 @@ pub fn resolve(loc: &mut Location, disks: &[DiskInfo]) -> bool {
         loc.last_seen = Some(crate::db::now());
     }
     changed
+}
+
+/// Ask Windows to eject the volume at `mount_point` (works for removable
+/// drives; fixed disks are refused by the shell).
+pub fn eject(mount_point: &str) -> Result<()> {
+    let letter = mount_point.trim_end_matches(['\\', '/']);
+    if letter.len() != 2 || !letter.ends_with(':') {
+        anyhow::bail!("{mount_point} is not a drive letter");
+    }
+    let script = format!(
+        "$d = (New-Object -ComObject Shell.Application).Namespace(17).ParseName('{letter}'); if ($d) {{ $d.InvokeVerb('Eject'); Start-Sleep -Seconds 2; if (Test-Path '{letter}\\') {{ exit 3 }} }} else {{ exit 2 }}"
+    );
+    let mut cmd = std::process::Command::new("powershell");
+    cmd.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let out = cmd.output()?;
+    match out.status.code() {
+        Some(0) => Ok(()),
+        Some(2) => anyhow::bail!("drive not found"),
+        Some(3) => anyhow::bail!("the drive is still in use"),
+        _ => anyhow::bail!("{}", String::from_utf8_lossy(&out.stderr).trim()),
+    }
 }

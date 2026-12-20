@@ -6,9 +6,9 @@ import type { Store } from "../store";
 import { Empty, KindBadge, OnlineDot, Progress } from "../components/ui";
 
 const KIND_HELP: Record<LocationKind, string> = {
-  vault: "A drive that holds backups. Jobs copy into vaults.",
-  source: "A device or drive with files worth protecting: USB stick, SD card, phone folder, another PC's share.",
-  cloud: "A folder kept in sync by OneDrive or SharePoint. Treated like any other source.",
+  vault: "A drive that holds backups. The seven standard folders are created at its root and it is scanned automatically whenever it is connected.",
+  source: "A device with files worth protecting: USB stick, SD card, phone folder, another PC's share. A \"to Backup\" folder with the standard folders is created inside; only what you put there is backed up.",
+  cloud: "A folder kept in sync by OneDrive or SharePoint. Also tracked through a \"to Backup\" folder inside it.",
 };
 
 export default function Locations({ store }: { store: Store }) {
@@ -74,6 +74,27 @@ export default function Locations({ store }: { store: Store }) {
     }
   };
 
+  const disconnect = async (l: Location) => {
+    try {
+      await api.prepareDisconnect(l.id);
+      store.toast(`Updating the record of ${l.name} before ejecting…`);
+    } catch (e) {
+      store.toast(errorText(e), "error");
+    }
+  };
+
+  const checkFolders = async (l: Location) => {
+    try {
+      const r = await api.checkLayout(l.id);
+      const parts = [];
+      if (r.created.length) parts.push(`created ${r.created.join(", ")}`);
+      if (r.moved.length) parts.push(`moved ${r.moved.length} item(s) into Unprocessed`);
+      store.toast(parts.length ? `${l.name}: ${parts.join("; ")}` : `${l.name}: folders are in order`, "success");
+    } catch (e) {
+      store.toast(errorText(e), "error");
+    }
+  };
+
   const saveEdit = async () => {
     if (!editing) return;
     try {
@@ -90,7 +111,7 @@ export default function Locations({ store }: { store: Store }) {
       <header className="page-head row-between">
         <div>
           <h1>Drives & vaults</h1>
-          <p className="muted">Every drive, device and synced folder the app knows about. Drives are recognised again when they come back on a different letter.</p>
+          <p className="muted">Every drive, device and synced folder the app knows about. New drives are detected when plugged in; registered ones are recognised again even on a different letter. Vaults are scanned automatically on connection.</p>
         </div>
         <button className="btn btn-primary" onClick={() => setAdding((a) => !a)}>{adding ? "Close" : "+ Add location"}</button>
       </header>
@@ -209,6 +230,10 @@ export default function Locations({ store }: { store: Store }) {
                       <button className="btn btn-sm" disabled={!l.online} title="Also checksum every file (slow, needed for duplicates and integrity)" onClick={() => scan(l, true)}>Deep scan</button>
                     </>
                   )}
+                  {l.kind === "vault" && !running && (
+                    <button className="btn btn-sm" disabled={!l.online || !!store.scans[l.id] || !!(store.applies[l.id] && !store.applies[l.id].done)} title="Refresh its record, then eject it" onClick={() => disconnect(l)}>Safe disconnect</button>
+                  )}
+                  <button className="btn btn-sm btn-ghost" disabled={!l.online} onClick={() => checkFolders(l)}>Check folders</button>
                   <button className="btn btn-sm btn-ghost" onClick={() => setEditing(l)}>Edit</button>
                   <button className="btn btn-sm btn-ghost danger" onClick={() => remove(l)}>Remove</button>
                 </div>

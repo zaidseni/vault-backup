@@ -88,3 +88,33 @@ export function diffLabel(status: string): string {
       return status;
   }
 }
+
+export function actionLabel(kind: string): string {
+  switch (kind) {
+    case "copy":
+      return "Copy to vault";
+    case "replace":
+      return "Update on vault";
+    case "delete":
+      return "Erase from vault";
+    default:
+      return kind;
+  }
+}
+
+export function actionStatusLabel(status: string): string {
+  switch (status) {
+    case "pending":
+      return "Waiting for your decision";
+    case "approved":
+      return "Approved";
+    case "rejected":
+      return "Rejected";
+    case "done":
+      return "Done";
+    case "failed":
+      return "Failed";
+    default:
+      return status;
+  }
+}

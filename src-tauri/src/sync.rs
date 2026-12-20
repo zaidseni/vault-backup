@@ -227,21 +227,13 @@ fn execute(
             Ok(true)
         })?;
         let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
-        let trash = dst_root.join(TRASH_DIR).join(stamp);
         conn.execute_batch("BEGIN")?;
         for w in extras {
             if cancel.load(Ordering::Relaxed) {
                 break;
             }
             prog.current = w.rel.clone();
-            let target = trash.join(&w.rel);
-            let moved = (|| -> std::io::Result<()> {
-                if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                fs::rename(&w.path, &target)
-            })();
-            match moved {
+            match move_to_trash(&dst_root, &w.rel, &stamp) {
                 Ok(()) => {
                     prog.deleted += 1;
                     db::delete_file(&conn, &dst.id, &join_rel(&job.dest_subpath, &w.rel))?;
@@ -263,10 +255,20 @@ fn execute(
     Ok(())
 }
 
+/// Move a file under `root` into the dated trash folder on the same drive,
+/// keeping its relative path so it can be found again.
+pub(crate) fn move_to_trash(root: &Path, rel: &str, stamp: &str) -> std::io::Result<()> {
+    let target = root.join(TRASH_DIR).join(stamp).join(rel);
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::rename(root.join(rel), &target)
+}
+
 /// Copy `src` to `dst` through a temporary file, preserving the modified
 /// time. With `verify` the source is hashed while it streams and the written
 /// copy is hashed afterwards; a mismatch removes the copy and fails.
-fn copy_file(
+pub(crate) fn copy_file(
     src: &Path,
     dst: &Path,
     mtime: i64,

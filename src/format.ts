@@ -92,11 +92,13 @@ export function diffLabel(status: string): string {
 export function actionLabel(kind: string): string {
   switch (kind) {
     case "copy":
-      return "Copy to vault";
+      return "Copy here";
     case "replace":
-      return "Update on vault";
+      return "Update here";
     case "delete":
-      return "Erase from vault";
+      return "Erase (to trash)";
+    case "release":
+      return "Release staged copy";
     default:
       return kind;
   }

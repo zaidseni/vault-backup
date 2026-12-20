@@ -1,5 +1,6 @@
-import { api, errorText } from "../api";
-import { formatBytes, formatCount, statusLabel, timeAgo } from "../format";
+import { useEffect, useState } from "react";
+import { api, errorText, type Session } from "../api";
+import { formatBytes, formatCount, formatDate, statusLabel, timeAgo } from "../format";
 import { locationById, type Store } from "../store";
 import { Empty, KindBadge, OnlineDot, Progress, Stat } from "../components/ui";
 
@@ -37,16 +38,16 @@ export default function Dashboard({ store }: { store: Store }) {
         />
       </div>
 
-      {store.plan && store.plan.vaults.length > 0 && (
+      {store.plan && store.plan.targets.length > 0 && (
         <section>
           <div className="section-head">
-            <h2>Vault changes</h2>
+            <h2>Changes waiting per drive</h2>
             <button className="btn btn-ghost" onClick={() => store.go("pending")}>Review</button>
           </div>
           <table className="table">
             <thead>
               <tr>
-                <th>Vault</th>
+                <th>Drive</th>
                 <th className="right">To decide</th>
                 <th className="right">Approved</th>
                 <th className="right">Size</th>
@@ -54,9 +55,9 @@ export default function Dashboard({ store }: { store: Store }) {
               </tr>
             </thead>
             <tbody>
-              {store.plan.vaults.map((v) => (
+              {store.plan.targets.map((v) => (
                 <tr key={v.location_id}>
-                  <td className="strong"><OnlineDot online={v.online} /> {v.name}</td>
+                  <td className="strong"><OnlineDot online={v.online} /> {v.name} <KindBadge kind={v.kind} /></td>
                   <td className="right">{formatCount(v.pending)}</td>
                   <td className="right">{formatCount(v.approved)}</td>
                   <td className="right">{formatBytes(v.bytes)}</td>
@@ -69,6 +70,8 @@ export default function Dashboard({ store }: { store: Store }) {
           </table>
         </section>
       )}
+
+      <RecentSessions store={store} />
 
       <section>
         <div className="section-head">
@@ -170,5 +173,53 @@ export default function Dashboard({ store }: { store: Store }) {
       </section>
       )}
     </div>
+  );
+}
+
+function RecentSessions({ store }: { store: Store }) {
+  const [sessions, setSessions] = useState<Session[]>([]);
+  const refreshKey = store.plan?.done ?? 0;
+  useEffect(() => {
+    api.listSessions(8).then(setSessions).catch(() => setSessions([]));
+  }, [refreshKey, store.locations]);
+  if (sessions.length === 0) return null;
+  return (
+    <section>
+      <div className="section-head">
+        <h2>Recent backup sessions</h2>
+      </div>
+      <table className="table">
+        <thead>
+          <tr>
+            <th>Drive</th>
+            <th>When</th>
+            <th>Result</th>
+            <th className="right">Copied</th>
+            <th className="right">Updated</th>
+            <th className="right">Erased</th>
+            <th className="right">Released</th>
+            <th className="right">Waiting</th>
+            <th className="right">Failed</th>
+            <th className="right">Size</th>
+          </tr>
+        </thead>
+        <tbody>
+          {sessions.map((s) => (
+            <tr key={s.id}>
+              <td className="strong">{s.location_name}</td>
+              <td className="small">{formatDate(s.started_at)}</td>
+              <td className="small"><span className={`status status-${s.status}`}>{s.status.replace(/_/g, " ")}</span></td>
+              <td className="right">{formatCount(s.copied)}</td>
+              <td className="right">{formatCount(s.replaced)}</td>
+              <td className="right">{formatCount(s.erased)}</td>
+              <td className="right">{formatCount(s.released)}</td>
+              <td className="right">{formatCount(s.waiting)}</td>
+              <td className="right">{formatCount(s.failed)}</td>
+              <td className="right">{formatBytes(s.bytes)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </section>
   );
 }

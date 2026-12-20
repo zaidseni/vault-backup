@@ -139,9 +139,11 @@ fn run(app: AppHandle) -> Result<()> {
         }
 
         // Registered locations going online or offline.
+        let mut plan_dirty = false;
         for l in &locs {
             let was = online.contains(&l.id);
             if l.online && !was {
+                plan_dirty = true;
                 online.insert(l.id.clone());
                 let report = ops::on_attached(&app, l);
                 if crate::roles::is_watched(&l.kind) {
@@ -171,6 +173,7 @@ fn run(app: AppHandle) -> Result<()> {
                     },
                 );
             } else if !l.online && was {
+                plan_dirty = true;
                 online.remove(&l.id);
                 dirty.remove(&l.id);
                 if let Some(root) = watched.remove(&l.id) {
@@ -199,6 +202,11 @@ fn run(app: AppHandle) -> Result<()> {
             }
         }
 
+        if plan_dirty {
+            // Online state changes what the planner proposes (direct copies
+            // while the staging drive is away, suggested vaults).
+            ops::rebuild_plan(&app);
+        }
         known_mounts = mounts;
         first = false;
         std::thread::sleep(POLL);

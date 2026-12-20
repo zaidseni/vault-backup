@@ -1,4 +1,5 @@
-//! Carry out the approved changes for one vault that is connected right now.
+//! Carry out the approved changes for one target drive (a vault, the staging
+//! drive or the cloud folder) that is connected right now, as one session.
 
 use crate::db::{self, Db};
 use crate::locations;
@@ -30,7 +31,9 @@ pub fn apply(db: &Db, app: &impl Sink, vault: &Location, cancel: Arc<AtomicBool>
         status: "running".into(),
         ..Default::default()
     };
-    let result = apply_inner(db, app, vault, &cancel, &mut prog);
+    let mut counts = Counts::default();
+    let session = db.conn().and_then(|c| db::start_session(&c, &vault.id)).ok();
+    let result = apply_inner(db, app, vault, &cancel, &mut prog, &mut counts);
     prog.done = true;
     prog.current.clear();
     prog.status = match result {
@@ -40,10 +43,21 @@ pub fn apply(db: &Db, app: &impl Sink, vault: &Location, cancel: Arc<AtomicBool>
         Err(e) if e.is::<Cancelled>() => "cancelled".into(),
         Err(_) => "failed".into(),
     };
+    if let (Some(id), Ok(c)) = (session, db.conn()) {
+        let _ = db::finish_session(&c, id, &prog.status, counts.copied, counts.replaced, counts.erased, counts.released, prog.skipped, prog.failed, prog.bytes_done);
+    }
     app.apply(&prog);
 }
 
-fn apply_inner(db: &Db, app: &impl Sink, vault: &Location, cancel: &AtomicBool, prog: &mut JobProgress) -> Result<()> {
+#[derive(Default)]
+struct Counts {
+    copied: i64,
+    replaced: i64,
+    erased: i64,
+    released: i64,
+}
+
+fn apply_inner(db: &Db, app: &impl Sink, vault: &Location, cancel: &AtomicBool, prog: &mut JobProgress, counts: &mut Counts) -> Result<()> {
     let conn = db.conn()?;
     let actions = db::approved_actions_for(&conn, &vault.id)?;
     let disks = locations::list_disks();
@@ -64,11 +78,17 @@ fn apply_inner(db: &Db, app: &impl Sink, vault: &Location, cancel: &AtomicBool, 
         prog.current = a.target_rel.clone();
         let before = prog.bytes_done;
         let outcome: Result<&'static str> = match a.kind.as_str() {
-            "delete" => {
+            "delete" | "release" => {
                 move_to_trash(root, &a.target_rel, &stamp)?;
                 db::delete_file(&conn, &vault.id, &a.target_rel)?;
                 prog.deleted += 1;
-                Ok("moved to the vault's trash folder")
+                if a.kind == "release" {
+                    counts.released += 1;
+                    Ok("staged copy released to the staging drive's trash folder")
+                } else {
+                    counts.erased += 1;
+                    Ok("moved to the drive's trash folder")
+                }
             }
             "copy" | "replace" => {
                 match locs.iter().find(|l| l.id == a.source_location_id && l.online) {
@@ -90,6 +110,7 @@ fn apply_inner(db: &Db, app: &impl Sink, vault: &Location, cancel: &AtomicBool, 
                             db::upsert_file(&conn, &vault.id, &a.target_rel, size, mtime, hash.as_deref(), &seen)?;
                             db::upsert_file(&conn, &src.id, &a.source_rel, size, mtime, hash.as_deref(), &seen)?;
                             prog.copied += 1;
+                            if a.kind == "replace" { counts.replaced += 1 } else { counts.copied += 1 }
                             Ok("copied and verified")
                         })()
                     }
@@ -172,6 +193,26 @@ mod tests {
         let hits = db::search_files(&c, "new.jpg", Some("vault"), 5).unwrap();
         assert_eq!(hits.len(), 1);
         assert!(hits[0].hash.is_some());
+        let sessions = db::list_sessions(&c, 5).unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!((sessions[0].copied, sessions[0].erased, sessions[0].waiting, sessions[0].status.as_str()), (1, 1, 1, "done"));
+
+        // A release on the staging drive moves the staged copy to its trash.
+        let stage = dir.join("stage");
+        fs::create_dir_all(stage.join("Music")).unwrap();
+        fs::write(stage.join("Music/s.mp3"), b"song").unwrap();
+        db::insert_location(&c, &mk("stage", "staging", &stage)).unwrap();
+        db::upsert_file(&c, "stage", "Music/s.mp3", 4, 1, None, "s").unwrap();
+        db::replace_pending_actions(&c, &[NewAction { kind: "release".into(), target_location_id: "stage".into(), target_rel: "Music/s.mp3".into(), source_location_id: String::new(), source_rel: String::new(), size: 4, reason: String::new() }]).unwrap();
+        let ids: Vec<i64> = db::list_actions(&c, Some("pending"), None, 10).unwrap().iter().map(|a| a.id).collect();
+        db::set_actions_status(&c, &ids, "approved").unwrap();
+        let mut s = mk("stage", "staging", &stage);
+        s.online = true;
+        apply(&db, &NoSink, &s, Arc::new(AtomicBool::new(false)));
+        assert!(!stage.join("Music/s.mp3").exists());
+        assert!(stage.join(crate::locations::TRASH_DIR).is_dir());
+        assert_eq!(db::location_stats(&c, "stage").unwrap().0, 0);
+        assert_eq!(db::list_sessions(&c, 5).unwrap()[0].released, 1);
         drop(c);
         drop(db);
         fs::remove_dir_all(&dir).unwrap();

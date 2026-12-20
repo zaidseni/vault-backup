@@ -212,10 +212,13 @@ pub struct NewAction {
     pub reason: String,
 }
 
+/// Pending work for one target drive (a vault, the staging drive or the
+/// cloud folder).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct VaultPlan {
+pub struct TargetPlan {
     pub location_id: String,
     pub name: String,
+    pub kind: String,
     pub online: bool,
     pub pending: i64,
     pub approved: i64,
@@ -224,10 +227,35 @@ pub struct VaultPlan {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PlanSummary {
-    pub vaults: Vec<VaultPlan>,
+    pub targets: Vec<TargetPlan>,
     pub pending: i64,
     pub approved: i64,
     pub done: i64,
+}
+
+/// Which vault a standard folder's files go to (None: suggested by free space).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FolderVault {
+    pub folder: String,
+    pub location_id: Option<String>,
+}
+
+/// One backup session: approved changes applied on a connected drive.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Session {
+    pub id: i64,
+    pub location_id: String,
+    pub location_name: String,
+    pub started_at: String,
+    pub finished_at: Option<String>,
+    pub status: String,
+    pub copied: i64,
+    pub replaced: i64,
+    pub erased: i64,
+    pub released: i64,
+    pub waiting: i64,
+    pub failed: i64,
+    pub bytes: i64,
 }
 
 /// Sent to the window when a drive appears, disappears or was ejected.

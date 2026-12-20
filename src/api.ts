@@ -81,7 +81,7 @@ export interface JobInput {
   excludes: string[];
 }
 
-export type ActionKind = "copy" | "replace" | "delete";
+export type ActionKind = "copy" | "replace" | "delete" | "release";
 export type ActionStatus = "pending" | "approved" | "rejected" | "done" | "failed";
 
 export interface Action {
@@ -101,9 +101,10 @@ export interface Action {
   note: string | null;
 }
 
-export interface VaultPlan {
+export interface TargetPlan {
   location_id: string;
   name: string;
+  kind: LocationKind;
   online: boolean;
   pending: number;
   approved: number;
@@ -111,10 +112,31 @@ export interface VaultPlan {
 }
 
 export interface PlanSummary {
-  vaults: VaultPlan[];
+  targets: TargetPlan[];
   pending: number;
   approved: number;
   done: number;
+}
+
+export interface FolderVault {
+  folder: string;
+  location_id: string | null;
+}
+
+export interface Session {
+  id: number;
+  location_id: string;
+  location_name: string;
+  started_at: string;
+  finished_at: string | null;
+  status: string;
+  copied: number;
+  replaced: number;
+  erased: number;
+  released: number;
+  waiting: number;
+  failed: number;
+  bytes: number;
 }
 
 export interface DriveEvent {
@@ -261,6 +283,10 @@ export const api = {
   applyActions: (locationId: string) => invoke<string>("apply_actions", { locationId }),
   rebuildPlan: () => invoke<PlanSummary>("rebuild_plan"),
   planSummary: () => invoke<PlanSummary>("plan_summary"),
+  folderVaults: () => invoke<FolderVault[]>("folder_vaults"),
+  setFolderVault: (folder: string, locationId: string | null) =>
+    invoke<void>("set_folder_vault", { folder, locationId }),
+  listSessions: (limit = 20) => invoke<Session[]>("list_sessions", { limit }),
 
   pickFolder: async (title?: string): Promise<string | null> => {
     const picked = await open({ directory: true, multiple: false, title });

@@ -65,6 +65,24 @@ CREATE TABLE IF NOT EXISTS actions (
     note TEXT,
     UNIQUE(kind, target_location_id, target_rel, source_location_id)
 );
+CREATE TABLE IF NOT EXISTS folder_vaults (
+    folder TEXT PRIMARY KEY,
+    location_id TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    location_id TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    status TEXT NOT NULL,
+    copied INTEGER NOT NULL DEFAULT 0,
+    replaced INTEGER NOT NULL DEFAULT 0,
+    erased INTEGER NOT NULL DEFAULT 0,
+    released INTEGER NOT NULL DEFAULT 0,
+    waiting INTEGER NOT NULL DEFAULT 0,
+    failed INTEGER NOT NULL DEFAULT 0,
+    bytes INTEGER NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS jobs (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -294,6 +312,72 @@ pub fn list_role_changes(c: &Connection, id: &str) -> Result<Vec<RoleChange>> {
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
+// ------------------------------------------------------------ folder vaults
+
+/// folder -> vault id, for the folders the user assigned.
+pub fn folder_vaults(c: &Connection) -> Result<std::collections::HashMap<String, String>> {
+    let mut st = c.prepare("SELECT folder, location_id FROM folder_vaults")?;
+    let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+pub fn set_folder_vault(c: &Connection, folder: &str, location_id: Option<&str>) -> Result<()> {
+    match location_id {
+        Some(id) => {
+            c.execute(
+                "INSERT INTO folder_vaults(folder, location_id) VALUES(?1, ?2) ON CONFLICT(folder) DO UPDATE SET location_id = excluded.location_id",
+                params![folder, id],
+            )?;
+        }
+        None => {
+            c.execute("DELETE FROM folder_vaults WHERE folder = ?1", params![folder])?;
+        }
+    }
+    Ok(())
+}
+
+// ----------------------------------------------------------------- sessions
+
+pub fn start_session(c: &Connection, location_id: &str) -> Result<i64> {
+    c.execute(
+        "INSERT INTO sessions(location_id, started_at, status) VALUES(?1, ?2, 'running')",
+        params![location_id, now()],
+    )?;
+    Ok(c.last_insert_rowid())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn finish_session(c: &Connection, id: i64, status: &str, copied: i64, replaced: i64, erased: i64, released: i64, waiting: i64, failed: i64, bytes: i64) -> Result<()> {
+    c.execute(
+        "UPDATE sessions SET finished_at=?1, status=?2, copied=?3, replaced=?4, erased=?5, released=?6, waiting=?7, failed=?8, bytes=?9 WHERE id=?10",
+        params![now(), status, copied, replaced, erased, released, waiting, failed, bytes, id],
+    )?;
+    Ok(())
+}
+
+pub fn list_sessions(c: &Connection, limit: i64) -> Result<Vec<Session>> {
+    let mut st = c.prepare(
+        "SELECT s.id, s.location_id, COALESCE(l.name, '?'), s.started_at, s.finished_at, s.status, s.copied, s.replaced, s.erased, s.released, s.waiting, s.failed, s.bytes
+         FROM sessions s LEFT JOIN locations l ON l.id = s.location_id ORDER BY s.id DESC LIMIT ?1",
+    )?;
+    let rows = st.query_map(params![limit], |r| {
+        Ok(Session {
+            id: r.get(0)?, location_id: r.get(1)?, location_name: r.get(2)?, started_at: r.get(3)?, finished_at: r.get(4)?, status: r.get(5)?,
+            copied: r.get(6)?, replaced: r.get(7)?, erased: r.get(8)?, released: r.get(9)?, waiting: r.get(10)?, failed: r.get(11)?, bytes: r.get(12)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// The last finished session per location: location id -> finished_at.
+/// Used by the schedule (milestone 3).
+#[allow(dead_code)]
+pub fn last_sessions(c: &Connection) -> Result<std::collections::HashMap<String, String>> {
+    let mut st = c.prepare("SELECT location_id, MAX(finished_at) FROM sessions WHERE finished_at IS NOT NULL GROUP BY location_id")?;
+    let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 /// Drop a location's file records and scan history (the location stays).
 pub fn reset_records(c: &Connection, id: &str) -> Result<()> {
     c.execute("DELETE FROM files WHERE location_id=?1", params![id])?;
@@ -309,6 +393,7 @@ pub fn delete_location(c: &Connection, id: &str) -> Result<()> {
     c.execute("DELETE FROM files WHERE location_id=?1", params![id])?;
     c.execute("DELETE FROM scans WHERE location_id=?1", params![id])?;
     c.execute("DELETE FROM role_history WHERE location_id=?1", params![id])?;
+    c.execute("DELETE FROM folder_vaults WHERE location_id=?1", params![id])?;
     c.execute("DELETE FROM locations WHERE id=?1", params![id])?;
     Ok(())
 }
@@ -631,7 +716,7 @@ pub fn list_actions(
 pub fn approved_actions_for(c: &Connection, vault_id: &str) -> Result<Vec<Action>> {
     let mut st = c.prepare(&format!(
         "SELECT {ACTION_COLS} {ACTION_FROM} WHERE a.status = 'approved' AND a.target_location_id = ?1
-         ORDER BY CASE a.kind WHEN 'replace' THEN 0 WHEN 'copy' THEN 1 ELSE 2 END, a.target_rel"
+         ORDER BY CASE a.kind WHEN 'replace' THEN 0 WHEN 'copy' THEN 1 WHEN 'delete' THEN 2 ELSE 3 END, a.target_rel"
     ))?;
     let rows = st.query_map(params![vault_id], row_action)?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -670,8 +755,14 @@ pub fn plan_summary(c: &Connection, locs: &[Location]) -> Result<PlanSummary> {
     let rows: Vec<(String, String, i64, i64)> = st
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
         .collect::<rusqlite::Result<_>>()?;
-    for l in locs.iter().filter(|l| l.kind == "vault") {
-        let mut vp = VaultPlan { location_id: l.id.clone(), name: l.name.clone(), online: l.online, pending: 0, approved: 0, bytes: 0 };
+    let order = |k: &str| match k { "vault" => 0, "staging" => 1, "cloud" => 2, _ => 3 };
+    let mut targets: Vec<&Location> = locs
+        .iter()
+        .filter(|l| matches!(l.kind.as_str(), "vault" | "staging" | "cloud") || rows.iter().any(|r| r.0 == l.id && r.1 != "done"))
+        .collect();
+    targets.sort_by_key(|l| (order(&l.kind), l.name.to_lowercase()));
+    for l in targets {
+        let mut vp = TargetPlan { location_id: l.id.clone(), name: l.name.clone(), kind: l.kind.clone(), online: l.online, pending: 0, approved: 0, bytes: 0 };
         for (loc, status, n, bytes) in rows.iter().filter(|r| r.0 == l.id) {
             let _ = loc;
             match status.as_str() {
@@ -682,7 +773,7 @@ pub fn plan_summary(c: &Connection, locs: &[Location]) -> Result<PlanSummary> {
         }
         summary.pending += vp.pending;
         summary.approved += vp.approved;
-        summary.vaults.push(vp);
+        summary.targets.push(vp);
     }
     summary.done = rows.iter().filter(|r| r.1 == "done").map(|r| r.2).sum();
     Ok(summary)

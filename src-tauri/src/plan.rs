@@ -1,13 +1,25 @@
-//! The planner: cross the catalog of every device, staging drive and vault
-//! and decide what has to change so that every file in a "to Backup" folder
-//! is on exactly one vault, up to date, and no two vaults hold the same file.
+//! The planner: cross the catalog of every device, staging drive, cloud
+//! folder and vault and decide what has to change so that every file in a
+//! "to Backup" folder ends up on exactly one vault, up to date, with no two
+//! vaults holding the same file, and `Documents` mirrored to the cloud folder.
 //!
-//! Sources are devices, staging drives and retired vaults. A device file
-//! that already sits on a staging drive is not proposed again from the
-//! device: the staging copy is the one that will travel to the vault.
+//! Routing (see docs/PROJECT.md, section 4):
+//! - With a staging drive registered, new and changed files from devices and
+//!   the cloud folder go to the staging drive first. A direct copy to the
+//!   vault is proposed as well only when the staging drive is not connected
+//!   while the source and the vault are, clearly marked as the exception.
+//! - Files on the staging drive go to the vault the user assigned for their
+//!   top-level folder (or, until one is assigned, to the vault with the most
+//!   free space, marked as a suggestion).
+//! - A staged copy whose vault copy is in place is released (moved to the
+//!   staging drive's trash).
+//! - Retired vaults are copied straight to a vault in service.
+//! - `Documents` on a vault that are missing or older in the cloud folder
+//!   are copied there; newer cloud documents flow back like device files.
 
 use crate::db::{self, Db};
 use crate::models::*;
+use crate::roles;
 use anyhow::Result;
 use rusqlite::{params, Connection};
 use std::collections::{HashMap, HashSet};
@@ -15,16 +27,83 @@ use std::collections::{HashMap, HashSet};
 const MTIME_TOLERANCE: i64 = 2;
 const MAX_ACTIONS: usize = 50_000;
 
+struct Ctx<'a> {
+    vaults: Vec<&'a Location>,
+    staging: Option<&'a Location>,
+    clouds: Vec<&'a Location>,
+    assignments: HashMap<String, String>,
+    names: HashMap<&'a str, &'a str>,
+    online: HashMap<&'a str, bool>,
+}
+
+impl Ctx<'_> {
+    fn name(&self, id: &str) -> &str {
+        self.names.get(id).copied().unwrap_or("a drive")
+    }
+
+    fn is_online(&self, id: &str) -> bool {
+        self.online.get(id).copied().unwrap_or(false)
+    }
+
+    /// The vault a file should live on, and whether that is the user's
+    /// assignment (true) or only a suggestion (false).
+    fn vault_for(&self, rel: &str) -> Option<(&Location, bool)> {
+        let folder = rel.split('/').next().unwrap_or("");
+        if let Some(id) = self.assignments.get(folder) {
+            if let Some(v) = self.vaults.iter().find(|v| &v.id == id) {
+                return Some((v, true));
+            }
+        }
+        choose_vault(&self.vaults).map(|v| (v, false))
+    }
+
+    fn assignment_note(&self, rel: &str, assigned: bool) -> String {
+        let folder = rel.split('/').next().unwrap_or("");
+        if assigned {
+            format!("{folder} is assigned to this vault")
+        } else {
+            format!("suggested by free space; assign a vault for {folder} to change")
+        }
+    }
+}
+
+/// Rebuild the plan from the catalog. Online state is resolved against the
+/// drives attached right now.
 pub fn rebuild(db: &Db) -> Result<usize> {
     let conn = db.conn()?;
-    let locs = db::list_locations(&conn)?;
-    let vaults: Vec<&Location> = locs.iter().filter(|l| l.kind == "vault").collect();
+    let mut locs = db::list_locations(&conn)?;
+    let disks = crate::locations::list_disks();
+    for l in locs.iter_mut() {
+        crate::locations::resolve(l, &disks);
+    }
+    drop(conn);
+    rebuild_with(db, locs)
+}
+
+/// Rebuild the plan for the given locations (their `online` flags are taken
+/// as they are).
+pub fn rebuild_with(db: &Db, locs: Vec<Location>) -> Result<usize> {
+    let conn = db.conn()?;
+    let vaults: Vec<&Location> = locs.iter().filter(|l| l.kind == roles::VAULT).collect();
+    let staging = locs
+        .iter()
+        .filter(|l| l.kind == roles::STAGING)
+        .max_by_key(|l| (l.online, l.free_bytes.unwrap_or(0)));
+    let clouds: Vec<&Location> = locs.iter().filter(|l| l.kind == roles::CLOUD).collect();
     let names: HashMap<&str, &str> = locs.iter().map(|l| (l.id.as_str(), l.name.as_str())).collect();
+    let online: HashMap<&str, bool> = locs.iter().map(|l| (l.id.as_str(), l.online)).collect();
+    let assignments = db::folder_vaults(&conn)?;
+    let ctx = Ctx { vaults, staging, clouds, assignments, names, online };
     let mut out: Vec<NewAction> = Vec::new();
-    if !vaults.is_empty() {
-        device_to_vault(&conn, &vaults, &names, &mut out)?;
-        vault_same_path(&conn, &names, &mut out)?;
-        vault_same_content(&conn, &names, &mut out)?;
+    if !ctx.vaults.is_empty() || ctx.staging.is_some() {
+        route_sources(&conn, &ctx, &mut out)?;
+    }
+    if !ctx.vaults.is_empty() {
+        staging_to_vault(&conn, &ctx, &mut out)?;
+        release_staged(&conn, &ctx, &mut out)?;
+        vault_same_path(&conn, &ctx, &mut out)?;
+        vault_same_content(&conn, &ctx, &mut out)?;
+        vault_to_cloud(&conn, &ctx, &mut out)?;
     }
     // Deduplicate on the same key the table enforces.
     let mut seen = HashSet::new();
@@ -33,92 +112,205 @@ pub fn rebuild(db: &Db) -> Result<usize> {
     db::replace_pending_actions(&conn, &out)
 }
 
-/// The vault a brand-new file should go to: the connected vault with the
-/// most free space, else the vault with the most free space last time it
-/// was seen.
+/// Fallback when no vault is assigned for a folder: the connected vault with
+/// the most free space, else the one with the most free space last seen.
 fn choose_vault<'a>(vaults: &[&'a Location]) -> Option<&'a Location> {
-    vaults
-        .iter()
-        .copied()
-        .max_by_key(|v| (v.online, v.free_bytes.unwrap_or(0)))
+    vaults.iter().copied().max_by_key(|v| (v.online, v.free_bytes.unwrap_or(0)))
 }
 
-fn device_to_vault(
-    conn: &Connection,
-    vaults: &[&Location],
-    names: &HashMap<&str, &str>,
-    out: &mut Vec<NewAction>,
-) -> Result<()> {
+fn up_to_date(existing: Option<(i64, i64)>, size: i64, mtime: i64) -> bool {
+    matches!(existing, Some((s, m)) if s == size && m >= mtime - MTIME_TOLERANCE)
+}
+
+fn action(kind: &str, target: &str, rel: &str, source: &str, size: i64, reason: String) -> NewAction {
+    NewAction {
+        kind: kind.into(),
+        target_location_id: target.into(),
+        target_rel: rel.into(),
+        source_location_id: source.into(),
+        source_rel: rel.into(),
+        size,
+        reason,
+    }
+}
+
+/// Devices, the cloud folder (Documents only) and retired vaults: anything
+/// not on a vault up to date goes to staging, or straight to a vault.
+fn route_sources(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) -> Result<()> {
     let mut candidates = conn.prepare(
         "SELECT d.location_id, d.rel_path, d.size, d.mtime, ld.kind, ld.retired_vault
          FROM files d JOIN locations ld ON ld.id = d.location_id
-         WHERE (ld.kind IN ('device', 'staging') OR ld.retired_vault = 1)
+         WHERE (ld.kind IN ('device') OR ld.retired_vault = 1 OR (ld.kind = 'cloud' AND d.rel_path LIKE 'Documents/%'))
            AND NOT EXISTS (
             SELECT 1 FROM files v JOIN locations lv ON lv.id = v.location_id
             WHERE lv.kind = 'vault' AND v.rel_path = d.rel_path
               AND v.size = d.size AND v.mtime >= d.mtime - ?1)
-           AND NOT (ld.kind = 'device' AND EXISTS (
-            SELECT 1 FROM files s JOIN locations ls ON ls.id = s.location_id
-            WHERE ls.kind = 'staging' AND s.rel_path = d.rel_path
-              AND s.size = d.size AND s.mtime >= d.mtime - ?1))
          ORDER BY d.rel_path LIMIT ?2",
     )?;
-    let mut holders = conn.prepare(
+    let mut vault_holders = conn.prepare(
         "SELECT v.location_id, v.size, v.mtime FROM files v JOIN locations lv ON lv.id = v.location_id
          WHERE lv.kind = 'vault' AND v.rel_path = ?1",
     )?;
+    let mut one = conn.prepare("SELECT size, mtime FROM files WHERE location_id = ?1 AND rel_path = ?2")?;
     let rows: Vec<(String, String, i64, i64, String, i64)> = candidates
         .query_map(params![MTIME_TOLERANCE, MAX_ACTIONS as i64], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
         })?
         .collect::<rusqlite::Result<_>>()?;
-    for (dev_id, rel, size, mtime, src_kind, retired) in rows {
-        let dev_name = names.get(dev_id.as_str()).copied().unwrap_or("device");
+    for (src_id, rel, size, mtime, src_kind, retired) in rows {
+        let src_online = ctx.is_online(&src_id);
         let origin = if retired != 0 {
-            format!("retired vault {dev_name}")
-        } else if src_kind == "staging" {
-            format!("staging drive {dev_name}")
+            format!("retired vault {}", ctx.name(&src_id))
+        } else if src_kind == roles::CLOUD {
+            format!("cloud folder {}", ctx.name(&src_id))
         } else {
-            dev_name.to_string()
+            ctx.name(&src_id).to_string()
         };
-        let existing: Vec<(String, i64, i64)> = holders
+        let existing: Vec<(String, i64, i64)> = vault_holders
             .query_map(params![rel], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<rusqlite::Result<_>>()?;
-        if let Some((vault_id, _vsize, vmtime)) = existing.iter().max_by_key(|e| (e.2, e.1)) {
+        let holder = existing.iter().max_by_key(|e| (e.2, e.1));
+        if let Some((_, _, vmtime)) = holder {
             if *vmtime > mtime + MTIME_TOLERANCE {
-                // The vault holds a newer version than the device: nothing to back up.
+                continue; // the vault has a newer version: nothing to back up
+            }
+        }
+        let is_update = holder.is_some();
+        let direct_kind = if is_update { "replace" } else { "copy" };
+        let direct_reason = |via: &str| {
+            if retired != 0 {
+                format!("Only on {origin}; move it to a vault that stays in service")
+            } else if is_update {
+                format!("Newer version on {origin}; the vault copy is outdated{via}")
+            } else {
+                format!("Not on any vault yet (from {origin}){via}")
+            }
+        };
+        // Where would it go on a vault?
+        let vault_target: Option<(&Location, String)> = match holder {
+            Some((vid, _, _)) => ctx.vaults.iter().find(|v| &v.id == vid).map(|v| (*v, String::new())),
+            None => ctx.vault_for(&rel).map(|(v, assigned)| (v, format!("; {}", ctx.assignment_note(&rel, assigned)))),
+        };
+
+        let via_staging = ctx.staging.filter(|_| retired == 0);
+        match via_staging {
+            Some(stage) => {
+                let on_stage = one.query_row(params![stage.id, rel], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))).ok();
+                if up_to_date(on_stage, size, mtime) {
+                    continue; // staged already: staging_to_vault takes it from here
+                }
+                let kind = if on_stage.is_some() { "replace" } else { "copy" };
+                let what = if is_update { "newer version" } else { "new file" };
+                out.push(action(kind, &stage.id, &rel, &src_id, size, format!("To the staging drive: {what} from {origin}, not on any vault yet")));
+                // The exception: staging away, source and vault connected.
+                if let Some((v, note)) = &vault_target {
+                    if !stage.online && src_online && v.online {
+                        out.push(action(direct_kind, &v.id, &rel, &src_id, size, format!("Direct copy, staging drive not connected. {}{}", direct_reason(""), note)));
+                    }
+                }
+            }
+            None => {
+                if let Some((v, note)) = &vault_target {
+                    out.push(action(direct_kind, &v.id, &rel, &src_id, size, format!("{}{}", direct_reason(""), note)));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Staged files not on a vault up to date: copy or update on the vault.
+fn staging_to_vault(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) -> Result<()> {
+    let Some(stage) = ctx.staging else { return Ok(()) };
+    let mut candidates = conn.prepare(
+        "SELECT d.rel_path, d.size, d.mtime FROM files d
+         WHERE d.location_id = ?1 AND NOT EXISTS (
+            SELECT 1 FROM files v JOIN locations lv ON lv.id = v.location_id
+            WHERE lv.kind = 'vault' AND v.rel_path = d.rel_path
+              AND v.size = d.size AND v.mtime >= d.mtime - ?2)
+         ORDER BY d.rel_path LIMIT ?3",
+    )?;
+    let mut vault_holders = conn.prepare(
+        "SELECT v.location_id, v.size, v.mtime FROM files v JOIN locations lv ON lv.id = v.location_id
+         WHERE lv.kind = 'vault' AND v.rel_path = ?1",
+    )?;
+    let rows: Vec<(String, i64, i64)> = candidates
+        .query_map(params![stage.id, MTIME_TOLERANCE, MAX_ACTIONS as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let stage_name = ctx.name(&stage.id);
+    for (rel, size, mtime) in rows {
+        let existing: Vec<(String, i64, i64)> = vault_holders
+            .query_map(params![rel], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        if let Some((vid, _, vmtime)) = existing.iter().max_by_key(|e| (e.2, e.1)) {
+            if *vmtime > mtime + MTIME_TOLERANCE {
                 continue;
             }
-            out.push(NewAction {
-                kind: "replace".into(),
-                target_location_id: vault_id.clone(),
-                target_rel: rel.clone(),
-                source_location_id: dev_id.clone(),
-                source_rel: rel.clone(),
-                size,
-                reason: format!("Newer version on {origin}; the vault copy is outdated"),
-            });
-        } else if let Some(target) = choose_vault(vaults) {
-            out.push(NewAction {
-                kind: "copy".into(),
-                target_location_id: target.id.clone(),
-                target_rel: rel.clone(),
-                source_location_id: dev_id.clone(),
-                source_rel: rel.clone(),
-                size,
-                reason: if retired != 0 {
-                    format!("Only on {origin}; move it to a vault that stays in service")
-                } else {
-                    format!("Not on any vault yet (from {origin})")
-                },
-            });
+            out.push(action("replace", vid, &rel, &stage.id, size, format!("Newer version waiting on the staging drive {stage_name}; the vault copy is outdated")));
+        } else if let Some((v, assigned)) = ctx.vault_for(&rel) {
+            out.push(action("copy", &v.id, &rel, &stage.id, size, format!("From the staging drive {stage_name}; {}", ctx.assignment_note(&rel, assigned))));
+        }
+    }
+    Ok(())
+}
+
+/// Staged files whose vault copy is in place: release the staged copy.
+fn release_staged(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) -> Result<()> {
+    let Some(stage) = ctx.staging else { return Ok(()) };
+    let mut done = conn.prepare(
+        "SELECT d.rel_path, d.size, lv.id FROM files d
+         JOIN files v ON v.rel_path = d.rel_path AND v.size = d.size AND v.mtime >= d.mtime - ?2
+         JOIN locations lv ON lv.id = v.location_id AND lv.kind = 'vault'
+         WHERE d.location_id = ?1
+         ORDER BY d.rel_path LIMIT ?3",
+    )?;
+    let rows: Vec<(String, i64, String)> = done
+        .query_map(params![stage.id, MTIME_TOLERANCE, MAX_ACTIONS as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (rel, size, vault_id) in rows {
+        out.push(NewAction {
+            kind: "release".into(),
+            target_location_id: stage.id.clone(),
+            target_rel: rel,
+            source_location_id: String::new(),
+            source_rel: String::new(),
+            size,
+            reason: format!("Already on vault {}; the staged copy goes to the staging drive's trash", ctx.name(&vault_id)),
+        });
+    }
+    Ok(())
+}
+
+/// `Documents` on a vault that the cloud folder lacks or holds outdated.
+fn vault_to_cloud(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) -> Result<()> {
+    let mut candidates = conn.prepare(
+        "SELECT v.location_id, v.rel_path, v.size, v.mtime FROM files v JOIN locations lv ON lv.id = v.location_id
+         WHERE lv.kind = 'vault' AND v.rel_path LIKE 'Documents/%' AND NOT EXISTS (
+            SELECT 1 FROM files c WHERE c.location_id = ?1 AND c.rel_path = v.rel_path
+              AND c.size = v.size AND c.mtime >= v.mtime - ?2)
+         ORDER BY v.rel_path LIMIT ?3",
+    )?;
+    let mut one = conn.prepare("SELECT size, mtime FROM files WHERE location_id = ?1 AND rel_path = ?2")?;
+    for cloud in &ctx.clouds {
+        let rows: Vec<(String, String, i64, i64)> = candidates
+            .query_map(params![cloud.id, MTIME_TOLERANCE, MAX_ACTIONS as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (vault_id, rel, size, mtime) in rows {
+            let in_cloud = one.query_row(params![cloud.id, rel], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))).ok();
+            if let Some((_, cm)) = in_cloud {
+                if cm > mtime + MTIME_TOLERANCE {
+                    continue; // the cloud copy is newer: it flows back through route_sources
+                }
+            }
+            let kind = if in_cloud.is_some() { "replace" } else { "copy" };
+            out.push(action(kind, &cloud.id, &rel, &vault_id, size, format!("Second copy of Documents: from vault {} to the cloud folder", ctx.name(&vault_id))));
         }
     }
     Ok(())
 }
 
 /// Same path on two or more vaults: keep the most recent, erase the others.
-fn vault_same_path(conn: &Connection, names: &HashMap<&str, &str>, out: &mut Vec<NewAction>) -> Result<()> {
+fn vault_same_path(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) -> Result<()> {
     let mut dups = conn.prepare(
         "SELECT f.rel_path FROM files f JOIN locations l ON l.id = f.location_id
          WHERE l.kind = 'vault' GROUP BY f.rel_path HAVING COUNT(DISTINCT f.location_id) > 1 LIMIT ?1",
@@ -134,8 +326,14 @@ fn vault_same_path(conn: &Connection, names: &HashMap<&str, &str>, out: &mut Vec
         let copies: Vec<(String, i64, i64)> = rows
             .query_map(params![rel], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<rusqlite::Result<_>>()?;
-        let Some(keep) = copies.iter().max_by(|a, b| (a.2, a.1).cmp(&(b.2, b.1)).then_with(|| b.0.cmp(&a.0))) else { continue };
-        let keep_name = names.get(keep.0.as_str()).copied().unwrap_or("another vault");
+        // Keep the newest; among identical copies prefer the assigned vault.
+        let assigned = ctx.vault_for(&rel).filter(|(_, a)| *a).map(|(v, _)| v.id.clone());
+        let Some(keep) = copies.iter().max_by(|a, b| {
+            let ia = assigned.as_deref() == Some(a.0.as_str());
+            let ib = assigned.as_deref() == Some(b.0.as_str());
+            (a.2, a.1, ia).cmp(&(b.2, b.1, ib)).then_with(|| b.0.cmp(&a.0))
+        }) else { continue };
+        let keep_name = ctx.name(&keep.0);
         for (loc, size, mtime) in &copies {
             if *loc == keep.0 {
                 continue;
@@ -161,7 +359,7 @@ fn vault_same_path(conn: &Connection, names: &HashMap<&str, &str>, out: &mut Vec
 
 /// Same content under different names on two or more vaults: keep the copy
 /// that is not in Unprocessed and most recent, erase the rest.
-fn vault_same_content(conn: &Connection, names: &HashMap<&str, &str>, out: &mut Vec<NewAction>) -> Result<()> {
+fn vault_same_content(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) -> Result<()> {
     let mut dups = conn.prepare(
         "SELECT f.hash FROM files f JOIN locations l ON l.id = f.location_id
          WHERE l.kind = 'vault' AND f.hash IS NOT NULL AND f.size > 0
@@ -183,7 +381,7 @@ fn vault_same_content(conn: &Connection, names: &HashMap<&str, &str>, out: &mut 
             continue; // same path everywhere: vault_same_path already handled it
         }
         let Some(keep) = copies.iter().max_by_key(|c| (!c.1.starts_with("Unprocessed/"), c.3, std::cmp::Reverse(c.1.len()))) else { continue };
-        let keep_name = names.get(keep.0.as_str()).copied().unwrap_or("another vault");
+        let keep_name = ctx.name(&keep.0);
         for (loc, rel, size, _) in &copies {
             if *loc == keep.0 {
                 continue; // copies inside the kept vault are a within-drive matter
@@ -205,6 +403,7 @@ fn vault_same_content(conn: &Connection, names: &HashMap<&str, &str>, out: &mut 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::Db;
 
     fn loc(id: &str, kind: &str, free: i64, online: bool) -> Location {
         Location {
@@ -215,21 +414,28 @@ mod tests {
             free_bytes: Some(free),
             last_seen: online.then(db::now),
             created_at: db::now(),
+            online,
             ..Default::default()
         }
     }
 
+    fn find<'a>(actions: &'a [Action], kind: &str, target: &str, rel: &str) -> Option<&'a Action> {
+        actions.iter().find(|a| a.kind == kind && a.target_location_id == target && a.target_rel == rel)
+    }
+
     #[test]
-    fn planner_covers_backup_and_vault_duplicates() {
+    fn planner_without_staging_covers_backup_and_vault_duplicates() {
         let dir = std::env::temp_dir().join(format!("vault-backup-plan-{}", uuid::Uuid::new_v4()));
         let db = Db::open(&dir).unwrap();
         let c = db.conn().unwrap();
-        for l in [loc("phone", "device", 0, true), loc("vaulta", "vault", 500, true), loc("vaultb", "vault", 900, false)] {
-            db::insert_location(&c, &l).unwrap();
+        let locs = vec![loc("phone", "device", 0, true), loc("vaulta", "vault", 500, true), loc("vaultb", "vault", 900, false)];
+        for l in &locs {
+            db::insert_location(&c, l).unwrap();
         }
+        let rebuild = |db: &Db| rebuild_with(db, locs.clone());
         let t = 1_700_000_000;
         // device files
-        db::upsert_file(&c, "phone", "Pictures/new.jpg", 10, t, None, "s").unwrap();          // on no vault -> copy to vaultb (most free)
+        db::upsert_file(&c, "phone", "Pictures/new.jpg", 10, t, None, "s").unwrap();          // on no vault -> copy to vaulta (online beats free)
         db::upsert_file(&c, "phone", "Documents/report.docx", 20, t + 100, None, "s").unwrap(); // vault a older -> replace on a
         db::upsert_file(&c, "phone", "Music/song.mp3", 30, t, None, "s").unwrap();             // vault a same -> nothing
         db::upsert_file(&c, "phone", "Documents/old.txt", 5, t - 100, None, "s").unwrap();     // vault newer -> nothing
@@ -247,15 +453,23 @@ mod tests {
         let n = rebuild(&db).unwrap();
         assert_eq!(n, 4);
         let actions = db::list_actions(&c, None, None, 100).unwrap();
-        let find = |kind: &str, target: &str, rel: &str| actions.iter().find(|a| a.kind == kind && a.target_location_id == target && a.target_rel == rel);
-        assert!(find("copy", "vaultb", "Pictures/new.jpg").is_some(), "{actions:?}");
-        assert!(find("replace", "vaulta", "Documents/report.docx").is_some());
-        assert!(find("delete", "vaulta", "Videos/clip.mp4").is_some());
-        assert!(find("delete", "vaultb", "Unprocessed/IMG_1.jpg").is_some());
+        let new = find(&actions, "copy", "vaulta", "Pictures/new.jpg").expect("suggested vault");
+        assert!(new.reason.contains("suggested by free space"), "{}", new.reason);
+        assert!(find(&actions, "replace", "vaulta", "Documents/report.docx").is_some());
+        assert!(find(&actions, "delete", "vaulta", "Videos/clip.mp4").is_some());
+        assert!(find(&actions, "delete", "vaultb", "Unprocessed/IMG_1.jpg").is_some());
         assert!(actions.iter().all(|a| a.status == "pending"));
 
+        // Assigning Pictures to vault B moves the proposal there.
+        db::set_folder_vault(&c, "Pictures", Some("vaultb")).unwrap();
+        rebuild(&db).unwrap();
+        let actions = db::list_actions(&c, None, None, 100).unwrap();
+        let new = find(&actions, "copy", "vaultb", "Pictures/new.jpg").expect("assigned vault");
+        assert!(new.reason.contains("assigned to this vault"));
+        assert!(find(&actions, "copy", "vaulta", "Pictures/new.jpg").is_none());
+
         // Decisions survive a rebuild; stale proposals disappear.
-        let clip = find("delete", "vaulta", "Videos/clip.mp4").unwrap().id;
+        let clip = find(&actions, "delete", "vaulta", "Videos/clip.mp4").unwrap().id;
         db::set_actions_status(&c, &[clip], "approved").unwrap();
         db::delete_file(&c, "phone", "Pictures/new.jpg").unwrap();
         rebuild(&db).unwrap();
@@ -270,37 +484,83 @@ mod tests {
     }
 
     #[test]
-    fn staging_and_retired_vaults_are_sources() {
+    fn staging_flow_routes_release_and_direct_exception() {
         let dir = std::env::temp_dir().join(format!("vault-backup-plan2-{}", uuid::Uuid::new_v4()));
         let db = Db::open(&dir).unwrap();
         let c = db.conn().unwrap();
-        for l in [loc("usb", "device", 0, true), loc("stage", "staging", 100, true), loc("vaulta", "vault", 500, true)] {
-            db::insert_location(&c, &l).unwrap();
-        }
         let mut old = loc("oldvault", "ignored", 0, false);
         old.retired_vault = true;
-        db::insert_location(&c, &old).unwrap();
+        let mut locs = vec![loc("usb", "device", 0, true), loc("stage", "staging", 100, true), loc("vaulta", "vault", 500, true), old];
+        for l in &locs {
+            db::insert_location(&c, l).unwrap();
+        }
         let t = 1_700_000_000;
-        db::upsert_file(&c, "usb", "Pictures/a.jpg", 10, t, None, "s").unwrap();   // on staging already -> only staging proposes
+        db::upsert_file(&c, "usb", "Pictures/a.jpg", 10, t, None, "s").unwrap();   // staged already -> staging proposes the vault copy
         db::upsert_file(&c, "stage", "Pictures/a.jpg", 10, t, None, "s").unwrap();
-        db::upsert_file(&c, "usb", "Pictures/b.jpg", 11, t, None, "s").unwrap();   // nowhere else -> copy from usb
-        db::upsert_file(&c, "stage", "Music/c.mp3", 12, t, None, "s").unwrap();    // staging only -> copy from staging
-        db::upsert_file(&c, "oldvault", "Videos/d.mp4", 13, t, None, "s").unwrap(); // retired vault -> copy to vaulta
-        db::upsert_file(&c, "oldvault", "Videos/e.mp4", 14, t, None, "s").unwrap(); // already on vaulta -> nothing
-        db::upsert_file(&c, "vaulta", "Videos/e.mp4", 14, t, None, "s").unwrap();
+        db::upsert_file(&c, "usb", "Pictures/b.jpg", 11, t, None, "s").unwrap();   // new -> to staging
+        db::upsert_file(&c, "stage", "Music/c.mp3", 12, t, None, "s").unwrap();    // staging only -> copy to vault
+        db::upsert_file(&c, "stage", "Music/d.mp3", 13, t, None, "s").unwrap();    // on vault already -> release
+        db::upsert_file(&c, "vaulta", "Music/d.mp3", 13, t, None, "s").unwrap();
+        db::upsert_file(&c, "oldvault", "Videos/e.mp4", 14, t, None, "s").unwrap(); // retired vault -> straight to vaulta
+        db::upsert_file(&c, "usb", "Documents/r.docx", 15, t + 100, None, "s").unwrap(); // newer than vault -> to staging as update
+        db::upsert_file(&c, "vaulta", "Documents/r.docx", 14, t, None, "s").unwrap();
 
-        let n = rebuild(&db).unwrap();
+        rebuild_with(&db, locs.clone()).unwrap();
         let actions = db::list_actions(&c, None, None, 100).unwrap();
-        let find = |src: &str, rel: &str| actions.iter().find(|a| a.kind == "copy" && a.source_location_id == src && a.target_rel == rel);
-        assert_eq!(n, 4, "{actions:?}");
-        assert!(find("stage", "Pictures/a.jpg").is_some());
-        assert!(find("usb", "Pictures/a.jpg").is_none(), "device copy already staged");
-        assert!(find("usb", "Pictures/b.jpg").is_some());
-        assert!(find("stage", "Music/c.mp3").is_some());
-        let retired = find("oldvault", "Videos/d.mp4").expect("retired vault file is moved on");
-        assert_eq!(retired.target_location_id, "vaulta");
-        assert!(retired.reason.contains("retired vault"));
-        assert!(find("oldvault", "Videos/e.mp4").is_none());
+        assert!(find(&actions, "copy", "stage", "Pictures/b.jpg").is_some(), "{actions:?}");
+        assert!(find(&actions, "copy", "vaulta", "Pictures/b.jpg").is_none(), "staging is connected: no direct copy");
+        assert!(find(&actions, "copy", "stage", "Pictures/a.jpg").is_none(), "already staged");
+        let a = find(&actions, "copy", "vaulta", "Pictures/a.jpg").expect("staged file goes to the vault");
+        assert_eq!(a.source_location_id, "stage");
+        assert!(find(&actions, "copy", "vaulta", "Music/c.mp3").is_some());
+        let rel = find(&actions, "release", "stage", "Music/d.mp3").expect("staged copy released");
+        assert!(rel.reason.contains("VAULTA"));
+        let moved = find(&actions, "copy", "vaulta", "Videos/e.mp4").expect("retired vault goes direct");
+        assert_eq!(moved.source_location_id, "oldvault");
+        let upd = find(&actions, "copy", "stage", "Documents/r.docx").expect("newer version staged");
+        assert!(upd.reason.contains("newer version"));
+        assert!(find(&actions, "replace", "vaulta", "Documents/r.docx").is_none(), "no direct update while staging is connected");
+        assert_eq!(actions.len(), 6, "{actions:?}");
+
+        // Staging drive away, device and vault connected: the direct copy appears as the exception.
+        locs.iter_mut().find(|l| l.id == "stage").unwrap().online = false;
+        rebuild_with(&db, locs.clone()).unwrap();
+        let actions = db::list_actions(&c, None, None, 100).unwrap();
+        let direct = find(&actions, "copy", "vaulta", "Pictures/b.jpg").expect("direct exception");
+        assert!(direct.reason.starts_with("Direct copy, staging drive not connected"));
+        assert!(find(&actions, "copy", "stage", "Pictures/b.jpg").is_some(), "the staging proposal stays");
+        assert!(find(&actions, "replace", "vaulta", "Documents/r.docx").is_some());
+        drop(c);
+        drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn documents_are_mirrored_to_the_cloud_folder() {
+        let dir = std::env::temp_dir().join(format!("vault-backup-plan3-{}", uuid::Uuid::new_v4()));
+        let db = Db::open(&dir).unwrap();
+        let c = db.conn().unwrap();
+        let locs = vec![loc("cloud", "cloud", 0, true), loc("vaulta", "vault", 500, true)];
+        for l in &locs {
+            db::insert_location(&c, l).unwrap();
+        }
+        let t = 1_700_000_000;
+        db::upsert_file(&c, "vaulta", "Documents/a.docx", 10, t, None, "s").unwrap();   // missing in cloud -> copy to cloud
+        db::upsert_file(&c, "vaulta", "Documents/b.docx", 11, t, None, "s").unwrap();   // cloud older -> replace in cloud
+        db::upsert_file(&c, "cloud", "Documents/b.docx", 11, t - 100, None, "s").unwrap();
+        db::upsert_file(&c, "vaulta", "Documents/c.docx", 12, t, None, "s").unwrap();   // cloud newer -> update the vault (no staging registered)
+        db::upsert_file(&c, "cloud", "Documents/c.docx", 13, t + 100, None, "s").unwrap();
+        db::upsert_file(&c, "vaulta", "Pictures/p.jpg", 5, t, None, "s").unwrap();      // not Documents -> never to the cloud
+        db::upsert_file(&c, "cloud", "Pictures/q.jpg", 5, t, None, "s").unwrap();       // not Documents -> ignored as a source
+        rebuild_with(&db, locs.clone()).unwrap();
+        let actions = db::list_actions(&c, None, None, 100).unwrap();
+        assert!(find(&actions, "copy", "cloud", "Documents/a.docx").is_some(), "{actions:?}");
+        assert!(find(&actions, "replace", "cloud", "Documents/b.docx").is_some());
+        let back = find(&actions, "replace", "vaulta", "Documents/c.docx").expect("newer cloud copy flows back");
+        assert_eq!(back.source_location_id, "cloud");
+        assert!(find(&actions, "copy", "cloud", "Documents/c.docx").is_none());
+        assert!(actions.iter().all(|a| !a.target_rel.starts_with("Pictures/")));
+        assert_eq!(actions.len(), 3);
         drop(c);
         drop(db);
         std::fs::remove_dir_all(&dir).unwrap();

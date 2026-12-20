@@ -165,6 +165,42 @@ pub fn update_location(app: AppHandle, state: State<AppState>, id: String, name:
 }
 
 #[tauri::command]
+pub fn folder_vaults(state: State<AppState>) -> CmdResult<Vec<FolderVault>> {
+    let conn = state.db.conn().map_err(err)?;
+    let map = db::folder_vaults(&conn).map_err(err)?;
+    Ok(layout::STANDARD_FOLDERS
+        .iter()
+        .map(|f| FolderVault { folder: f.to_string(), location_id: map.get(*f).cloned() })
+        .collect())
+}
+
+/// Assign (or unassign with None) the vault a standard folder's files go to.
+#[tauri::command]
+pub fn set_folder_vault(app: AppHandle, state: State<AppState>, folder: String, location_id: Option<String>) -> CmdResult<()> {
+    if !layout::is_standard(&folder) {
+        return Err(format!("'{folder}' is not one of the standard folders"));
+    }
+    let conn = state.db.conn().map_err(err)?;
+    if let Some(id) = &location_id {
+        let loc = load_location(&conn, id)?;
+        if loc.kind != roles::VAULT {
+            return Err(format!("'{}' is not a vault", loc.name));
+        }
+    }
+    let folder = layout::STANDARD_FOLDERS.iter().find(|f| f.eq_ignore_ascii_case(&folder)).copied().unwrap_or(&folder);
+    db::set_folder_vault(&conn, folder, location_id.as_deref()).map_err(err)?;
+    drop(conn);
+    ops::rebuild_plan(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn list_sessions(state: State<AppState>, limit: Option<i64>) -> CmdResult<Vec<Session>> {
+    let conn = state.db.conn().map_err(err)?;
+    db::list_sessions(&conn, limit.unwrap_or(20)).map_err(err)
+}
+
+#[tauri::command]
 pub fn role_history(state: State<AppState>, location_id: String) -> CmdResult<Vec<RoleChange>> {
     let conn = state.db.conn().map_err(err)?;
     db::list_role_changes(&conn, &location_id).map_err(err)

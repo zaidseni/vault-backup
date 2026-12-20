@@ -84,11 +84,11 @@ export default function App() {
   // still scanning it.
   const offerVaultReview = useCallback(
     (p: PlanSummary) => {
-      for (const v of p.vaults) {
+      for (const v of p.targets) {
         const scanning = scansRef.current[v.location_id] && !scansRef.current[v.location_id].done;
         if (v.online && v.pending + v.approved > 0 && !scanning && !promptedVaults.current.has(v.location_id)) {
           promptedVaults.current.add(v.location_id);
-          pushPrompt({ kind: "vault-plan", locationId: v.location_id, name: v.name, pending: v.pending, approved: v.approved, bytes: v.bytes });
+          pushPrompt({ kind: "vault-plan", locationId: v.location_id, name: v.name, role: v.kind, pending: v.pending, approved: v.approved, bytes: v.bytes });
         }
       }
     },

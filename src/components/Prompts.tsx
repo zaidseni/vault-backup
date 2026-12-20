@@ -6,7 +6,7 @@ import type { Store } from "../store";
 export type Prompt =
   | { id: number; kind: "unknown-drive"; mount: string; disk: DiskInfo | null }
   | { id: number; kind: "scan-device"; location: Location; message: string | null }
-  | { id: number; kind: "vault-plan"; locationId: string; name: string; pending: number; approved: number; bytes: number }
+  | { id: number; kind: "vault-plan"; locationId: string; name: string; role: LocationKind; pending: number; approved: number; bytes: number }
   | { id: number; kind: "notice"; title: string; text: string; tone: "info" | "warn" }
   | { id: number; kind: "catalog-corrupt"; text: string };
 
@@ -144,7 +144,7 @@ function VaultPlanPrompt({ p, dismiss, store }: { p: Extract<Prompt, { kind: "va
       <h3>{p.name} has changes waiting</h3>
       <p className="muted">
         {formatCount(p.pending)} proposed change{p.pending === 1 ? "" : "s"}
-        {p.approved ? ` and ${formatCount(p.approved)} already approved` : ""} ({formatBytes(p.bytes)}). Review them, or approve everything and apply now. Erased files go to the vault's trash folder, never straight to deletion.
+        {p.approved ? ` and ${formatCount(p.approved)} already approved` : ""} ({formatBytes(p.bytes)}) for this {p.role === "staging" ? "staging drive" : p.role === "cloud" ? "cloud folder" : "vault"}. Review them, or approve everything and apply now. Erased and released files go to the drive's trash folder, never straight to deletion.
       </p>
       <div className="row-end">
         <button className="btn btn-ghost" disabled={busy} onClick={() => dismiss(p.id)}>Later</button>

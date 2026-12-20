@@ -10,11 +10,11 @@ hardware serial with "formatted drive" re-adoption, Drives & vaults as a table
 with in-place panels and collapsed groups, the "Is my data safe?" Overview
 (protection bars with three states: on a vault, also in the cloud, only on a
 device / staging; the "unknown" state of section 3 was dropped), health lights
-from Windows' flag plus the app's own evidence, SMART through smartctl when a
-`smartctl.exe` is found beside the app, under `src-tauri/bin`, or in Program
-Files (not bundled yet: see M6 open items). Section 12 gives the order.
+from Windows' flag plus the app's own evidence, SMART through the bundled smartctl
+(`smartctl\smartctl.exe` beside the app; a smartmontools install in Program
+Files also works). Section 12 gives the order.
 
-M6 open items: bundle `smartctl.exe` with the GPL text and source archive;
+M6 open items (smartctl bundled 2026-12-20, see "M5 built"):
 periodic SMART re-read (every 30 min) is not wired because each read is a UAC
 prompt.
 
@@ -85,10 +85,13 @@ to blue gradient square with a V) regenerated at every size with
 `tauri icon`; a *Release* GitHub Actions workflow that builds the installer
 on a `v*` tag and attaches it to a draft release; the README rewritten
 around installing, first steps and releasing. Unsigned: SmartScreen's
-"More info → Run anyway" is documented. smartctl is still not bundled
-(download not yet approved): health.rs already looks for
-`smartctl\smartctl.exe` beside the exe, so bundling is a `resources` entry
-plus the GPL text and source archive once the files are in the repo.
+"More info → Run anyway" is documented. smartctl is bundled (D2, download
+approved 2026-12-20): `src-tauri/resources/smartmontools/` holds the
+unmodified 64-bit `smartctl.exe` and `drivedb.h` from smartmontools 7.5,
+`COPYING.txt`, the source archive `smartmontools-7.5.tar.gz` and a
+`NOTICE.txt` with origin, GPG and checksum verification; the bundle
+installs the folder as `smartctl\` beside the exe, where health.rs looks
+first.
 
 M8 left out: the *mirror* mode (erasing from the vault what a device
 dropped goes against the archive purpose, so rules only add and update;

@@ -1,0 +1,34 @@
+smartctl, from smartmontools 7.5
+================================
+
+Vault Backup ships an unmodified copy of smartctl.exe (64-bit) and its
+drive database drivedb.h from the smartmontools project, and runs it as a
+separate program to read a drive's SMART health data. smartmontools is
+free software under the GNU General Public License, version 2 or later;
+the licence text is in COPYING.txt next to this file. Vault Backup itself
+is a separate program and is not covered by that licence.
+
+Origin
+  https://www.smartmontools.org
+  https://github.com/smartmontools/smartmontools/releases/tag/RELEASE_7_5
+  Files taken from smartmontools-7.5.win32-setup.exe (bin\smartctl.exe,
+  bin\drivedb.h, doc\COPYING.txt), extracted without running the installer.
+
+Verification (2026-12-20)
+  smartmontools-7.5.win32-setup.exe
+    MD5    bb1e199ad6a3db3e1c27ae54b835cbd5 (matches the published .md5)
+    GPG    good signature, Smartmontools Signing Key (through 2025)
+           0C9577FD2C4CFCB4B9A599640A30812EFF3AEFF5
+  smartctl.exe (64-bit)
+    SHA256 b5db94e5082c042be44994b7a4fa8f7b5c8e713b2ab1c9a560d8f7a7995ea27d
+           (matches doc\checksums64.txt inside the package)
+
+Source code
+  The complete corresponding source is smartmontools-7.5.tar.gz in this
+  folder (MD5 38c38b0b82db7fc4906cdd50d15a7931, GPG signature good), the
+  same archive the project publishes at the release page above.
+
+Updating
+  Replace smartctl.exe, drivedb.h, COPYING.txt and the source archive with
+  the files of the newer release, check the signatures and checksums the
+  same way, and update this notice.

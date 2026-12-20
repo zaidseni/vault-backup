@@ -54,6 +54,9 @@
         "displayLanguageSelector": false,
         "startMenuFolder": "Vault Backup"
       }
+    },
+    "resources": {
+      "resources/smartmontools/*": "smartctl/"
     }
   }
 }

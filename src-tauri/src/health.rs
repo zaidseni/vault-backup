@@ -146,17 +146,18 @@ pub fn volume_serial(_root: &str) -> Option<String> {
 
 // ------------------------------------------------------------------- smartctl
 
-/// Where a bundled or installed smartctl may be. The installer puts it
-/// beside the app; a developer may have smartmontools installed.
+/// Where a bundled or installed smartctl may be. The installer puts it in
+/// `smartctl\` beside the app (see resources/smartmontools/NOTICE.txt); a
+/// developer may also have smartmontools installed.
 pub fn smartctl_path() -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             candidates.push(dir.join("smartctl").join("smartctl.exe"));
             candidates.push(dir.join("smartctl.exe"));
-            // `cargo tauri dev` runs from target/debug; the repo keeps a copy
-            // under src-tauri/bin.
-            candidates.push(dir.join("..").join("..").join("bin").join("smartctl.exe"));
+            // `cargo tauri dev` runs from target/debug; the repo keeps the
+            // bundled copy under src-tauri/resources/smartmontools.
+            candidates.push(dir.join("..").join("..").join("resources").join("smartmontools").join("smartctl.exe"));
         }
     }
     if let Some(pf) = std::env::var_os("ProgramFiles") {

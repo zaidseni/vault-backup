@@ -54,8 +54,10 @@ where erased and released files wait.
   listed and restorable. Copies are verified with BLAKE3 checksums. Files
   changed on a vault after the source are reported, never overwritten silently.
 - **Drive identity and health**: drives are recognised by their marker, not the
-  letter; the health light uses Windows' own reliability data (SMART through
-  `smartctl` when it is installed).
+  letter; the health light uses Windows' own reliability data plus SMART
+  (temperature, hours, reallocated sectors) read with the bundled `smartctl`
+  from [smartmontools](https://www.smartmontools.org) (GPL; licence, notice
+  and source archive are installed next to it in the `smartctl` folder).
 
 ## Development
 

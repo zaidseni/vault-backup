@@ -96,7 +96,10 @@ impl Db {
         let db = Db {
             path: dir.join("vault-backup.sqlite"),
         };
-        db.quarantine_if_corrupt();
+        match db.health() {
+            Ok(()) => eprintln!("catalog: {}", db.path.display()),
+            Err(detail) => db.quarantine_corrupt(&detail),
+        }
         let conn = db.conn()?;
         conn.execute_batch(SCHEMA)?;
         migrate(&conn)?;
@@ -141,10 +144,8 @@ impl Db {
     /// A damaged catalog is moved aside instead of taking the app down: the
     /// catalog is a cache, drives are re-adopted from their marker files and
     /// rescanned.
-    fn quarantine_if_corrupt(&self) {
-        if self.health().is_ok() {
-            return;
-        }
+    fn quarantine_corrupt(&self, detail: &str) {
+        eprintln!("catalog {} failed its integrity check: {detail}", self.path.display());
         let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
         for suffix in ["", "-wal", "-shm"] {
             let from = PathBuf::from(format!("{}{suffix}", self.path.display()));
@@ -929,6 +930,11 @@ mod diagnostics {
     #[test]
     #[ignore]
     fn diag_open_real_copy() {
+        if let Ok(live) = std::env::var("VB_DB_HEALTH") {
+            let db = Db { path: PathBuf::from(live).join("vault-backup.sqlite") };
+            eprintln!("health() on {}: {:?}", db.path.display(), db.health());
+            return;
+        }
         let Ok(dir) = std::env::var("VB_DB_COPY") else { return };
         let dir = PathBuf::from(dir);
         let path = dir.join("vault-backup.sqlite");

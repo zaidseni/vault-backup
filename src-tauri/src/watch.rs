@@ -77,8 +77,9 @@ fn run(app: AppHandle) -> Result<()> {
     let mut corruption_reported = false;
 
     loop {
-        // Catalog health every ~5 minutes (and on the first pass).
-        if ticks % 150 == 0 && !corruption_reported {
+        // Catalog health check every ~2 hours (startup already checked once);
+        // a quick_check over a large catalog is not free.
+        if ticks > 0 && ticks % 3600 == 0 && !corruption_reported {
             let state = app.state::<AppState>();
             if let Err(detail) = state.db.health() {
                 corruption_reported = true;

@@ -4,7 +4,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { api, errorText, type ConflictPolicy, type DirEntry, type DirListing, CONFLICT_POLICIES } from "../api";
 import { formatBytes, formatCount, formatMtime } from "../format";
 import { PauseButton, type Store } from "../store";
-import { Progress } from "../components/ui";
+import { Help, Progress } from "../components/ui";
 
 const TRASH_DIR = ".vault-backup-trash";
 
@@ -216,8 +216,7 @@ export default function Files({ store }: { store: Store }) {
     <div className="page">
       <header className="page-head row-between">
         <div>
-          <h1>Files</h1>
-          <p className="muted">Browse any drive, select, and copy or move to the other pane. Copies run through the same engine as backups: verified, replaced files go to the trash first, and the catalog follows. Drag from Explorer onto a pane to copy into it; hold Shift while dropping between panes to move.</p>
+          <div className="row"><h1>Files</h1><Help>Browse any drive, select, and copy or move to the other pane. Copies run through the same engine as backups: verified, replaced files go to the trash first, and the catalog follows. Drag from Explorer onto a pane to copy into it; hold Shift while dropping between panes to move.</Help></div>
         </div>
         <label className="field" style={{ minWidth: 220 }}>
           <span>When a file is already there</span>

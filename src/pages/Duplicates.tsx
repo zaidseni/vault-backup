@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { api, errorText, type DupResult } from "../api";
 import { formatBytes, formatCount } from "../format";
 import { locationById, type Store } from "../store";
-import { Empty, OnlineDot, Stat } from "../components/ui";
+import { Empty, Help, OnlineDot, Stat } from "../components/ui";
 
 export default function Duplicates({ store }: { store: Store }) {
   const [scope, setScope] = useState<"within" | "all">("within");
@@ -39,8 +39,7 @@ export default function Duplicates({ store }: { store: Store }) {
     <div className="page">
       <header className="page-head row-between">
         <div>
-          <h1>Duplicates</h1>
-          <p className="muted">Identical files found by checksum. Only files from a deep scan, or hashed below, can be matched.</p>
+          <div className="row"><h1>Duplicates</h1><Help>Identical files found by checksum. Only files from a deep scan, or hashed below, can be matched.</Help></div>
         </div>
         <div className="segmented">
           <button className={scope === "within" ? "active" : ""} onClick={() => setScope("within")} title="Copies inside the same drive: real wasted space">Within a drive</button>

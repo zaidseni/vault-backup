@@ -9,6 +9,86 @@ pub struct DiskInfo {
     pub free_bytes: u64,
     pub removable: bool,
     pub kind: String,
+    /// Windows' volume serial (`XXXX-XXXX`), new at every format.
+    #[serde(default)]
+    pub volume_serial: Option<String>,
+    /// The physical disk's serial number, when Windows knows it.
+    #[serde(default)]
+    pub hardware_id: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub bus: Option<String>,
+    /// Windows' Healthy / Warning / Unhealthy flag for the disk.
+    #[serde(default)]
+    pub windows_health: Option<String>,
+}
+
+/// A physical disk behind a drive letter, from Windows' storage provider.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PhysicalDisk {
+    pub mount_point: String,
+    pub number: i64,
+    pub serial: Option<String>,
+    pub model: Option<String>,
+    pub bus: String,
+    pub windows_health: String,
+    pub operational: String,
+    pub media: String,
+    pub size: i64,
+}
+
+/// What smartctl reported, reduced to the numbers that predict failure.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SmartInfo {
+    pub passed: Option<bool>,
+    pub temperature_c: Option<i64>,
+    pub power_on_hours: Option<i64>,
+    pub reallocated: Option<i64>,
+    pub pending: Option<i64>,
+    pub offline_uncorrectable: Option<i64>,
+    pub uncorrectable: Option<i64>,
+    pub command_timeouts: Option<i64>,
+    pub wear_percent: Option<i64>,
+    pub model: Option<String>,
+    pub serial: Option<String>,
+    pub device_type: Option<String>,
+    pub self_test: Option<String>,
+    /// The disk was asleep and left alone.
+    pub standby: bool,
+    pub messages: Vec<String>,
+}
+
+/// One drive's health light with its reasons and sources.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DriveHealth {
+    /// green | amber | red | grey (offline) | basic (only Windows' flag, fine)
+    pub light: String,
+    pub reasons: Vec<String>,
+    pub checked_at: String,
+    pub disk: Option<PhysicalDisk>,
+    pub smart: Option<SmartInfo>,
+    pub smart_error: Option<String>,
+    pub smartctl_available: bool,
+    pub last_scan_status: Option<String>,
+    pub recent_failed: i64,
+}
+
+/// How well one standard folder is protected across every drive.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FolderProtection {
+    pub folder: String,
+    pub files: i64,
+    pub bytes: i64,
+    /// On a vault (one copy).
+    pub on_vault: i64,
+    pub on_vault_bytes: i64,
+    /// On a vault and also in the cloud folder.
+    pub second_copy: i64,
+    pub second_copy_bytes: i64,
+    /// Only on a device or the staging drive.
+    pub unprotected: i64,
+    pub unprotected_bytes: i64,
 }
 
 /// A registered backup location: a vault drive, a source device or a synced
@@ -34,6 +114,14 @@ pub struct Location {
     #[serde(default = "default_true")]
     pub has_marker: bool,
     pub volume_label: Option<String>,
+    /// Identity beyond the marker: the volume serial (changes at format)
+    /// and the disk's hardware serial (survives a format).
+    #[serde(default)]
+    pub volume_serial: Option<String>,
+    #[serde(default)]
+    pub hardware_id: Option<String>,
+    #[serde(default)]
+    pub disk_model: Option<String>,
     pub total_bytes: Option<i64>,
     pub free_bytes: Option<i64>,
     pub last_seen: Option<String>,

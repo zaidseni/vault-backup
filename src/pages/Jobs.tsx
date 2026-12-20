@@ -3,7 +3,7 @@ import { confirm } from "@tauri-apps/plugin-dialog";
 import { api, errorText, type CompareResult, type DiffStatus, type Job, type JobInput, type JobMode, type Run, CONFLICT_POLICIES, type ConflictPolicy } from "../api";
 import { diffLabel, formatBytes, formatCount, formatDate, formatMtime, statusLabel, timeAgo } from "../format";
 import { locationById, PauseButton, type Store } from "../store";
-import { Empty, OnlineDot, Progress } from "../components/ui";
+import { Empty, Help, OnlineDot, Progress } from "../components/ui";
 
 const EMPTY: JobInput = {
   name: "",
@@ -114,8 +114,7 @@ export default function Jobs({ store }: { store: Store }) {
     <div className="page">
       <header className="page-head row-between">
         <div>
-          <h1>Backup jobs</h1>
-          <p className="muted">Each job copies one folder into a vault. Run them whenever the drives are plugged in.</p>
+          <div className="row"><h1>Backup jobs</h1><Help>Each job copies one folder into a vault. Run them whenever the drives are plugged in.</Help></div>
         </div>
         <button className="btn btn-primary" disabled={store.locations.length < 2 && !editing} onClick={() => (editing ? setEditing(null) : startEdit())}>
           {editing ? "Close" : "+ New job"}

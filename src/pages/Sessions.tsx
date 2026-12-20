@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { api, errorText, type Session } from "../api";
 import { formatBytes, formatCount, formatDate } from "../format";
 import type { Store } from "../store";
-import { Empty } from "../components/ui";
+import { Empty, Help } from "../components/ui";
 
 export default function Sessions({ store }: { store: Store }) {
   const [sessions, setSessions] = useState<Session[] | null>(null);
@@ -16,8 +16,7 @@ export default function Sessions({ store }: { store: Store }) {
   return (
     <div className="page">
       <header className="page-head">
-        <h1>Backup sessions</h1>
-        <p className="muted">Every time approved changes were applied on a drive: what was copied, updated, erased or released, and what had to wait for a drive that was not connected.</p>
+        <div className="row"><h1>Backup sessions</h1><Help>Every time approved changes were applied on a drive: what was copied, updated, erased or released, and what had to wait for a drive that was not connected.</Help></div>
       </header>
       {sessions && sessions.length === 0 && (
         <Empty title="No sessions yet">A session is recorded each time you apply approved changes on a vault, the staging drive or the cloud folder.</Empty>

@@ -1,7 +1,7 @@
 import { api, errorText, type JobProgress, type ScanProgress } from "../api";
 import { formatBytes, formatCount } from "../format";
 import { locationById, type Store } from "../store";
-import { Empty, Progress } from "../components/ui";
+import { Empty, Help, Progress } from "../components/ui";
 
 interface Row {
   key: string;
@@ -51,8 +51,7 @@ export default function Activity({ store }: { store: Store }) {
   return (
     <div className="page">
       <header className="page-head">
-        <h1>Activity</h1>
-        <p className="muted">Everything the app is doing right now. Pausing a copy holds it at the next block; stopping leaves no half-written file behind.</p>
+        <div className="row"><h1>Activity</h1><Help>Everything the app is doing right now. Pausing a copy holds it at the next block; stopping leaves no half-written file behind.</Help></div>
       </header>
       {rows.length === 0 && <Empty title="Nothing running">Scans, backup jobs, applied changes and file copies show up here while they run.</Empty>}
       {rows.length > 0 && (

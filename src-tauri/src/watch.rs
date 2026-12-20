@@ -162,8 +162,14 @@ fn run(app: AppHandle) -> Result<()> {
             }
         }
 
-        let disks = locations::list_disks();
+        let mut disks = locations::list_disks();
         let mounts: HashSet<String> = disks.iter().map(|d| d.mount_point.clone()).collect();
+        if mounts != known_mounts {
+            // A drive came or went: ask Windows again which physical disks
+            // are behind the letters (serials, health flag).
+            crate::health::invalidate();
+            disks = locations::list_disks();
+        }
         let state = app.state::<AppState>();
         // A busy catalog must not end drive detection for the session.
         let (conn, mut locs) = match state.db.conn().and_then(|c| db::list_locations(&c).map(|l| (c, l))) {
@@ -194,6 +200,16 @@ fn run(app: AppHandle) -> Result<()> {
                 continue;
             }
             if prompted.insert(m.clone()) {
+                // The same physical disk as a registered drive, but no marker
+                // and (usually) a new volume serial: it was formatted. Offer
+                // the old record back instead of a blank registration.
+                if let Some(old) = locations::formatted_match(&locs, m, &disks) {
+                    let _ = app.emit(
+                        "drive-event",
+                        &DriveEvent { kind: "formatted".into(), mount_point: m.clone(), disk, location: Some(old.clone()), message: None },
+                    );
+                    continue;
+                }
                 let _ = app.emit(
                     "drive-event",
                     &DriveEvent { kind: "unknown".into(), mount_point: m.clone(), disk, location: None, message: None },

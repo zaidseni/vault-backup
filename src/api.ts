@@ -20,6 +20,69 @@ export interface DiskInfo {
   free_bytes: number;
   removable: boolean;
   kind: string;
+  /** Windows' volume serial (XXXX-XXXX), new at every format. */
+  volume_serial: string | null;
+  /** The physical disk's serial number, when Windows knows it. */
+  hardware_id: string | null;
+  model: string | null;
+  bus: string | null;
+  windows_health: string | null;
+}
+
+export interface PhysicalDisk {
+  mount_point: string;
+  number: number;
+  serial: string | null;
+  model: string | null;
+  bus: string;
+  windows_health: string;
+  operational: string;
+  media: string;
+  size: number;
+}
+
+export interface SmartInfo {
+  passed: boolean | null;
+  temperature_c: number | null;
+  power_on_hours: number | null;
+  reallocated: number | null;
+  pending: number | null;
+  offline_uncorrectable: number | null;
+  uncorrectable: number | null;
+  command_timeouts: number | null;
+  wear_percent: number | null;
+  model: string | null;
+  serial: string | null;
+  device_type: string | null;
+  self_test: string | null;
+  standby: boolean;
+  messages: string[];
+}
+
+export type HealthLightKind = "green" | "amber" | "red" | "grey" | "basic";
+
+export interface DriveHealth {
+  light: HealthLightKind;
+  reasons: string[];
+  checked_at: string;
+  disk: PhysicalDisk | null;
+  smart: SmartInfo | null;
+  smart_error: string | null;
+  smartctl_available: boolean;
+  last_scan_status: string | null;
+  recent_failed: number;
+}
+
+export interface FolderProtection {
+  folder: string;
+  files: number;
+  bytes: number;
+  on_vault: number;
+  on_vault_bytes: number;
+  second_copy: number;
+  second_copy_bytes: number;
+  unprotected: number;
+  unprotected_bytes: number;
 }
 
 export interface Location {
@@ -28,12 +91,17 @@ export interface Location {
   kind: LocationKind;
   root_path: string;
   volume_label: string | null;
+  volume_serial: string | null;
+  hardware_id: string | null;
+  disk_model: string | null;
   total_bytes: number | null;
   free_bytes: number | null;
   last_seen: string | null;
   created_at: string;
   /** A retired vault keeps its record so its files can be moved to another vault. */
   retired_vault: boolean;
+  /** The root carries the app's marker file (false: tracked by path only). */
+  has_marker: boolean;
   online: boolean;
   file_count: number;
   byte_count: number;
@@ -321,7 +389,7 @@ export interface Session {
 }
 
 export interface DriveEvent {
-  kind: "unknown" | "attached" | "detached" | "ejected" | "eject_failed" | "catalog_corrupt";
+  kind: "unknown" | "formatted" | "attached" | "detached" | "ejected" | "eject_failed" | "catalog_corrupt";
   mount_point: string;
   disk: DiskInfo | null;
   location: Location | null;
@@ -457,6 +525,10 @@ export const api = {
   standardFolders: () => invoke<string[]>("standard_folders"),
   resetCatalog: () => invoke<string>("reset_catalog"),
   catalogHealth: () => invoke<string>("catalog_health"),
+  driveHealth: (locationId: string, smart = false, deviceType?: string) =>
+    invoke<DriveHealth>("drive_health", { locationId, smart, deviceType: deviceType ?? null }),
+  readoptLocation: (id: string, mountPoint: string) => invoke<Location>("readopt_location", { id, mountPoint }),
+  protection: () => invoke<FolderProtection[]>("protection"),
   checkLayout: (locationId: string) => invoke<LayoutReport>("check_layout", { locationId }),
   prepareDisconnect: (locationId: string) => invoke<string>("prepare_disconnect", { locationId }),
   listActions: (status?: ActionStatus | "", locationId?: string | null, limit = 2000) =>

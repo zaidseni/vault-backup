@@ -1,4 +1,4 @@
-import type { Job, JobProgress, Location, OpState, PlanSummary, ScanProgress } from "./api";
+import type { DriveHealth, Job, JobProgress, Location, OpState, PlanSummary, ScanProgress } from "./api";
 
 export type Page = "dashboard" | "locations" | "pending" | "jobs" | "catalog" | "duplicates" | "sessions" | "settings" | "files" | "activity";
 
@@ -30,6 +30,13 @@ export interface Store {
   /** Vault the Pending page should open on. */
   focusVault: string | null;
   setFocusVault: (id: string | null) => void;
+  /** Drive whose panel the Drives page should open. */
+  focusDrive: string | null;
+  setFocusDrive: (id: string | null) => void;
+  /** Last health reading per location (Windows' flag and the app's own evidence; SMART when read). */
+  health: Record<string, DriveHealth>;
+  /** Re-read a drive's health; `smart` also runs smartctl as administrator. */
+  checkHealth: (id: string, smart?: boolean, deviceType?: string) => Promise<DriveHealth | null>;
   refreshPlan: () => Promise<void>;
   loading: boolean;
   refresh: () => Promise<void>;

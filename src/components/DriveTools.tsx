@@ -3,9 +3,14 @@ import { confirm } from "@tauri-apps/plugin-dialog";
 import { api, errorText, type DiskInfo, type DriveOp, type DriveToolsInfo } from "../api";
 import { formatBytes } from "../format";
 import type { Store } from "../store";
+import { Help } from "./ui";
 
-/** Label, check, convert and format for attached drives; every tool runs as administrator. */
-export default function DriveTools({ store }: { store: Store }) {
+/**
+ * Label, check, convert and format for attached drives; every tool runs as
+ * administrator. With `mount` the tools for that one drive are shown at once
+ * (inside a drive's panel); without it, a chip per attached drive.
+ */
+export default function DriveTools({ store, mount }: { store: Store; mount?: string }) {
   const [disks, setDisks] = useState<DiskInfo[]>([]);
   const [open, setOpen] = useState<string | null>(null);
   const [info, setInfo] = useState<DriveToolsInfo | null>(null);
@@ -19,6 +24,13 @@ export default function DriveTools({ store }: { store: Store }) {
 
   const reload = () => api.listDisks().then(setDisks).catch(() => setDisks([]));
   useEffect(() => { void reload(); }, [store.locations]);
+  useEffect(() => {
+    if (!mount) return;
+    setOpen(mount);
+    setInfo(null);
+    api.driveInfo(mount).then((i) => { setInfo(i); setLabel(i.label); setNewLabel(i.label); }).catch((e) => store.toast(errorText(e), "error"));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mount]);
 
   const show = async (d: DiskInfo) => {
     if (open === d.mount_point) {
@@ -67,22 +79,26 @@ export default function DriveTools({ store }: { store: Store }) {
     }
   };
 
-  if (disks.length === 0) return null;
+  if (!mount && disks.length === 0) return null;
   // An unlabeled drive takes the word FORMAT: a bare letter is too easy to type by reflex.
   const expected = info ? (info.label || "FORMAT") : "";
   const blocked = !!info && info.blockers.length > 0;
 
   return (
-    <section className="drive-tools">
-      <h2 style={{ marginBottom: 4 }}>Drive tools</h2>
-      <p className="small muted">Rename, check, convert or format an attached drive. Each tool asks Windows for administrator rights once. Drives registered as a vault, staging drive, cloud folder or device, and the Windows drive, are refused until the location is retired or removed.</p>
-      <div className="chips">
+    <section className={mount ? "drive-tools embedded" : "drive-tools"}>
+      {!mount && (
+        <div className="row" style={{ marginBottom: 6 }}>
+          <h2>Drive tools</h2>
+          <Help>Rename, check, convert or format an attached drive. Each tool asks Windows for administrator rights once. Drives registered as a vault, staging drive, cloud folder or device, and the Windows drive, are refused until the location is retired or removed.</Help>
+        </div>
+      )}
+      {!mount && <div className="chips">
         {disks.map((d) => (
           <button key={d.mount_point} className={`chip ${open === d.mount_point ? "chip-active" : ""}`} onClick={() => show(d)}>
             {d.mount_point} {d.name ? `· ${d.name}` : ""} · {formatBytes(d.total_bytes)}{d.removable ? " · removable" : ""}
           </button>
         ))}
-      </div>
+      </div>}
       {open && !info && <p className="small muted">Looking at the drive…</p>}
       {info && (
         <div className="panel" style={{ marginTop: 10 }}>

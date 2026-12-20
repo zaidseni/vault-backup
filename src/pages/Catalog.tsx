@@ -2,7 +2,7 @@ import { useState } from "react";
 import { api, errorText, type FileEntry } from "../api";
 import { formatBytes, formatMtime } from "../format";
 import { locationById, type Store } from "../store";
-import { Empty, OnlineDot } from "../components/ui";
+import { Empty, Help, OnlineDot } from "../components/ui";
 
 export default function Catalog({ store }: { store: Store }) {
   const [query, setQuery] = useState("");
@@ -27,10 +27,7 @@ export default function Catalog({ store }: { store: Store }) {
   return (
     <div className="page">
       <header className="page-head">
-        <h1>Catalog</h1>
-        <p className="muted">
-          Search every file the app has ever scanned, including drives that are unplugged right now. {total.toLocaleString()} files on record.
-        </p>
+        <div className="row"><h1>Catalog</h1><Help>Search every file the app has ever scanned, including drives that are unplugged right now. {total.toLocaleString()} files on record.</Help></div>
       </header>
 
       <div className="searchbar">

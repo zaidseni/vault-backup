@@ -262,6 +262,11 @@ fn migrate(c: &Connection) -> Result<()> {
         // Every location registered so far got a marker written at its root.
         c.execute_batch("ALTER TABLE locations ADD COLUMN has_marker INTEGER NOT NULL DEFAULT 1")?;
     }
+    for col in ["volume_serial", "hardware_id", "disk_model"] {
+        if !has_column(c, "locations", col)? {
+            c.execute_batch(&format!("ALTER TABLE locations ADD COLUMN {col} TEXT"))?;
+        }
+    }
     // Windows paths are case-insensitive; the catalog must agree, or a file
     // renamed only in case is copied again and the vault copy trashed every
     // session. Older catalogs are rebuilt with a NOCASE path column.
@@ -302,7 +307,7 @@ pub fn now() -> String {
 // ---------------------------------------------------------------- locations
 
 const LOC_COLS: &str =
-    "id, name, kind, root_path, volume_label, total_bytes, free_bytes, last_seen, created_at, retired_vault, has_marker";
+    "id, name, kind, root_path, volume_label, total_bytes, free_bytes, last_seen, created_at, retired_vault, has_marker, volume_serial, hardware_id, disk_model";
 
 fn row_location(r: &Row) -> rusqlite::Result<Location> {
     Ok(Location {
@@ -317,6 +322,9 @@ fn row_location(r: &Row) -> rusqlite::Result<Location> {
         created_at: r.get(8)?,
         retired_vault: r.get::<_, i64>(9)? != 0,
         has_marker: r.get::<_, i64>(10)? != 0,
+        volume_serial: r.get(11)?,
+        hardware_id: r.get(12)?,
+        disk_model: r.get(13)?,
         ..Default::default()
     })
 }
@@ -345,7 +353,7 @@ pub fn get_location(c: &Connection, id: &str) -> Result<Option<Location>> {
 
 pub fn insert_location(c: &Connection, l: &Location) -> Result<()> {
     c.execute(
-        &format!("INSERT INTO locations({LOC_COLS}) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)"),
+        &format!("INSERT INTO locations({LOC_COLS}) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)"),
         params![
             l.id,
             l.name,
@@ -357,7 +365,10 @@ pub fn insert_location(c: &Connection, l: &Location) -> Result<()> {
             l.last_seen,
             l.created_at,
             l.retired_vault as i64,
-            l.has_marker as i64
+            l.has_marker as i64,
+            l.volume_serial,
+            l.hardware_id,
+            l.disk_model
         ],
     )?;
     Ok(())
@@ -365,8 +376,8 @@ pub fn insert_location(c: &Connection, l: &Location) -> Result<()> {
 
 pub fn update_location_meta(c: &Connection, l: &Location) -> Result<()> {
     c.execute(
-        "UPDATE locations SET root_path=?1, volume_label=?2, total_bytes=?3, free_bytes=?4, last_seen=?5 WHERE id=?6",
-        params![l.root_path, l.volume_label, l.total_bytes, l.free_bytes, l.last_seen, l.id],
+        "UPDATE locations SET root_path=?1, volume_label=?2, total_bytes=?3, free_bytes=?4, last_seen=?5, volume_serial=COALESCE(?7, volume_serial), hardware_id=COALESCE(?8, hardware_id), disk_model=COALESCE(?9, disk_model) WHERE id=?6",
+        params![l.root_path, l.volume_label, l.total_bytes, l.free_bytes, l.last_seen, l.id, l.volume_serial, l.hardware_id, l.disk_model],
     )?;
     Ok(())
 }

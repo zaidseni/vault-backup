@@ -28,6 +28,13 @@ pub enum WorkerJob {
         #[serde(default)]
         typed: Option<String>,
     },
+    /// Read SMART data from physical disk `number` with smartctl; the
+    /// result's message is smartctl's JSON.
+    Smart {
+        number: i64,
+        #[serde(default)]
+        device_type: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -165,6 +172,10 @@ pub fn run_job(job: WorkerJob) -> WorkerResult {
                 Err(e) => WorkerResult { ok: false, message: e.to_string(), ..Default::default() },
             }
         }
+        WorkerJob::Smart { number, device_type } => match crate::health::run_smartctl(number, device_type.as_deref()) {
+            Ok(json) => WorkerResult { ok: true, message: json, ..Default::default() },
+            Err(e) => WorkerResult { ok: false, message: e.to_string(), ..Default::default() },
+        },
     }
 }
 

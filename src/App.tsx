@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { applyAppearance, applySavedAppearance } from "./theme";
-import { api, errorText, type DriveEvent, type Job, type JobProgress, type Location, type OpState, type PlanSummary, type ScanProgress } from "./api";
+import { api, errorText, type DriveEvent, type DriveHealth, type Job, type JobProgress, type Location, type OpState, type PlanSummary, type ScanProgress } from "./api";
 import type { Page, Store, Toast } from "./store";
 import Prompts, { type Prompt, type PromptInput } from "./components/Prompts";
 import Dashboard from "./pages/Dashboard";
@@ -53,6 +53,52 @@ export default function App() {
     await refreshOps();
   }, [refreshOps]); // eslint-disable-line react-hooks/exhaustive-deps
   const [focusVault, setFocusVault] = useState<string | null>(null);
+  const [focusDrive, setFocusDrive] = useState<string | null>(null);
+  const [health, setHealth] = useState<Record<string, DriveHealth>>({});
+  const checkHealth = useCallback(async (id: string, smart = false, deviceType?: string) => {
+    try {
+      const h = await api.driveHealth(id, smart, deviceType);
+      setHealth((m) => ({ ...m, [id]: h }));
+      return h;
+    } catch (e) {
+      toast(errorText(e), "error");
+      return null;
+    }
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  // Health lights follow the drives: re-read (Windows' flag, own evidence;
+  // never SMART, which asks for administrator rights) when one comes or goes.
+  const healthKey = locations.filter((l) => l.kind !== "ignored").map((l) => `${l.id}:${l.online ? 1 : 0}`).join(",");
+  useEffect(() => {
+    if (!healthKey) return;
+    let live = true;
+    (async () => {
+      for (const id of healthKey.split(",").map((k) => k.split(":")[0])) {
+        if (!live) return;
+        try {
+          const h = await api.driveHealth(id, false);
+          if (live) setHealth((m) => ({ ...m, [id]: h }));
+        } catch {
+          // a drive removed meanwhile; nothing to show
+        }
+      }
+    })();
+    return () => { live = false; };
+  }, [healthKey]);
+  const [collapsed, setCollapsed] = useState(() => localStorage.getItem("vb-sidebar") === "collapsed");
+  const toggleSidebar = useCallback(() => setCollapsed((c) => {
+    localStorage.setItem("vb-sidebar", c ? "open" : "collapsed");
+    return !c;
+  }), []);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.ctrlKey && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "b") {
+        e.preventDefault();
+        toggleSidebar();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [toggleSidebar]);
   const [loading, setLoading] = useState(true);
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [prompts, setPrompts] = useState<Prompt[]>([]);
@@ -198,6 +244,9 @@ export default function App() {
         case "unknown":
           pushPrompt({ kind: "unknown-drive", mount: e.mount_point, disk: e.disk });
           break;
+        case "formatted":
+          if (e.location) pushPrompt({ kind: "formatted-drive", mount: e.mount_point, disk: e.disk, location: e.location });
+          break;
         case "attached":
           if (e.location) {
             const extra = e.message ? ` (${e.message})` : "";
@@ -276,7 +325,7 @@ export default function App() {
     return () => { disposed = true; unlisteners.forEach((u) => u()); };
   }, [refresh, toast, pushPrompt, offerVaultReview]);
 
-  const store: Store = { locations, jobs, scans, runs, applies, fileOps, fileErrors, dismissFileOp, opStates, setPaused, plan, focusVault, setFocusVault, loading, refresh, refreshPlan, toast, go: setPage };
+  const store: Store = { locations, jobs, scans, runs, applies, fileOps, fileErrors, dismissFileOp, opStates, setPaused, plan, focusVault, setFocusVault, focusDrive, setFocusDrive, health, checkHealth, loading, refresh, refreshPlan, toast, go: setPage };
   const busy =
     Object.values(scans).filter((s) => !s.done).length +
     Object.values(runs).filter((r) => !r.done).length +
@@ -285,20 +334,20 @@ export default function App() {
   const waiting = plan ? plan.pending + plan.approved : 0;
 
   return (
-    <div className="shell">
-      <aside className="sidebar">
+    <div className={`shell ${collapsed ? "rail" : ""}`}>
+      <aside className={`sidebar ${collapsed ? "collapsed" : ""}`}>
         <div className="brand">
-          <div className="brand-mark">V</div>
-          <div>
+          <button className="brand-mark" title={collapsed ? "Expand the sidebar (Ctrl+B)" : "Collapse the sidebar (Ctrl+B)"} onClick={toggleSidebar}>V</button>
+          <div className="brand-text">
             <div className="brand-name">Vault Backup</div>
             <div className="brand-sub">{locations.filter((l) => l.online).length}/{locations.length} drives online</div>
           </div>
         </div>
         <nav>
           {NAV.map((n) => (
-            <button key={n.page} className={`nav-item ${page === n.page ? "active" : ""}`} onClick={() => setPage(n.page)}>
+            <button key={n.page} className={`nav-item ${page === n.page ? "active" : ""}`} title={collapsed ? n.label : undefined} onClick={() => setPage(n.page)}>
               <span className="nav-icon">{n.icon}</span>
-              {n.label}
+              <span className="nav-label">{n.label}</span>
               {n.page === "pending" && waiting > 0 && <span className="nav-badge">{waiting > 999 ? "999+" : waiting}</span>}
               {n.page === "jobs" && Object.values(runs).some((r) => !r.done) && <span className="nav-badge">●</span>}
               {n.page === "activity" && busy > 0 && <span className="nav-badge">{busy}</span>}

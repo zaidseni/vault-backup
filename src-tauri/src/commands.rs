@@ -836,3 +836,166 @@ pub fn list_duplicates(state: State<AppState>, scope: Option<String>, limit: Opt
 pub fn start_hash_candidates(app: AppHandle) -> CmdResult<String> {
     ops::start_hash_candidates(&app)
 }
+
+// -------------------------------------------------------------------- health
+
+/// One drive's health light. Windows' flag and the app's own evidence are
+/// free; `smart` also runs smartctl through the administrator worker (one
+/// UAC prompt) and the numbers are kept for the session.
+#[tauri::command]
+pub async fn drive_health(state: State<'_, AppState>, location_id: String, smart: bool, device_type: Option<String>) -> CmdResult<DriveHealth> {
+    let db = state.db.clone();
+    let previous = state.health.lock().ok().and_then(|h| h.get(&location_id).cloned());
+    let id = location_id.clone();
+    let health = tauri::async_runtime::spawn_blocking(move || -> CmdResult<DriveHealth> {
+        let conn = db.conn().map_err(err)?;
+        let mut loc = load_location(&conn, &id)?;
+        let disks = locations::list_disks();
+        locations::resolve(&mut loc, &disks);
+        let phys = crate::health::physical_disks(false);
+        let mount = locations::disk_for(Path::new(&loc.root_path), &disks).map(|d| d.mount_point.clone()).unwrap_or_default();
+        let disk = crate::health::disk_at(&phys, &mount).cloned();
+        let ev = crate::health::evidence(&conn, &loc.id);
+        drop(conn);
+        let (mut smart_info, mut smart_error) = match previous {
+            Some(p) if p.disk.as_ref().map(|d| d.serial.clone()) == disk.as_ref().map(|d| d.serial.clone()) => (p.smart, p.smart_error),
+            _ => (None, None),
+        };
+        if smart && loc.online {
+            match disk.as_ref() {
+                None => smart_error = Some("Windows did not say which physical disk this is".into()),
+                Some(d) => match crate::worker::run_elevated(&crate::worker::WorkerJob::Smart { number: d.number, device_type }) {
+                    Ok(r) if r.ok => match crate::health::parse_smart(&r.message) {
+                        Ok(s) => { smart_info = Some(s); smart_error = None; }
+                        Err(e) => smart_error = Some(format!("smartctl's answer could not be read: {e}")),
+                    },
+                    Ok(r) => smart_error = Some(r.message),
+                    Err(e) => smart_error = Some(e.to_string()),
+                },
+            }
+        }
+        Ok(crate::health::build(loc.online, disk.as_ref(), smart_info, smart_error, ev))
+    })
+    .await
+    .map_err(err)??;
+    if let Ok(mut h) = state.health.lock() {
+        h.insert(location_id, health.clone());
+    }
+    Ok(health)
+}
+
+/// A registered drive came back formatted (same physical disk, no marker):
+/// take it back under its old record. The file records are rebuilt by the
+/// scan that follows; name, role, history and folder assignments survive.
+#[tauri::command]
+pub async fn readopt_location(app: AppHandle, state: State<'_, AppState>, id: String, mount_point: String) -> CmdResult<Location> {
+    let db = state.db.clone();
+    let loc = tauri::async_runtime::spawn_blocking(move || -> CmdResult<Location> {
+        let conn = db.conn().map_err(err)?;
+        let mut loc = load_location(&conn, &id)?;
+        if loc.online {
+            return Err(format!("'{}' is already connected", loc.name));
+        }
+        let root = layout::location_root_for(&loc.kind, Path::new(mount_point.trim()));
+        std::fs::create_dir_all(&root).map_err(|e| format!("Cannot create {}: {e}", root.display()))?;
+        if let Some(existing) = locations::read_marker(&root) {
+            if existing != loc.id {
+                return Err("That drive already belongs to another registration".to_string());
+            }
+        }
+        locations::write_marker(&root, &loc.id, &loc.name, &loc.kind).map_err(|e| format!("Cannot write the marker: {e}"))?;
+        db::reset_records(&conn, &loc.id).map_err(err)?;
+        loc.root_path = root.to_string_lossy().to_string();
+        loc.has_marker = true;
+        loc.volume_serial = None;
+        db::set_has_marker(&conn, &loc.id, true).map_err(err)?;
+        locations::resolve(&mut loc, &locations::list_disks());
+        db::update_location_meta(&conn, &loc).map_err(err)?;
+        Ok(loc)
+    })
+    .await
+    .map_err(err)??;
+    if loc.online {
+        ops::on_attached(&app, &loc);
+    }
+    ops::rebuild_plan(&app);
+    Ok(loc)
+}
+
+/// How well each standard folder is protected, across every drive the app
+/// knows: on a vault, on a vault and in the cloud folder, or only on a
+/// device / the staging drive.
+#[tauri::command]
+pub async fn protection(state: State<'_, AppState>) -> CmdResult<Vec<FolderProtection>> {
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = db.conn().map_err(err)?;
+        protection_inner(&conn).map_err(err)
+    })
+    .await
+    .map_err(err)?
+}
+
+fn protection_inner(conn: &rusqlite::Connection) -> anyhow::Result<Vec<FolderProtection>> {
+    use std::collections::{HashMap, HashSet};
+    let mut st = conn.prepare(
+        "SELECT l.kind, f.rel_path, f.size, f.hash FROM files f JOIN locations l ON l.id = f.location_id WHERE l.kind IN ('vault','staging','device','cloud')",
+    )?;
+    let rows: Vec<(String, String, i64, Option<String>)> = st
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let key = |rel: &str, size: i64| format!("{}|{size}", rel.replace('\\', "/").to_lowercase());
+    let top = |rel: &str| -> String {
+        let norm = rel.replace('\\', "/");
+        let first = norm.split('/').next().unwrap_or("");
+        layout::STANDARD_FOLDERS.iter().find(|f| f.eq_ignore_ascii_case(first)).map(|f| f.to_string()).unwrap_or_else(|| "Other".to_string())
+    };
+    let mut vault_keys: HashSet<String> = HashSet::new();
+    let mut vault_hashes: HashSet<String> = HashSet::new();
+    let mut cloud_keys: HashSet<String> = HashSet::new();
+    let mut cloud_hashes: HashSet<String> = HashSet::new();
+    for (kind, rel, size, hash) in &rows {
+        match kind.as_str() {
+            "vault" => { vault_keys.insert(key(rel, *size)); if let Some(h) = hash { vault_hashes.insert(h.clone()); } }
+            "cloud" => { cloud_keys.insert(key(rel, *size)); if let Some(h) = hash { cloud_hashes.insert(h.clone()); } }
+            _ => {}
+        }
+    }
+    let mut by_folder: HashMap<String, FolderProtection> = HashMap::new();
+    for f in layout::STANDARD_FOLDERS {
+        by_folder.insert(f.to_string(), FolderProtection { folder: f.to_string(), ..Default::default() });
+    }
+    for (kind, rel, size, hash) in &rows {
+        let folder = top(rel);
+        let entry = by_folder.entry(folder.clone()).or_insert_with(|| FolderProtection { folder, ..Default::default() });
+        let k = key(rel, *size);
+        match kind.as_str() {
+            "vault" => {
+                entry.files += 1;
+                entry.bytes += size;
+                entry.on_vault += 1;
+                entry.on_vault_bytes += size;
+                if cloud_keys.contains(&k) || hash.as_ref().is_some_and(|h| cloud_hashes.contains(h)) {
+                    entry.second_copy += 1;
+                    entry.second_copy_bytes += size;
+                }
+            }
+            "device" | "staging" => {
+                // A copy of something a vault already holds is that file's
+                // source, not a file of its own.
+                if vault_keys.contains(&k) || hash.as_ref().is_some_and(|h| vault_hashes.contains(h)) {
+                    continue;
+                }
+                entry.files += 1;
+                entry.bytes += size;
+                entry.unprotected += 1;
+                entry.unprotected_bytes += size;
+            }
+            _ => {}
+        }
+    }
+    let mut out: Vec<FolderProtection> = by_folder.into_values().collect();
+    let order = |f: &str| layout::STANDARD_FOLDERS.iter().position(|s| *s == f).unwrap_or(99);
+    out.sort_by_key(|p| order(&p.folder));
+    Ok(out)
+}

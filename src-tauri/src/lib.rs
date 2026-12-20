@@ -5,6 +5,7 @@ mod db;
 mod drives;
 mod engine;
 mod files;
+mod health;
 mod layout;
 mod locations;
 mod models;
@@ -42,6 +43,9 @@ pub struct AppState {
     pub ops: Mutex<HashMap<String, ops::OpFlags>>,
     /// Conflict questions waiting for the window's answer, by question id.
     pub questions: Mutex<HashMap<String, (std::sync::mpsc::Sender<models::ConflictAnswer>, models::ConflictQuestion)>>,
+    /// The last health reading per location, so SMART (read on demand, one
+    /// administrator prompt each) is kept for the session.
+    pub health: health::HealthCache,
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -62,6 +66,7 @@ pub fn run() {
                 db,
                 ops: Mutex::new(HashMap::new()),
                 questions: Mutex::new(HashMap::new()),
+                health: Mutex::new(HashMap::new()),
             });
             tray::setup(app.handle())?;
             watch::start(app.handle().clone());
@@ -126,6 +131,9 @@ pub fn run() {
             commands::standard_folders,
             commands::reset_catalog,
             commands::catalog_health,
+            commands::drive_health,
+            commands::readopt_location,
+            commands::protection,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

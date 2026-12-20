@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { api, errorText, type Action, type ActionStatus, type FolderVault } from "../api";
 import { actionLabel, actionStatusLabel, formatBytes, formatCount, formatDate } from "../format";
 import { PauseButton, type Store } from "../store";
-import { Empty, KindBadge, OnlineDot, Progress, Stat } from "../components/ui";
+import { Empty, Help, KindBadge, OnlineDot, Progress, Stat } from "../components/ui";
 
 const FILTERS: { value: ActionStatus | ""; label: string }[] = [
   { value: "pending", label: "Waiting for decision" },
@@ -90,10 +90,7 @@ export default function Pending({ store }: { store: Store }) {
     <div className="page">
       <header className="page-head row-between">
         <div>
-          <h1>Pending changes</h1>
-          <p className="muted">
-            What has to happen on each drive so every file in a "to Backup" folder reaches one vault, up to date, with no two vaults holding the same file. New files go to the staging drive first; you choose which vault each folder lives on. Nothing is touched until you approve it.
-          </p>
+          <div className="row"><h1>Pending changes</h1><Help>What has to happen on each drive so every file in a "to Backup" folder reaches one vault, up to date, with no two vaults holding the same file. New files go to the staging drive first; you choose which vault each folder lives on. Nothing is touched until you approve it.</Help></div>
         </div>
         <div className="row">
           <button className="btn" disabled={busy} onClick={() => setShowAssign((v) => !v)}>{showAssign ? "Hide vault assignment" : `Vault assignment${unassigned && realVaults.length > 1 ? ` (${unassigned} unassigned)` : ""}`}</button>

@@ -21,17 +21,39 @@ pub struct Marker {
 
 pub fn list_disks() -> Vec<DiskInfo> {
     let disks = Disks::new_with_refreshed_list();
+    let phys = crate::health::physical_disks(false);
     disks
         .iter()
-        .map(|d| DiskInfo {
-            mount_point: d.mount_point().to_string_lossy().to_string(),
-            name: d.name().to_string_lossy().to_string(),
-            total_bytes: d.total_space(),
-            free_bytes: d.available_space(),
-            removable: d.is_removable(),
-            kind: format!("{:?}", d.kind()),
+        .map(|d| {
+            let mount = d.mount_point().to_string_lossy().to_string();
+            let p = crate::health::disk_at(&phys, &mount);
+            DiskInfo {
+                volume_serial: crate::health::volume_serial(&mount),
+                hardware_id: p.and_then(|p| p.serial.clone()),
+                model: p.and_then(|p| p.model.clone()),
+                bus: p.map(|p| p.bus.clone()),
+                windows_health: p.map(|p| p.windows_health.clone()),
+                mount_point: mount,
+                name: d.name().to_string_lossy().to_string(),
+                total_bytes: d.total_space(),
+                free_bytes: d.available_space(),
+                removable: d.is_removable(),
+                kind: format!("{:?}", d.kind()),
+            }
         })
         .collect()
+}
+
+/// An offline location whose physical disk just showed up under `mount`
+/// without its marker: the drive was formatted (or the marker deleted).
+/// The owner may re-adopt it under the old record.
+pub fn formatted_match<'a>(locs: &'a [Location], mount: &str, disks: &[DiskInfo]) -> Option<&'a Location> {
+    let disk = disks.iter().find(|d| d.mount_point.eq_ignore_ascii_case(mount))?;
+    let hw = disk.hardware_id.as_deref()?;
+    if read_marker(Path::new(mount)).is_some() || read_marker(&Path::new(mount).join(crate::layout::TO_BACKUP)).is_some() {
+        return None;
+    }
+    locs.iter().find(|l| !l.online && l.kind != "cloud" && l.hardware_id.as_deref() == Some(hw))
 }
 
 pub fn read_marker_full(root: &Path) -> Option<Marker> {
@@ -109,6 +131,22 @@ pub fn resolve(loc: &mut Location, disks: &[DiskInfo]) -> bool {
                     break;
                 }
             }
+            // No marker anywhere, but the same volume (Windows' serial from
+            // the last format): the marker was deleted. Take the drive back
+            // and put the marker where it was.
+            if !online && loc.has_marker {
+                if let Some(vs) = loc.volume_serial.as_deref() {
+                    if let Some(d) = disks.iter().find(|d| d.volume_serial.as_deref() == Some(vs)) {
+                        let candidate = Path::new(&d.mount_point).join(&rel);
+                        if candidate.is_dir() && read_marker(&candidate).is_none() && write_marker(&candidate, &loc.id, &loc.name, &loc.kind).is_ok() {
+                            eprintln!("{}: marker was missing, rewritten at {}", loc.name, candidate.display());
+                            loc.root_path = candidate.to_string_lossy().to_string();
+                            online = true;
+                            changed = true;
+                        }
+                    }
+                }
+            }
         }
     }
     loc.online = online;
@@ -118,6 +156,12 @@ pub fn resolve(loc: &mut Location, disks: &[DiskInfo]) -> bool {
             loc.free_bytes = Some(d.free_bytes as i64);
             if !d.name.is_empty() {
                 loc.volume_label = Some(d.name.clone());
+            }
+            for (slot, seen) in [(&mut loc.volume_serial, &d.volume_serial), (&mut loc.hardware_id, &d.hardware_id), (&mut loc.disk_model, &d.model)] {
+                if seen.is_some() && *slot != *seen {
+                    *slot = seen.clone();
+                    changed = true;
+                }
             }
         }
         loc.last_seen = Some(crate::db::now());

@@ -4,6 +4,7 @@ import { api, errorText, CONFLICT_POLICIES, type CatalogInfo, type ConflictPolic
 import { formatBytes, formatCount, formatDate } from "../format";
 import type { Store } from "../store";
 import { applyAppearance, SCALES, THEMES } from "../theme";
+import { Help } from "../components/ui";
 
 const SUNDAYS: { n: number; label: string }[] = [
   { n: 1, label: "1st Sunday" },
@@ -141,8 +142,7 @@ export default function Settings({ store }: { store: Store }) {
   return (
     <div className="page">
       <header className="page-head">
-        <h1>Settings</h1>
-        <p className="muted">How the app looks and runs, what it does with copies and trash, and the upkeep of its own records. Changes are saved as you make them.</p>
+        <div className="row"><h1>Settings</h1><Help>How the app looks and runs, what it does with copies and trash, and the upkeep of its own records. Changes are saved as you make them.</Help></div>
       </header>
 
       <div className="panel">

@@ -7,6 +7,7 @@ import type { Store } from "../store";
 
 export type Prompt =
   | { id: number; kind: "unknown-drive"; mount: string; disk: DiskInfo | null }
+  | { id: number; kind: "formatted-drive"; mount: string; disk: DiskInfo | null; location: Location }
   | { id: number; kind: "scan-device"; location: Location; message: string | null }
   | { id: number; kind: "vault-plan"; locationId: string; name: string; role: LocationKind; pending: number; approved: number; bytes: number }
   | { id: number; kind: "notice"; title: string; text: string; tone: "info" | "warn" }
@@ -28,6 +29,7 @@ export default function Prompts({ prompts, dismiss, store }: { prompts: Prompt[]
     <div className="modal-backdrop">
       <div className="modal">
         {current.kind === "unknown-drive" && <UnknownDrive p={current} dismiss={dismiss} store={store} />}
+        {current.kind === "formatted-drive" && <FormattedDrive p={current} dismiss={dismiss} store={store} />}
         {current.kind === "scan-device" && <ScanDevice p={current} dismiss={dismiss} store={store} />}
         {current.kind === "vault-plan" && <VaultPlanPrompt p={current} dismiss={dismiss} store={store} />}
         {current.kind === "catalog-corrupt" && <CatalogCorrupt p={current} dismiss={dismiss} store={store} />}
@@ -64,6 +66,47 @@ export default function Prompts({ prompts, dismiss, store }: { prompts: Prompt[]
         {prompts.length > 1 && <div className="small muted modal-count">{prompts.length - 1} more waiting</div>}
       </div>
     </div>
+  );
+}
+
+/** A registered drive's physical disk came back without its marker: formatted, or the marker deleted. */
+function FormattedDrive({ p, dismiss, store }: { p: Extract<Prompt, { kind: "formatted-drive" }>; dismiss: (id: number) => void; store: Store }) {
+  const [asNew, setAsNew] = useState(false);
+  const [busy, setBusy] = useState(false);
+  if (asNew) return <UnknownDrive p={{ id: p.id, kind: "unknown-drive", mount: p.mount, disk: p.disk }} dismiss={dismiss} store={store} />;
+  const keep = async () => {
+    setBusy(true);
+    try {
+      const loc = await api.readoptLocation(p.location.id, p.mount);
+      store.toast(`${loc.name} is back under its old record; scanning it now.`, "success");
+      await store.refresh();
+      dismiss(p.id);
+    } catch (e) {
+      store.toast(errorText(e), "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <>
+      <h3>{p.location.name} is back, but formatted</h3>
+      <p className="muted">
+        The disk at {p.mount}{p.disk?.name ? ` (“${p.disk.name}”)` : ""} has the hardware serial of <b>{p.location.name}</b>, but the app's marker is gone and the volume is new. Its files are rescanned either way.
+      </p>
+      <div className="choice-grid">
+        <button className="choice" disabled={busy} onClick={keep}>
+          <b>It is {p.location.name}: keep its record</b>
+          <span className="small muted">Name, role, history and folder assignments stay. Old file records are replaced by a fresh scan.</span>
+        </button>
+        <button className="choice" disabled={busy} onClick={() => setAsNew(true)}>
+          <b>Register it as a new drive</b>
+          <span className="small muted">The old record stays offline as it is.</span>
+        </button>
+      </div>
+      <div className="row-end">
+        <button className="btn btn-ghost" disabled={busy} onClick={() => dismiss(p.id)}>Not now</button>
+      </div>
+    </>
   );
 }
 

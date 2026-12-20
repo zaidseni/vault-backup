@@ -1,5 +1,5 @@
-import type { ReactNode } from "react";
-import type { LocationKind } from "../api";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import type { DriveHealth, Location, LocationKind } from "../api";
 import { percent } from "../format";
 
 export const ROLE_LABEL: Record<LocationKind, string> = {
@@ -54,5 +54,80 @@ export function Stat({ label, value, sub }: { label: string; value: ReactNode; s
       <div className="stat-value">{value}</div>
       {sub && <div className="stat-sub">{sub}</div>}
     </div>
+  );
+}
+
+/** A small "?" that opens the explanation on click; the page itself stays terse. */
+export function Help({ children, wide = false }: { children: ReactNode; wide?: boolean }) {
+  const [open, setOpen] = useState(false);
+  const ref = useRef<HTMLSpanElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: MouseEvent) => {
+      if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
+  return (
+    <span className="help" ref={ref}>
+      <button type="button" className={`help-btn ${open ? "on" : ""}`} aria-label="What is this?" title="What is this?" onClick={() => setOpen((v) => !v)}>?</button>
+      {open && <div className={`help-pop ${wide ? "wide" : ""}`}>{children}</div>}
+    </span>
+  );
+}
+
+/** Title, optional "?" and the page's actions on one line. */
+export function PageHead({ title, help, children }: { title: ReactNode; help?: ReactNode; children?: ReactNode }) {
+  return (
+    <header className="page-head row-between">
+      <div className="row">
+        <h1>{title}</h1>
+        {help && <Help>{help}</Help>}
+      </div>
+      {children && <div className="row">{children}</div>}
+    </header>
+  );
+}
+
+export const LIGHT_LABEL: Record<string, string> = {
+  green: "Healthy (SMART read)",
+  basic: "No problem known (Windows' flag only)",
+  amber: "Warning",
+  red: "Failing or at risk",
+  grey: "Not connected",
+};
+
+/** The drive's health light; hover for the reasons. */
+export function HealthLight({ health, online }: { health?: DriveHealth | null; online: boolean }) {
+  const kind = !online ? "grey" : health?.light ?? "basic";
+  const title = [LIGHT_LABEL[kind] ?? kind, ...(online ? health?.reasons ?? [] : [])].join("\n");
+  return <span className={`light light-${kind}`} title={title} />;
+}
+
+/** The current letter and label of a drive, muted: identity is the nickname. */
+export function whereNow(l: Location): string {
+  const letter = /^[A-Za-z]:/.test(l.root_path) ? l.root_path.slice(0, 2) : l.root_path;
+  if (!l.online) return l.volume_label ? `was ${letter} “${l.volume_label}”` : `was ${letter}`;
+  return l.volume_label && l.volume_label.toLowerCase() !== l.name.toLowerCase() ? `${letter} “${l.volume_label}”` : letter;
+}
+
+/** Nickname in bold, role badge, then where the drive is right now. */
+export function DriveName({ l, health, where = true }: { l: Location; health?: DriveHealth | null; where?: boolean }) {
+  return (
+    <span className="drive-name">
+      <HealthLight health={health} online={l.online} />
+      <OnlineDot online={l.online} />
+      <b>{l.name}</b>
+      <KindBadge kind={l.kind} retired={l.retired_vault} />
+      {where && <span className="small muted nowrap">{whereNow(l)}</span>}
+    </span>
   );
 }

@@ -1,0 +1,227 @@
+# Vault Backup: project definition
+
+Status: agreed on 2026-12-20 (decisions in section 14). Building starts from milestone 1.
+
+## 1. Goal
+
+A personal backup system for someone with many small devices (USB sticks, SD cards, phones, other computers, a OneDrive / SharePoint folder) and a few large hard drives called **vaults**. The vaults are where files finally live. The purpose is to **minimise the loss of crucial files**, with these constraints:
+
+- The vaults have no RAID. Every write to a vault is a risk and wear on the drive, so **vault traffic is kept to a minimum**: few sessions, in batches, verified.
+- Between vaults there are **no duplicate files**. A file lives on exactly one vault.
+- Nothing is ever changed on a vault without the user's approval. The app proposes, records, and asks.
+- The system must survive the user's habits: drives come and go, drive letters change, a vault may be away for months, a scan may be interrupted by pulling the cable.
+- Roles can change over time: a vault can retire, a staging drive can be promoted, a device can become a staging drive.
+- The end product is an installable Windows program (`.exe` installer).
+
+## 2. Vocabulary
+
+| Term | Meaning |
+|---|---|
+| **Drive** | Anything Windows mounts with a drive letter, plus the OneDrive / SharePoint sync folder. |
+| **Role** | What the app does with a drive: **device**, **staging**, **vault**, or **ignored**. Roles are assigned by the user when a drive first appears and can be changed later. |
+| **Device** | A source of files. Only its `to Backup` folder is looked at. |
+| **Staging drive** | An intermediate drive (the spare 500 GB) that collects changes from devices so the vaults are written rarely and in batches. |
+| **Vault** | Final storage. Standard folders at the drive root. One copy of every file across all vaults. |
+| **Standard folders** | `Music`, `Documents`, `Pictures`, `Movies`, `Videos`, `Others`, `Unprocessed`. |
+| **Record** | The app's catalog of a drive: every file's path, size, modified time and, after a deep scan, its checksum. Kept in a local SQLite database. |
+| **Pending change** | One proposed operation on one drive (copy, replace, erase, move), with a reason, waiting for approval. |
+| **Backup session** | One connection of a vault during which approved changes are applied, verified and the record refreshed, ending with a safe disconnect. |
+| **Cloud copy** | The OneDrive / SharePoint sync folder. It is the second copy of `Documents` only; the app keeps `Documents` on the vault and in OneDrive in step. |
+| **Marker** | A small hidden file (`.vault-backup.json`) written at a drive's root so the app recognises the drive again whatever letter Windows gives it. It carries the drive's id, name and role. |
+
+## 3. Drive roles and their lifecycle
+
+```
+                 new drive appears
+                        |
+            "What is this drive?" prompt
+        /        |          |         |         \
+    device    staging     vault     cloud     ignored
+        \        |          |         |
+          role can be changed later in Drives & vaults
+```
+
+- **Device**: the app creates or finds `to Backup` at the drive root and the seven standard folders inside it. Everything else that is *inside* `to Backup` and is not one of the standard folders is moved into `to Backup\Unprocessed`. **Nothing outside `to Backup` is ever touched, read or catalogued.** When the device is connected, the app offers a scan of `to Backup`; while connected, changes inside `to Backup` are noticed and the record is refreshed. The device keeps its files; the app never deletes from a device.
+- **Staging**: same seven folders at the drive root. Receives copies of device files that are not yet on a vault. Holds them until a backup session moves them to the vault and the vault copy is verified. After that the staging copy is released (see open question 4 on how long it is kept).
+- **Vault**: seven folders at the root. Full scan on every connection; record refreshed before disconnect. Receives only approved, batched changes. Files are never deleted outright: an approved erase moves the file into `.vault-backup-trash\<date>\...` on the same vault, from where it can be restored or purged later.
+- **Cloud**: the OneDrive / SharePoint sync folder. Only `Documents` is kept there, as the second copy. OneDrive itself does the uploading; the app only keeps the folder in step with the vault copy and catalogs it.
+- **Ignored**: the app remembers the drive and never asks again.
+- **Role change**: changing a role rewrites the marker and triggers a layout check and rescan. Retiring a vault (role → ignored or device) keeps its record as history so the app knows which files were on it and can propose moving them to another vault.
+
+## 4. Where a file goes
+
+The guiding principle: **vaults are connected to devices as rarely as possible.** New files always land on the staging drive first; vaults are written in batches, from staging, when the user decides.
+
+```
+device:\to Backup\Pictures\x.jpg
+        |  (scan on connect; file not on any vault, not on staging)
+        v
+staging:\Pictures\x.jpg          <- copied as soon as device + staging are connected
+        |  (Sunday recommendation: "connect vault B and the staging drive")
+        v
+vault B:\Pictures\x.jpg          <- copied in a backup session, verified by checksum
+```
+
+- The **relative path inside the standard folders is preserved** everywhere. `Pictures\2026\x.jpg` on the device becomes `Pictures\2026\x.jpg` on staging and on the vault.
+- **Which vault:** the user assigns. When a batch on staging is ready, the app proposes a destination vault per standard folder (the last choice for that folder is remembered as the default) and the user confirms or changes it before anything is approved. The app never picks a vault silently.
+- **Direct copies are allowed but not preferred.** If a device and a vault are connected and the staging drive is not, the app may propose the direct copy; it is listed as such so the user can decline and wait for staging.
+- A file **already on a vault** and unchanged: nothing happens.
+- A file on a vault but **newer on the device** (later modified time, different size or checksum): a *replace* is proposed, staged like a new file. The old vault copy goes to the vault's trash.
+- A file on **two vaults**: an *erase* is proposed on the vault with the older copy (identical copies: on the vault the user did not assign for that folder). Identical content under two different names is also reported.
+- **`Documents` has a second copy in OneDrive.** Everything under `Documents` is kept both on its vault and in the OneDrive / SharePoint sync folder (a location with the role **cloud**). Differences between the two are proposed like any other change. All other folders are single-copy on one vault.
+
+## 5. Rules the app never breaks
+
+1. **Approval first.** No copy, replace, erase or move on a vault or staging drive without the user approving that change (individually or "approve all" for a listed set).
+2. **No silent deletion.** Erase = move to the drive's trash folder. Devices are never deleted from.
+3. **Verify before trusting.** A copy is complete only when the destination's checksum matches the source. Until then the source copy is not released.
+4. **Never prune on a bad scan.** A scan that finds nothing, or far fewer files than the record (less than half), is treated as a drive problem: the record is kept and the scan is flagged.
+5. **One scan at a time.** Parallel deep scans over USB have already caused Windows timeouts.
+6. **Records before disconnect.** "Safe disconnect" refreshes the record, rebuilds the plan, then ejects.
+7. **Minimal vault traffic.** New files go to staging first; a vault is written in sessions, in batches, as rarely as the user chooses. Direct device-to-vault copies are the exception, never the default.
+8. **The catalog is a cache.** If it is lost or damaged, drives are recognised again from their markers and rescanned. Nothing on any drive depends on the catalog.
+
+## 6. Schedule and recommendations
+
+There is no automatic backup run. The app keeps the log and **recommends**.
+
+- **On the 1st and 3rd Sunday of each month** the app produces a **backup recommendation**:
+  - which devices have been connected since the last backup session and have files that are not yet on a vault (or newer than the vault copy), with counts and sizes;
+  - which **vault** to connect (the one that holds, or will receive, those files) and which **device or staging drive** to connect with it;
+  - what is already waiting on the staging drive and how much space the vault needs.
+- The recommendation appears as a notification and on the Overview page, and stays until the session is done or dismissed. The app runs in the background from the system tray at login so the Sunday reminder appears even if the window is closed.
+- Outside the schedule, the same information is always visible on the Overview page ("what would a backup session need right now").
+
+## 7. Application logic
+
+### Events the app reacts to
+
+| Event | Reaction |
+|---|---|
+| Unknown drive appears | Prompt for role. |
+| Device connects | Layout check inside `to Backup`; offer a scan. |
+| Change inside a connected device's `to Backup` | Rescan that folder after changes settle; recompute pending changes. |
+| Staging drive connects | Layout check; scan; show what is waiting to go in and out. |
+| Vault connects | Layout check; full scan; recompute; if changes are waiting for this vault, prompt: Later / Review / Approve all and apply. |
+| User asks to disconnect | Quick rescan, recompute, eject. |
+| Sunday (scheduled) | Build and show the recommendation. |
+| Any drive disappears | Mark offline; pending changes stay. |
+
+### The planner
+
+Runs after every scan and whenever the user asks. Input: the records of all known drives (online or not). Output: the full list of pending changes, replacing earlier proposals but **keeping the user's decisions** (approved or rejected) when the same proposal reappears.
+
+Proposal types:
+
+- `copy` a file to staging or to a vault (new file);
+- `replace` a vault or staging copy with a newer version;
+- `erase` a duplicate from one vault (moves to trash);
+- `release` a staging copy once the vault copy is verified;
+- `move` a file from a retiring vault to another vault.
+
+### Life of a pending change
+
+```
+proposed --approve--> approved --apply (both drives online, verified)--> done
+   |                      |                                  \
+   reject               waiting (a drive is offline)          failed (kept, with reason)
+```
+
+### A backup session (vault connected)
+
+1. Full scan of the vault, record refreshed.
+2. Planner recomputes; the vault's pending list is shown.
+3. User approves (all or some).
+4. Apply: copies from staging / device first, then replaces, then erases to trash. Each copy verified by checksum. Progress and a stop button.
+5. Quick rescan, record saved, safe disconnect. The session is logged (date, vault, counts, bytes, failures) and becomes "the last backup" for the schedule.
+
+## 8. Backend (Rust, Tauri 2)
+
+| Module | Responsibility |
+|---|---|
+| `watch` | Detects drives appearing / disappearing, watches connected `to Backup` folders, runs the periodic catalog health check. |
+| `locations` | Drive identity: markers, drive letter resolution, eject. |
+| `layout` | Standard folders; sweep inside `to Backup`; untouchable system files. |
+| `scan` | Walks a drive, records files, hashes on deep scans. One at a time; never prunes on a suspicious result. |
+| `plan` | The planner above. Pure function of the catalog, fully unit-tested. |
+| `apply` | Executes approved changes with temp-file copy, checksum verification and trash moves. |
+| `schedule` (new) | Computes the next recommendation date, builds the recommendation, raises notifications. |
+| `sessions` (new) | Backup session log. |
+| `db` | SQLite catalog, schema migrations, integrity check and quarantine. |
+| `commands` | The interface the front end calls. |
+
+Why Rust + Tauri: file hashing and walking millions of files need native speed and low memory; Tauri gives a small installer (tens of MB) with a web front end.
+
+## 9. Front end (React + TypeScript)
+
+| Page | Purpose |
+|---|---|
+| **Overview** | Next recommendation date; "what a backup session needs now": which vault, which device or staging drive, how many files and bytes; drives connected; last sessions. |
+| **Drives & vaults** | Every known drive with role, online status, free space, last scan, last session; change role; scan; check folders; safe disconnect. |
+| **Pending changes** | Per vault or staging drive: the proposals with reasons; approve / reject / undo; apply with progress. |
+| **Sessions** (new) | History of backup sessions and the Sunday recommendations. |
+| **Catalog** | Search across all records, online or not: "where is this file?" |
+| **Duplicates** | Same content across and within drives. |
+| **Settings** (new) | Schedule, start with Windows, trash retention, exclusions. |
+
+Prompts (modal, one at a time): new drive role, scan now, vault changes waiting, record updated / eject failed, catalog reset.
+
+## 10. Data model (SQLite)
+
+- `locations`: id, name, role, root path, online, free space, last seen, created. Plus `role_history` (new): location, old role, new role, date.
+- `files`: location, relative path, size, modified time, checksum (optional), first seen, last seen.
+- `scans`: location, started, finished, files, bytes, deep, status, error.
+- `actions` (pending changes): kind, target location, target path, source location, source path, reason, status, decided at, result, error.
+- `sessions` (new): vault, started, finished, copied, replaced, erased, bytes, failures.
+- `schedule` (new): rule (1st and 3rd Sunday), last recommendation, last dismissed.
+- `folder_vaults` (new): standard folder → assigned vault (the remembered default per folder).
+
+## 11. Risks and how they are handled
+
+| Risk | Handling |
+|---|---|
+| USB drive stops answering mid-scan (seen as Windows error 121) | One scan at a time; the record is never pruned on a suspicious result; the scan is marked failed or incomplete with the reason. |
+| Pulling a drive during a copy | Copies go to a temporary file and are renamed only after verification; a half copy is deleted on the next connection. |
+| Wrong "newest" decision because two devices' clocks differ, or FAT's 2-second timestamps | 2-second tolerance; when size and checksum are equal nothing is proposed; the user sees both dates before approving. |
+| Same file name, different content | Checksums decide, not names. |
+| A vault dies (no RAID, one copy per file) | Accepted for everything except `Documents`, which has its second copy in OneDrive. Staging keeps its copy until the vault copy is verified; devices keep their files. |
+| Accidental erase approval | Erase is a move to the vault's trash; trash is listed and restorable; purge is a separate explicit action. |
+| Catalog damaged or lost | Integrity check at startup; damaged file moved aside; drives re-adopted from markers; everything rescannable. |
+| Drive letters change | Markers identify drives, not letters. |
+| Long paths, reserved names, case differences | Long-path aware APIs; case-insensitive comparison on Windows; names that cannot exist on the destination are reported, not silently renamed. |
+| App not running on Sunday | Starts with Windows, lives in the tray; a missed Sunday is shown at next start. |
+| Unsigned installer | Windows SmartScreen will warn on first run. Code signing is a later decision (costs money). |
+
+## 12. Delivery
+
+- `cargo tauri build` produces an NSIS `.exe` installer and an MSI. The installer carries the WebView2 bootstrapper.
+- Versioned releases on GitHub (tag → installer attached). Automatic update checks can be added later with Tauri's updater.
+- Installed data lives in `%APPDATA%\com.zaidseni.vaultbackup` (catalog, settings, logs).
+
+## 13. Milestones
+
+| # | Milestone | Contents |
+|---|---|---|
+| 0 | **Sign-off** | This document agreed, open questions answered. |
+| 1 | **Roles and layout** | Staging and cloud roles; role change with history; retire a vault; sweep confirmed inside `to Backup` only. |
+| 2 | **Staging flow** | Device → staging copies; staging → vault batches with the per-folder vault assignment; `Documents` ↔ OneDrive; release rule; session log. |
+| 3 | **Schedule** | Sunday recommendations; tray and start with Windows; notifications; Settings page. |
+| 4 | **Hardening** | Tests with the real drives; trash browser and purge; long paths; interrupted-copy cleanup. |
+| 5 | **Installer** | Signed or unsigned `.exe`, release on GitHub, README for installation. |
+
+## 14. Decisions (2026-12-20)
+
+| # | Question | Decision |
+|---|---|---|
+| 1 | Which Sundays | **1st and 3rd Sunday** of each month. |
+| 2 | Which vault receives a new file | **New files go to the staging drive first.** The user assigns the vault (per standard folder, remembered as the default) when a batch is ready. The aim is to connect vaults to devices as rarely as possible. |
+| 3 | Is staging mandatory | **Preferred, direct allowed.** Staging when connected; a direct device → vault copy may be proposed when staging is away, clearly marked. |
+| 4 | Second copy | **`Documents` get their second copy in OneDrive** (cloud role). Everything else is single-copy on one vault. |
+| 5 | Vault root tidiness | Default kept: non-standard items at a vault root are **left alone and reported**, not moved. |
+| 6 | Trash retention on vaults | Default kept: **kept until purged by hand** from the trash browser. |
+
+## 15. What exists today and what changes
+
+Built and on GitHub (branch `main`): drive detection with the role prompt (device / vault / ignore), standard folders, sweep inside `to Backup`, scans with records, the planner for device → vault and vault duplicates, the Pending changes page, apply with verification and trash, safe disconnect, catalog integrity protection, 16 backend tests.
+
+Changes this document introduces: the staging and cloud roles and the device → staging → vault flow with per-folder vault assignment, `Documents` mirrored to OneDrive, role changes with history, the 1st-and-3rd-Sunday recommendation with tray and start-up, the session log, Settings, the trash browser, and the installer.

@@ -58,3 +58,7 @@ src-tauri/src/
 - Direct Microsoft Graph access to SharePoint libraries that are not synced locally
 - Phone import over MTP without mounting as a drive
 - Restore wizard (pick a file in the catalog, copy it back)
+
+## Project definition
+
+The goal, rules, architecture, risks and agreed decisions are in [docs/PROJECT.md](docs/PROJECT.md). Read it before changing the workflow.

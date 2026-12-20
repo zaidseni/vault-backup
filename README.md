@@ -1,43 +1,91 @@
 # Vault Backup
 
-A Windows desktop app for managing backups across many small devices and a
-few big "vault" drives, plus a synced OneDrive / SharePoint folder.
+A Windows desktop app that keeps many small devices (phones, USB sticks, SD
+cards, laptops) backed up on a few big "vault" hard drives, through a staging
+drive when a vault is in the drawer, with `Documents` mirrored to a OneDrive
+folder as well.
 
-Built with [Tauri 2](https://tauri.app) (Rust backend) and React + TypeScript.
+Built with [Tauri 2](https://tauri.app) (Rust) and React + TypeScript.
+
+## Install
+
+1. Download `Vault.Backup_<version>_x64-setup.exe` from the latest entry on the
+   [Releases](https://github.com/zaidseni/vault-backup/releases) page.
+2. Run it. The installer is not code-signed, so SmartScreen shows
+   *Windows protected your PC*: click **More info**, then **Run anyway**.
+3. The app installs for the current user only (no administrator password) under
+   `%LOCALAPPDATA%\Programs\Vault Backup`, with a Start-menu entry. WebView2 is
+   part of Windows 11; on an older Windows the installer fetches it.
+
+Updating is the same installer again over the old version. Uninstall from
+*Settings → Apps*; the uninstaller asks whether to delete the app's data too.
+
+Your data lives in `%APPDATA%\com.zaidseni.vaultbackup` (the catalog
+`vault-backup.sqlite` and the settings). Nothing on your drives is touched
+apart from one small marker file, `.vault-backup.json`, at the root of each
+registered drive, the standard folders, and the `.vault-backup-trash` folder
+where erased and released files wait.
+
+## First steps
+
+1. **Drives & vaults**: plug in a vault drive and add it with the role *Vault*.
+   Do the same for the staging drive (*Staging*) and the OneDrive folder
+   (*Cloud*). Scan each one once; the scan fills the catalog.
+2. **Devices**: plug in a phone, stick or card and add it as *Device*. The app
+   watches a `to Backup` folder on it. After the scan it tells you what is not
+   on a vault yet and where it can go right now.
+3. **Backup rules**: the app proposes one rule per folder it found
+   (*Pictures on PHONE → Big vault*). Accept, change the vault, or dismiss.
+   Accepted rules steer every later copy; *Copy now* runs one straight away.
+4. **Backup day**: the 1st and 3rd Sunday by default. The app lives in the
+   tray, starts with Windows if you let it (Settings), and tells you which
+   drives to plug in. Review the pending changes, approve, done.
 
 ## What it does
 
-- **Drives & vaults** – register every drive, USB stick, SD card, phone folder,
-  network share or OneDrive folder. Each gets a small marker file so the app
-  recognises it again even when Windows gives it a different drive letter.
-  Online / offline state and free space are shown live.
-- **Backup jobs** – "copy this folder to that vault". Two modes:
-  *Add & update* never removes anything; *Mirror* makes the vault an exact copy
-  and moves files deleted at the source into a dated `.vault-backup-trash`
-  folder on the vault instead of deleting them. Optional checksum
-  verification (BLAKE3) of every copy.
-- **Check changes** – compare source and vault without copying. Highlights
-  files that were altered *on the vault* after the source; a run never
-  overwrites those silently, it reports them as conflicts.
-- **Catalog** – every scanned file (name, size, date, optional checksum) is
-  stored in a local SQLite database, so you can search for a file even when
-  the drive that holds it is in a drawer.
-- **Duplicates** – identical files by checksum, within a drive (wasted space)
-  or across drives (your backup copies).
+- **Is my data safe?** The overview shows, per standard folder, how much is on
+  a vault, how much also in the cloud, and how much still only sits on a device.
+- **Hierarchy**: device → staging drive → vault → cloud. A file goes straight
+  to its vault when both are connected; otherwise it waits on the staging drive
+  and moves on at the next backup day. One copy per file on the vaults.
+- **Library**: browse every file the app has ever seen, even on a drive in the
+  drawer; see what each vault holds and find duplicate folders across vaults.
+- **Safety**: nothing is ever deleted outright. Erases go to the drive's trash,
+  listed and restorable. Copies are verified with BLAKE3 checksums. Files
+  changed on a vault after the source are reported, never overwritten silently.
+- **Drive identity and health**: drives are recognised by their marker, not the
+  letter; the health light uses Windows' own reliability data (SMART through
+  `smartctl` when it is installed).
 
 ## Development
 
-Prerequisites: Node.js 20+, Rust stable, Visual Studio Build Tools with the
-C++ workload, WebView2 (ships with Windows 11).
+Prerequisites: Node.js 20+, Rust stable, Visual Studio Build Tools with the C++
+workload, WebView2 (part of Windows 11).
 
 ```powershell
 npm install
 npm run tauri dev        # run with hot reload
-npm run tauri build      # produce an installer under src-tauri/target/release/bundle
+npm run tauri build      # installer under src-tauri\target\release\bundle\nsis
 cd src-tauri; cargo test # backend unit tests
 ```
 
-The catalog lives in `%APPDATA%\com.zaidseni.vaultbackup\vault-backup.sqlite`.
+The first `tauri build` downloads the NSIS toolkit (a few MB) into
+`%LOCALAPPDATA%\tauri`.
+
+### Releasing
+
+Bump the version in `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml` and
+`package.json`, commit, then tag and push:
+
+```powershell
+git tag v1.0.0
+git push origin v1.0.0
+```
+
+The *Release* workflow builds the installer on GitHub and attaches it to a draft
+release; publish the draft from the Releases page once you have tried it. To
+release from your own machine instead, run `npm run tauri build` and
+`gh release create v1.0.0 src-tauri\target\release\bundle\nsis\*.exe`.
 
 ## Layout
 
@@ -48,17 +96,17 @@ src-tauri/src/
   db.rs             SQLite schema and queries
   locations.rs      Disk discovery, marker files, drive-letter changes
   scan.rs           Walking folders, exclusions, hashing, catalog scans
-  sync.rs           Backup engine: copy, verify, mirror to trash
-  compare.rs        Source vs vault comparison
+  plan.rs           The planner: what goes where, proposed as pending changes
+  rules.rs          Backup rules and the device report
+  library.rs        Library browsing, space and duplicate folders
+  engine.rs         Native copy engine with verify, pause and stop
+  health.rs         Drive health (Windows reliability data, smartctl)
+  worker.rs         Elevated helper for the few operations that need it
 ```
-
-## Roadmap
-
-- Scheduled runs and a tray icon
-- Direct Microsoft Graph access to SharePoint libraries that are not synced locally
-- Phone import over MTP without mounting as a drive
-- Restore wizard (pick a file in the catalog, copy it back)
 
 ## Project definition
 
-The goal, rules, architecture, risks and agreed decisions are in [docs/PROJECT.md](docs/PROJECT.md). Read it before changing the workflow.
+The goal, rules, architecture, risks and agreed decisions are in
+[docs/PROJECT.md](docs/PROJECT.md); the current design is
+[docs/DESIGN-v4-draft.md](docs/DESIGN-v4-draft.md). Read them before changing
+the workflow.

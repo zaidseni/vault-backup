@@ -2,7 +2,8 @@
 
 Status: decisions taken 2026-12-20 (section 11); **M6 built and committed
 2026-12-20 (6925a72)**; **M7 built and committed 2026-12-20 (a0edd8e)**;
-**M8 built 2026-12-20** (see "M8 built" below).
+**M8 built and committed 2026-12-20 (3dd54ef)**; **M5 (installer) built
+2026-12-20** (see "M5 built" below).
 M6 delivered: icon-rail sidebar (`Ctrl+B`, remembered),
 `?` popovers instead of page paragraphs, drive identity by volume serial and
 hardware serial with "formatted drive" re-adoption, Drives & vaults as a table
@@ -75,6 +76,19 @@ applied sessions, files received and sent per source or target, manual
 jobs and role changes (one query over the existing tables; no
 `drive_events` table was needed). The Overview's Next block counts folders
 that need a rule.
+
+M5 built 2026-12-20: version 1.0.0; NSIS installer only (`--bundles nsis`,
+per-user install under `%LOCALAPPDATA%\Programs\Vault Backup`, no
+administrator password, English, Start-menu folder, WebView2 bootstrapper
+fetched silently when missing); a drawn app icon (the sidebar mark: purple
+to blue gradient square with a V) regenerated at every size with
+`tauri icon`; a *Release* GitHub Actions workflow that builds the installer
+on a `v*` tag and attaches it to a draft release; the README rewritten
+around installing, first steps and releasing. Unsigned: SmartScreen's
+"More info → Run anyway" is documented. smartctl is still not bundled
+(download not yet approved): health.rs already looks for
+`smartctl\smartctl.exe` beside the exe, so bundling is a `resources` entry
+plus the GPL text and source archive once the files are in the repo.
 
 M8 left out: the *mirror* mode (erasing from the vault what a device
 dropped goes against the archive purpose, so rules only add and update;

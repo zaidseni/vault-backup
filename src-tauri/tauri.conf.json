@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Vault Backup",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "identifier": "com.zaidseni.vaultbackup",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -25,13 +25,35 @@
   },
   "bundle": {
     "active": true,
-    "targets": "all",
+    "targets": [
+      "nsis"
+    ],
+    "publisher": "zaidseni",
+    "copyright": "© 2026 zaidseni",
+    "category": "Utility",
+    "shortDescription": "Keep every small device backed up on a few big vault drives.",
+    "longDescription": "Vault Backup registers your devices and vault drives, keeps a catalog of what is where, proposes a backup rule per folder, copies through a staging drive when a vault is away, and tells you on backup day which drives to plug in.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ]
+    ],
+    "windows": {
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper",
+        "silent": true
+      },
+      "nsis": {
+        "installMode": "currentUser",
+        "installerIcon": "icons/icon.ico",
+        "languages": [
+          "English"
+        ],
+        "displayLanguageSelector": false,
+        "startMenuFolder": "Vault Backup"
+      }
+    }
   }
 }

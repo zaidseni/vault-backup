@@ -1,0 +1,45 @@
+# Builds the Windows installer and attaches it to a draft GitHub release.
+# Trigger: push a tag like v1.0.0 (or run it by hand from the Actions tab).
+# Publish the draft from the Releases page once you have tried the installer.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  installer:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - run: npm ci
+
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: ${{ github.ref_name }}
+          releaseName: "Vault Backup ${{ github.ref_name }}"
+          releaseBody: |
+            Windows installer below (`Vault.Backup_*_x64-setup.exe`).
+            Unsigned: SmartScreen shows "Windows protected your PC" on first run;
+            choose *More info* → *Run anyway*. See the README for the first steps.
+          releaseDraft: true
+          prerelease: false
+          args: --bundles nsis

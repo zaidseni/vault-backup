@@ -208,7 +208,7 @@ Prompts (modal, one at a time): new drive role, scan now, vault changes waiting,
 | 3 | **Schedule** (done 2026-12-20) | Backup days on chosen Sundays (1st and 3rd by default) with a reminder that pairs each vault with the drives holding its waiting files; tray icon, close to tray, start with Windows; Windows notifications; Settings and Sessions pages. |
 | 4 | **Hardening** (done 2026-12-20) | Trash browser and purge; interrupted-copy cleanup (`.vbtmp` temp files); retention setting. |
 | v3 | **Control** (done 2026-12-20) | Fast native copy engine with verify, pause and stop; overwrite with conflict dialog everywhere; Files page (two-pane copy/move); Activity page; run as administrator only when needed; drive tools (label, check, convert, format); copy, trash and scan settings. See `docs/DESIGN-v3-draft.md`. |
-| 5 | **Installer** | Signed or unsigned `.exe`, release on GitHub, README for installation. |
+| 5 | **Installer** (done 2026-12-20) | Unsigned NSIS `.exe` (per-user install), *Release* workflow attaching it to a draft GitHub release on a `v*` tag, README for installation. Code signing stays a later decision. |
 
 ## 14. Decisions (2026-12-20)
 

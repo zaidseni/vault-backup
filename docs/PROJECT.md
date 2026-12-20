@@ -42,7 +42,7 @@ A personal backup system for someone with many small devices (USB sticks, SD car
 ```
 
 - **Device**: the app creates or finds `to Backup` at the drive root and the seven standard folders inside it. Everything else that is *inside* `to Backup` and is not one of the standard folders is moved into `to Backup\Unprocessed`. **Nothing outside `to Backup` is ever touched, read or catalogued.** When the device is connected, the app offers a scan of `to Backup`; while connected, changes inside `to Backup` are noticed and the record is refreshed. The device keeps its files; the app never deletes from a device.
-- **Staging**: same seven folders at the drive root. Receives copies of device files that are not yet on a vault. Holds them until a backup session moves them to the vault and the vault copy is verified. After that the staging copy is released (see open question 4 on how long it is kept).
+- **Staging**: same seven folders at the drive root. Receives copies of device files that are not yet on a vault. Holds them until a backup session moves them to the vault and the vault copy is verified. After that the staging copy is released: it is moved to the staging drive's trash folder, so space is only reclaimed when the user purges it.
 - **Vault**: seven folders at the root. Full scan on every connection; record refreshed before disconnect. Receives only approved, batched changes. Files are never deleted outright: an approved erase moves the file into `.vault-backup-trash\<date>\...` on the same vault, from where it can be restored or purged later.
 - **Cloud**: the OneDrive / SharePoint sync folder. Only `Documents` is kept there, as the second copy. OneDrive itself does the uploading; the app only keeps the folder in step with the vault copy and catalogs it.
 - **Ignored**: the app remembers the drive and never asks again.
@@ -202,7 +202,7 @@ Prompts (modal, one at a time): new drive role, scan now, vault changes waiting,
 
 | # | Milestone | Contents |
 |---|---|---|
-| 0 | **Sign-off** | This document agreed, open questions answered. |
+| 0 | **Sign-off** | This document agreed, decisions recorded (done 2026-12-20). |
 | 1 | **Roles and layout** | Staging and cloud roles; role change with history; retire a vault; sweep confirmed inside `to Backup` only. |
 | 2 | **Staging flow** | Device → staging copies; staging → vault batches with the per-folder vault assignment; `Documents` ↔ OneDrive; release rule; session log. |
 | 3 | **Schedule** | Sunday recommendations; tray and start with Windows; notifications; Settings page. |

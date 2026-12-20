@@ -2,3 +2,5 @@
 *.png binary
 *.ico binary
 *.icns binary
+# Bundled third-party files stay byte-identical to upstream: no line-ending conversion.
+src-tauri/resources/smartmontools/** -text

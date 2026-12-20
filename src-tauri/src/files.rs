@@ -319,11 +319,23 @@ fn run_transfer(app: &AppHandle, key: &str, t: &Transfer, opts: &EngineOptions, 
         rel: String,
     }
     let mut tasks: Vec<CopyTask<Tag>> = Vec::new();
+    let mut seen_dst: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (i, it) in items.into_iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             return Err(Cancelled.into());
         }
         let rel = it.dst.strip_prefix(&dest).map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| it.dst.display().to_string());
+        // Two selected items with the same name would land on one file and
+        // the second would silently replace the first: refuse the second.
+        if !seen_dst.insert(it.dst.to_string_lossy().to_lowercase()) {
+            prog.skipped += 1;
+            prog.files_done += 1;
+            prog.bytes_done += it.size;
+            if errors.len() < 2000 {
+                errors.push(format!("{}: another selected item has the same name and was copied first; this one was skipped", it.src.display()));
+            }
+            continue;
+        }
         // Moving onto itself (same path): nothing to do.
         if it.src == it.dst {
             prog.skipped += 1;
@@ -410,6 +422,10 @@ fn run_transfer(app: &AppHandle, key: &str, t: &Transfer, opts: &EngineOptions, 
         }
     }
 
+    // The whole batch must fit before the first byte moves.
+    let needed: u64 = tasks.iter().map(|t| t.size.max(0) as u64).sum();
+    engine::check_free_space(&dest, needed)?;
+
     let base = prog.bytes_done;
     let moved = AtomicI64::new(0);
     let mut moved_sources: Vec<PathBuf> = Vec::new();
@@ -449,16 +465,18 @@ fn run_transfer(app: &AppHandle, key: &str, t: &Transfer, opts: &EngineOptions, 
     }
 
     // Phase 3: a move removes what was copied, then the emptied folders.
-    if t.is_move && !cancel.load(Ordering::Relaxed) {
+    if t.is_move && !cancel.load(Ordering::Relaxed) && !moved_sources.is_empty() {
         prog.phase = "removing".into();
         for s in moved_sources {
-            if let Err(e) = fs::remove_file(&s) {
+            if let Err(e) = engine::remove_file_force(&s) {
                 prog.failed += 1;
                 if errors.len() < 2000 {
                     errors.push(format!("{}: copied, but the original could not be removed: {e}", s.display()));
                 }
             }
         }
+        // Only folders emptied by this move go; a move that copied nothing
+        // leaves the source tree alone.
         for d in source_dirs {
             let mut dirs: Vec<PathBuf> = WalkDir::new(&d).into_iter().filter_map(Result::ok).filter(|e| e.file_type().is_dir()).map(|e| e.into_path()).collect();
             dirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));

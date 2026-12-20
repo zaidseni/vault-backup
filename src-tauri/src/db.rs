@@ -16,7 +16,8 @@ CREATE TABLE IF NOT EXISTS locations (
     free_bytes INTEGER,
     last_seen TEXT,
     created_at TEXT NOT NULL,
-    retired_vault INTEGER NOT NULL DEFAULT 0
+    retired_vault INTEGER NOT NULL DEFAULT 0,
+    has_marker INTEGER NOT NULL DEFAULT 1
 );
 CREATE TABLE IF NOT EXISTS role_history (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -39,7 +40,7 @@ CREATE TABLE IF NOT EXISTS scans (
 CREATE TABLE IF NOT EXISTS files (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     location_id TEXT NOT NULL,
-    rel_path TEXT NOT NULL,
+    rel_path TEXT NOT NULL COLLATE NOCASE,
     size INTEGER NOT NULL,
     mtime INTEGER NOT NULL,
     hash TEXT,
@@ -121,6 +122,15 @@ pub struct Db {
     path: PathBuf,
 }
 
+/// Why a catalog failed its health check.
+#[derive(Debug)]
+pub enum Health {
+    /// SQLite says the file is damaged: it is moved aside.
+    Corrupt(String),
+    /// The file could not be checked right now (locked, I/O error): kept.
+    Unavailable(String),
+}
+
 impl Db {
     pub fn open(dir: &Path) -> Result<Self> {
         std::fs::create_dir_all(dir)?;
@@ -129,7 +139,10 @@ impl Db {
         };
         match db.health() {
             Ok(()) => eprintln!("catalog: {}", db.path.display()),
-            Err(detail) => db.quarantine_corrupt(&detail),
+            // Only real corruption moves the catalog aside. A locked file or
+            // an I/O hiccup is reported and the open below decides.
+            Err(Health::Corrupt(detail)) => db.quarantine_corrupt(&detail),
+            Err(Health::Unavailable(detail)) => eprintln!("catalog: could not check {}: {detail}", db.path.display()),
         }
         let conn = db.conn()?;
         conn.execute_batch(SCHEMA)?;
@@ -138,19 +151,30 @@ impl Db {
     }
 
     /// Runs SQLite's quick check; `Ok(())` when the catalog is sound.
-    pub fn health(&self) -> std::result::Result<(), String> {
+    pub fn health(&self) -> std::result::Result<(), Health> {
         if !self.path.exists() {
             return Ok(());
         }
         let rows = Connection::open(&self.path).and_then(|c| {
+            c.busy_timeout(std::time::Duration::from_secs(10))?;
             let mut st = c.prepare("PRAGMA quick_check")?;
             let rows: Vec<String> = st.query_map([], |r| r.get::<_, String>(0))?.filter_map(Result::ok).collect();
             Ok(rows)
         });
         match rows {
             Ok(rows) if rows.len() == 1 && rows[0] == "ok" => Ok(()),
-            Ok(rows) => Err(rows.join("; ")),
-            Err(e) => Err(e.to_string()),
+            Ok(rows) => Err(Health::Corrupt(rows.join("; "))),
+            Err(e) => {
+                let corrupt = matches!(
+                    e.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseCorrupt) | Some(rusqlite::ErrorCode::NotADatabase)
+                );
+                if corrupt {
+                    Err(Health::Corrupt(e.to_string()))
+                } else {
+                    Err(Health::Unavailable(e.to_string()))
+                }
+            }
         }
     }
 
@@ -219,6 +243,40 @@ fn migrate(c: &Connection) -> Result<()> {
     if !has_column(c, "jobs", "on_conflict")? {
         c.execute("ALTER TABLE jobs ADD COLUMN on_conflict TEXT NOT NULL DEFAULT 'newer_wins'", [])?;
     }
+    if !has_column(c, "locations", "has_marker")? {
+        // Every location registered so far got a marker written at its root.
+        c.execute_batch("ALTER TABLE locations ADD COLUMN has_marker INTEGER NOT NULL DEFAULT 1")?;
+    }
+    // Windows paths are case-insensitive; the catalog must agree, or a file
+    // renamed only in case is copied again and the vault copy trashed every
+    // session. Older catalogs are rebuilt with a NOCASE path column.
+    let files_sql: Option<String> = c
+        .query_row("SELECT sql FROM sqlite_master WHERE type='table' AND name='files'", [], |r| r.get(0))
+        .optional()?;
+    if files_sql.is_some_and(|s| !s.to_uppercase().contains("COLLATE NOCASE")) {
+        c.execute_batch(
+            "BEGIN;
+             CREATE TABLE files_nocase (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 location_id TEXT NOT NULL,
+                 rel_path TEXT NOT NULL COLLATE NOCASE,
+                 size INTEGER NOT NULL,
+                 mtime INTEGER NOT NULL,
+                 hash TEXT,
+                 last_seen TEXT NOT NULL,
+                 UNIQUE(location_id, rel_path)
+             );
+             INSERT OR IGNORE INTO files_nocase(id, location_id, rel_path, size, mtime, hash, last_seen)
+                 SELECT id, location_id, rel_path, size, mtime, hash, last_seen FROM files ORDER BY last_seen DESC, id DESC;
+             DROP TABLE files;
+             ALTER TABLE files_nocase RENAME TO files;
+             CREATE INDEX IF NOT EXISTS idx_files_hash ON files(hash);
+             CREATE INDEX IF NOT EXISTS idx_files_loc_size ON files(location_id, size);
+             CREATE INDEX IF NOT EXISTS idx_files_rel ON files(rel_path);
+             COMMIT;",
+        )?;
+        eprintln!("catalog: file paths are now compared without regard to case");
+    }
     Ok(())
 }
 
@@ -229,7 +287,7 @@ pub fn now() -> String {
 // ---------------------------------------------------------------- locations
 
 const LOC_COLS: &str =
-    "id, name, kind, root_path, volume_label, total_bytes, free_bytes, last_seen, created_at, retired_vault";
+    "id, name, kind, root_path, volume_label, total_bytes, free_bytes, last_seen, created_at, retired_vault, has_marker";
 
 fn row_location(r: &Row) -> rusqlite::Result<Location> {
     Ok(Location {
@@ -243,8 +301,14 @@ fn row_location(r: &Row) -> rusqlite::Result<Location> {
         last_seen: r.get(7)?,
         created_at: r.get(8)?,
         retired_vault: r.get::<_, i64>(9)? != 0,
+        has_marker: r.get::<_, i64>(10)? != 0,
         ..Default::default()
     })
+}
+
+pub fn set_has_marker(c: &Connection, id: &str, has_marker: bool) -> Result<()> {
+    c.execute("UPDATE locations SET has_marker=?1 WHERE id=?2", params![has_marker as i64, id])?;
+    Ok(())
 }
 
 pub fn list_locations(c: &Connection) -> Result<Vec<Location>> {
@@ -266,7 +330,7 @@ pub fn get_location(c: &Connection, id: &str) -> Result<Option<Location>> {
 
 pub fn insert_location(c: &Connection, l: &Location) -> Result<()> {
     c.execute(
-        &format!("INSERT INTO locations({LOC_COLS}) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)"),
+        &format!("INSERT INTO locations({LOC_COLS}) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)"),
         params![
             l.id,
             l.name,
@@ -277,7 +341,8 @@ pub fn insert_location(c: &Connection, l: &Location) -> Result<()> {
             l.free_bytes,
             l.last_seen,
             l.created_at,
-            l.retired_vault as i64
+            l.retired_vault as i64,
+            l.has_marker as i64
         ],
     )?;
     Ok(())
@@ -757,11 +822,12 @@ pub fn set_actions_status(c: &Connection, ids: &[i64], status: &str) -> Result<u
 }
 
 /// Bulk decision for one drive. Approving everything never approves a
-/// conflict (the vault's copy is newer): those take an explicit choice.
+/// conflict (the vault's copy is newer) nor an erase of a copy that is not
+/// identical to the one kept: those take an explicit choice per row.
 pub fn set_actions_status_for_vault(c: &Connection, vault_id: &str, from: &str, to: &str) -> Result<usize> {
     Ok(c.execute(
         "UPDATE actions SET status = ?1, updated_at = ?2 WHERE target_location_id = ?3 AND status = ?4
-         AND NOT (?1 = 'approved' AND kind = 'conflict')",
+         AND NOT (?1 = 'approved' AND (kind = 'conflict' OR (kind = 'delete' AND reason NOT LIKE 'Identical copy%')))",
         params![to, now(), vault_id, from],
     )?)
 }
@@ -1008,6 +1074,35 @@ mod tests {
 
     fn loc(id: &str) -> Location {
         Location { id: id.into(), name: id.to_uppercase(), kind: "vault".into(), root_path: format!("X:\\{id}"), created_at: now(), ..Default::default() }
+    }
+
+    #[test]
+    fn paths_compare_without_regard_to_case_and_old_catalogs_are_rebuilt() {
+        let dir = std::env::temp_dir().join(format!("vault-backup-db-case-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // An older catalog: a files table without the NOCASE collation and two
+        // rows that differ only in case.
+        {
+            let c = Connection::open(dir.join("vault-backup.sqlite")).unwrap();
+            c.execute_batch(
+                "CREATE TABLE files (id INTEGER PRIMARY KEY AUTOINCREMENT, location_id TEXT NOT NULL, rel_path TEXT NOT NULL,
+                 size INTEGER NOT NULL, mtime INTEGER NOT NULL, hash TEXT, last_seen TEXT NOT NULL, UNIQUE(location_id, rel_path));
+                 INSERT INTO files(location_id, rel_path, size, mtime, hash, last_seen) VALUES('v', 'Pictures/IMG_1.JPG', 1, 1, NULL, '2026-01-01');
+                 INSERT INTO files(location_id, rel_path, size, mtime, hash, last_seen) VALUES('v', 'Pictures/img_1.jpg', 2, 2, NULL, '2026-02-01');",
+            )
+            .unwrap();
+        }
+        let db = Db::open(&dir).unwrap();
+        let c = db.conn().unwrap();
+        let n: i64 = c.query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1, "the two case variants collapse into one row");
+        let (size, _, _) = get_file(&c, "v", "pictures/img_1.jpg").unwrap().expect("found whatever the case");
+        assert_eq!(size, 2, "the most recently seen row wins");
+        upsert_file(&c, "v", "PICTURES/IMG_1.JPG", 3, 3, None, "s").unwrap();
+        let n: i64 = c.query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1, "an upsert in another case updates the same row");
+        drop(c);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

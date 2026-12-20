@@ -169,13 +169,95 @@ pub struct Copied {
 }
 
 /// Move a file under `root` into the dated trash folder on the same drive,
-/// keeping its relative path so it can be found again.
+/// keeping its relative path so it can be found again. Nothing already in
+/// the trash is ever overwritten: a second version of the same path in the
+/// same batch gets a "(2)" name.
 pub fn move_to_trash(root: &Path, rel: &str, stamp: &str) -> std::io::Result<()> {
-    let target = root.join(TRASH_DIR).join(stamp).join(rel);
+    let mut target = root.join(TRASH_DIR).join(stamp).join(rel);
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
     }
+    if target.exists() {
+        target = unique_name(&target);
+    }
     fs::rename(root.join(rel), &target)
+}
+
+/// Remove a file even when it is marked read-only (Windows refuses a plain
+/// delete of a read-only file).
+pub fn remove_file_force(path: &Path) -> std::io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            if let Ok(md) = fs::metadata(path) {
+                if md.permissions().readonly() {
+                    let mut p = md.permissions();
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    p.set_readonly(false);
+                    fs::set_permissions(path, p)?;
+                    return fs::remove_file(path);
+                }
+            }
+            Err(e)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Free bytes on the volume holding `path`, when Windows can tell.
+#[cfg(windows)]
+pub fn free_space(path: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let mut dir = path.to_path_buf();
+    while !dir.is_dir() {
+        dir = dir.parent()?.to_path_buf();
+    }
+    let w: Vec<u16> = dir.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let mut avail: u64 = 0;
+    let mut total: u64 = 0;
+    let mut free: u64 = 0;
+    // SAFETY: the string is NUL-terminated and the out-pointers are valid for the call.
+    let ok = unsafe { GetDiskFreeSpaceExW(w.as_ptr(), &mut avail, &mut total, &mut free) };
+    (ok != 0).then_some(avail)
+}
+
+#[cfg(not(windows))]
+pub fn free_space(_path: &Path) -> Option<u64> {
+    None
+}
+
+/// Refuse a batch that cannot fit: the copies would fail one by one and
+/// leave the destination half written.
+pub fn check_free_space(dest: &Path, needed: u64) -> Result<()> {
+    if let Some(free) = free_space(dest) {
+        // Keep a small margin for folder entries and the trash.
+        let margin = 64u64 << 20;
+        if needed + margin > free {
+            bail!(
+                "Not enough free space on {}: {} needed, {} free",
+                crate::files::drive_root(dest).display(),
+                human(needed),
+                human(free)
+            );
+        }
+    }
+    Ok(())
+}
+
+fn human(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut v = bytes as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i < UNITS.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{v:.1} {}", UNITS[i])
+    }
 }
 
 /// Copy `src` to `dst` through a `.vbtmp` file next to it, preserving the
@@ -194,25 +276,60 @@ pub fn copy_file(
     }
     let file_name = dst.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".to_string());
     let tmp = dst.with_file_name(format!("{file_name}.vbtmp"));
-    let size = fs::metadata(src)?.len();
+    // A folder in the way is never swept aside: that is the user's call.
+    if dst.is_dir() {
+        bail!("a folder with this name is in the way at {}", dst.display());
+    }
+    let src_md = fs::metadata(src)?;
+    let size = src_md.len();
+    let read_only = src_md.permissions().readonly();
+    // Everything below removes the temp file on failure, so a half copy
+    // never survives and the destination is untouched until the very end.
+    let fail = |e: anyhow::Error| {
+        let _ = remove_file_force(&tmp);
+        Err(e)
+    };
     if let Err(e) = raw_copy(src, &tmp, size >= opts.unbuffered_over, cancel, pause, &mut on_progress) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
+        return fail(e);
+    }
+    // Windows copies the read-only attribute along; clear it on the temp
+    // file so the timestamp, flush and rename below work, and put it back
+    // on the finished file.
+    if read_only {
+        if let Err(e) = set_readonly(&tmp, false) {
+            return fail(e.into());
+        }
+    }
+    // Guard 1: every byte arrived.
+    match fs::metadata(&tmp) {
+        Ok(md) if md.len() == size => {}
+        Ok(md) => return fail(anyhow!("size mismatch after copy: {} of {} bytes arrived", md.len(), size)),
+        Err(e) => return fail(e.into()),
+    }
+    // Guard 2: the bytes are on the disk, not only in the write cache, before
+    // the old file is moved away (matters for drives that get unplugged).
+    if let Err(e) = fs::File::options().write(true).open(&tmp).and_then(|f| f.sync_all()) {
+        return fail(anyhow!("could not flush the copy to disk: {e}"));
     }
     if let Err(e) = set_mtime(&tmp, mtime) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e.into());
+        return fail(e.into());
     }
-    // Verify before anything at the destination is touched.
+    // Guard 3: the content matches, checked before anything at the
+    // destination is touched.
     let hash = if opts.verify {
-        let dst_hash = hash_path(&tmp)?;
+        let dst_hash = match hash_path_cancellable(&tmp, cancel, pause) {
+            Ok(h) => h,
+            Err(e) => return fail(e),
+        };
         let src_hash = match &opts.known_src_hash {
             Some(h) => h.clone(),
-            None => hash_path(src)?,
+            None => match hash_path_cancellable(src, cancel, pause) {
+                Ok(h) => h,
+                Err(e) => return fail(e),
+            },
         };
         if src_hash != dst_hash {
-            let _ = fs::remove_file(&tmp);
-            bail!("checksum mismatch after copy (the bad copy was removed)");
+            return fail(anyhow!("checksum mismatch after copy (the bad copy was removed, the destination is untouched)"));
         }
         Some(dst_hash)
     } else {
@@ -221,28 +338,71 @@ pub fn copy_file(
     let mut replaced = false;
     if dst.exists() {
         let moved = match &opts.on_existing {
-            OnExisting::Remove => fs::remove_file(dst),
+            OnExisting::Remove => remove_file_force(dst).map_err(anyhow::Error::from),
             OnExisting::Trash { root, stamp } => match dst.strip_prefix(root) {
-                Ok(rel) => move_to_trash(root, &rel.to_string_lossy().replace('\\', "/"), stamp),
-                Err(_) => fs::remove_file(dst),
+                Ok(rel) => move_to_trash(root, &rel.to_string_lossy().replace('\\', "/"), stamp).map_err(anyhow::Error::from),
+                // Never fall back to deleting: refuse instead.
+                Err(_) => Err(anyhow!("{} is not under the trash root {}; refusing to replace it", dst.display(), root.display())),
             },
         };
         if let Err(e) = moved {
-            let _ = fs::remove_file(&tmp);
-            return Err(anyhow!("could not move the existing file out of the way: {e}"));
+            return fail(anyhow!("could not move the existing file out of the way: {e}"));
         }
         replaced = true;
     }
     if let Err(e) = fs::rename(&tmp, dst) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e.into());
+        return fail(e.into());
+    }
+    if read_only {
+        let _ = set_readonly(dst, true);
     }
     Ok(Copied { hash, replaced })
 }
 
+fn set_readonly(path: &Path, on: bool) -> std::io::Result<()> {
+    let mut p = fs::metadata(path)?.permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    p.set_readonly(on);
+    fs::set_permissions(path, p)
+}
+
+/// Set the modified time through an attributes-only handle, which works on
+/// read-only files too.
+#[cfg(windows)]
+fn set_mtime(path: &Path, mtime: i64) -> std::io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+    let modified = std::time::UNIX_EPOCH + Duration::from_secs(mtime.max(0) as u64);
+    fs::File::options().access_mode(FILE_WRITE_ATTRIBUTES).open(path)?.set_modified(modified)
+}
+
+#[cfg(not(windows))]
 fn set_mtime(path: &Path, mtime: i64) -> std::io::Result<()> {
     let modified = std::time::UNIX_EPOCH + Duration::from_secs(mtime.max(0) as u64);
     fs::File::options().write(true).open(path)?.set_modified(modified)
+}
+
+/// BLAKE3 of a whole file, read in chunks so Stop and Pause work during the
+/// verification of a large file.
+pub fn hash_path_cancellable(path: &Path, cancel: &AtomicBool, pause: &AtomicBool) -> Result<String> {
+    use std::io::Read;
+    let mut f = fs::File::open(path)?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; 8 << 20];
+    loop {
+        while pause.load(Ordering::Relaxed) && !cancel.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Cancelled.into());
+        }
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update_rayon(&buf[..n]);
+    }
+    Ok(hasher.finalize().to_hex().to_string())
 }
 
 /// BLAKE3 of a whole file, memory-mapped and hashed on several threads
@@ -493,6 +653,57 @@ mod tests {
         assert!(err.to_string().contains("checksum mismatch"), "{err}");
         assert_eq!(fs::read(&dst).unwrap(), b"hello vault");
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn read_only_source_copies_and_nothing_in_the_trash_is_overwritten() {
+        let dir = tmp_dir("readonly");
+        let root = dir.join("vault");
+        let src = dir.join("ro.txt");
+        fs::write(&src, b"read only content").unwrap();
+        let mut p = fs::metadata(&src).unwrap().permissions();
+        p.set_readonly(true);
+        fs::set_permissions(&src, p).unwrap();
+        let dst = root.join("Documents").join("ro.txt");
+        let (cancel, pause) = flags();
+        let opts = CopyOptions { on_existing: OnExisting::Trash { root: root.clone(), stamp: "s1".into() }, ..Default::default() };
+        let out = copy_file(&src, &dst, 1_600_000_000, &opts, &cancel, &pause, |_| {}).unwrap();
+        assert!(!out.replaced);
+        assert_eq!(fs::read(&dst).unwrap(), b"read only content");
+        assert!(fs::metadata(&dst).unwrap().permissions().readonly(), "the read-only flag travels with the file");
+        assert_eq!(mtime_secs(&fs::metadata(&dst).unwrap()), 1_600_000_000);
+
+        // Replacing it twice in the same batch keeps both old versions.
+        let src2 = dir.join("v2.txt");
+        fs::write(&src2, b"version two").unwrap();
+        copy_file(&src2, &dst, 1_600_000_100, &opts, &cancel, &pause, |_| {}).unwrap();
+        let src3 = dir.join("v3.txt");
+        fs::write(&src3, b"version three").unwrap();
+        copy_file(&src3, &dst, 1_600_000_200, &opts, &cancel, &pause, |_| {}).unwrap();
+        let trash = root.join(TRASH_DIR).join("s1").join("Documents");
+        assert_eq!(fs::read(trash.join("ro.txt")).unwrap(), b"read only content");
+        assert_eq!(fs::read(trash.join("ro (2).txt")).unwrap(), b"version two");
+        assert_eq!(fs::read(&dst).unwrap(), b"version three");
+
+        // A folder in the way is refused, not swept into the trash.
+        let dir_in_way = root.join("Documents").join("folder.txt");
+        fs::create_dir_all(&dir_in_way).unwrap();
+        let err = copy_file(&src3, &dir_in_way, 0, &opts, &cancel, &pause, |_| {}).unwrap_err();
+        assert!(err.to_string().contains("folder"), "{err}");
+        assert!(dir_in_way.is_dir());
+
+        // A destination outside the trash root is refused rather than deleted.
+        let outside = dir.join("elsewhere").join("x.txt");
+        fs::create_dir_all(outside.parent().unwrap()).unwrap();
+        fs::write(&outside, b"keep me").unwrap();
+        let err = copy_file(&src3, &outside, 0, &opts, &cancel, &pause, |_| {}).unwrap_err();
+        assert!(err.to_string().contains("refusing"), "{err}");
+        assert_eq!(fs::read(&outside).unwrap(), b"keep me");
+
+        // The read-only original can still be removed by a move.
+        remove_file_force(&src).unwrap();
+        assert!(!src.exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

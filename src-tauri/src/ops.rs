@@ -99,6 +99,11 @@ pub fn start_scan(app: &AppHandle, loc: Location, deep: bool) -> Result<String, 
     if !loc.online {
         return Err(format!("'{}' is offline. Plug it in and try again.", loc.name));
     }
+    // A scan during an apply would prune the rows the apply just wrote and
+    // have the planner propose the same copies again.
+    if is_running(app, &format!("apply:{}", loc.id)) {
+        return Err(format!("'{}' is receiving changes right now; the scan can run when that is done.", loc.name));
+    }
     let key = format!("scan:{}", loc.id);
     let cancel = register(app, &key)?.cancel;
     let app2 = app.clone();
@@ -115,6 +120,9 @@ pub fn start_scan(app: &AppHandle, loc: Location, deep: bool) -> Result<String, 
 pub fn start_apply(app: &AppHandle, vault: Location) -> Result<String, String> {
     if !vault.online {
         return Err(format!("'{}' is offline. Plug it in and try again.", vault.name));
+    }
+    if is_running(app, &format!("scan:{}", vault.id)) {
+        return Err(format!("'{}' is being scanned; apply the changes when the scan is done.", vault.name));
     }
     let key = format!("apply:{}", vault.id);
     let flags = register(app, &key)?;
@@ -191,6 +199,13 @@ pub fn start_disconnect(app: &AppHandle, loc: Location) -> Result<String, String
 pub fn on_attached(app: &AppHandle, loc: &Location) -> Option<LayoutReport> {
     let root = std::path::Path::new(&loc.root_path);
     crate::locations::refresh_marker(root, loc);
+    // A location registered without a marker that now has one is identified
+    // by the marker from here on.
+    if !loc.has_marker && crate::locations::read_marker(root).as_deref() == Some(loc.id.as_str()) {
+        if let Some(c) = app.try_state::<AppState>().and_then(|s| s.db.conn().ok()) {
+            let _ = db::set_has_marker(&c, &loc.id, true);
+        }
+    }
     // Leftovers of a copy cut short (drive pulled, power lost).
     let leftovers = crate::trash::clean_temp(root);
     if leftovers > 0 {

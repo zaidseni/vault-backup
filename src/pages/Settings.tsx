@@ -16,8 +16,11 @@ export default function Settings({ store }: { store: Store }) {
   const [health, setHealth] = useState<string | null>(null);
 
   useEffect(() => {
+    // Once on mount: `store` is a new object every render of the app, so
+    // depending on it would refetch (and overwrite a save) on every event.
     api.getSettings().then(setSettings).catch((e) => store.toast(errorText(e), "error"));
-  }, [store]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const save = async (next: SettingsData) => {
     setSettings(next);

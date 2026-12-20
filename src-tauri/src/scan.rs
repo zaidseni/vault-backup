@@ -206,11 +206,14 @@ pub fn mtime_secs(md: &Metadata) -> i64 {
 }
 
 /// Visit every regular file under `root` that is not excluded. The callback
-/// returns `Ok(false)` to stop early. Unreadable entries are skipped.
-pub fn walk_files<F>(root: &Path, ex: &Excluder, cancel: &AtomicBool, mut f: F) -> Result<()>
+/// returns `Ok(false)` to stop early. Unreadable entries are skipped and
+/// counted: the count comes back so callers know the walk was not complete
+/// and never treat the missing files as deleted.
+pub fn walk_files<F>(root: &Path, ex: &Excluder, cancel: &AtomicBool, mut f: F) -> Result<usize>
 where
     F: FnMut(Walked) -> Result<bool>,
 {
+    let mut skipped = 0usize;
     let iter = WalkDir::new(root)
         .follow_links(false)
         .into_iter()
@@ -231,12 +234,18 @@ where
             Err(e) if e.depth() == 0 => {
                 anyhow::bail!("cannot read {}: {}", root.display(), e.io_error().map(|io| io.to_string()).unwrap_or_else(|| e.to_string()))
             }
-            Err(_) => continue,
+            Err(_) => {
+                skipped += 1;
+                continue;
+            }
         };
         if !entry.file_type().is_file() {
             continue;
         }
-        let Ok(md) = entry.metadata() else { continue };
+        let Ok(md) = entry.metadata() else {
+            skipped += 1;
+            continue;
+        };
         let walked = Walked {
             rel: rel_of(root, entry.path()),
             size: md.len() as i64,
@@ -247,7 +256,7 @@ where
             break;
         }
     }
-    Ok(())
+    Ok(skipped)
 }
 
 pub fn hash_file(path: &Path) -> Result<String> {
@@ -322,7 +331,15 @@ fn scan_inner(
         if deep {
             hash = match db::get_file(&conn, &loc.id, &w.rel)? {
                 Some((size, mtime, Some(h))) if size == w.size && mtime == w.mtime => Some(h),
-                _ => hash_file(&w.path).ok(),
+                _ => {
+                    // Hashing a large file takes a while: do not hold the
+                    // catalog's write lock meanwhile.
+                    conn.execute_batch("COMMIT")?;
+                    let h = hash_file(&w.path).ok();
+                    conn.execute_batch("BEGIN")?;
+                    in_batch = 0;
+                    h
+                }
             };
         }
         db::upsert_file(&conn, &loc.id, &w.rel, w.size, w.mtime, hash.as_deref(), &seen)?;
@@ -341,7 +358,7 @@ fn scan_inner(
         Ok(true)
     });
     match walk {
-        Ok(()) => {
+        Ok(skipped) => {
             conn.execute_batch("COMMIT")?;
             // A drive that stops answering mid-scan looks like a drive that
             // lost its files. Never throw the old record away on that basis.
@@ -351,6 +368,19 @@ fn scan_inner(
                 let msg = format!(
                     "{}: found {} files but the record had {}. The old record was kept; check the drive and scan again.",
                     loc.name, prog.files, previous_count
+                );
+                db::finish_scan(&conn, scan_id, "incomplete", prog.files, prog.bytes, Some(&msg))?;
+                anyhow::bail!(msg);
+            }
+            // Folders that could not be read: what was found is kept, but
+            // nothing is forgotten on the strength of an incomplete walk.
+            if skipped > 0 {
+                let msg = format!(
+                    "{}: {} folder{} or file{} could not be read, so the scan is incomplete. New files were recorded; nothing was removed from the record.",
+                    loc.name,
+                    skipped,
+                    if skipped == 1 { "" } else { "s" },
+                    if skipped == 1 { "" } else { "s" }
                 );
                 db::finish_scan(&conn, scan_id, "incomplete", prog.files, prog.bytes, Some(&msg))?;
                 anyhow::bail!(msg);

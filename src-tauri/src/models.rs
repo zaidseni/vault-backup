@@ -13,6 +13,10 @@ pub struct DiskInfo {
 
 /// A registered backup location: a vault drive, a source device or a synced
 /// cloud folder (for example a OneDrive / SharePoint library).
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Location {
     pub id: String,
@@ -24,6 +28,11 @@ pub struct Location {
     /// records so its files can be moved to another vault.
     #[serde(default)]
     pub retired_vault: bool,
+    /// The root carries this app's marker file. Without one the bare path
+    /// is trusted (read-only media, network shares); with one, only the
+    /// marker identifies the drive.
+    #[serde(default = "default_true")]
+    pub has_marker: bool,
     pub volume_label: Option<String>,
     pub total_bytes: Option<i64>,
     pub free_bytes: Option<i64>,

@@ -111,13 +111,14 @@ pub fn add_location(
     }
     let id = uuid::Uuid::new_v4().to_string();
     // A read-only device cannot take a marker; it is then tracked by path.
-    let _ = locations::write_marker(&root, &id, &name, &kind);
+    let has_marker = locations::write_marker(&root, &id, &name, &kind).is_ok();
     let mut loc = Location {
         id,
         name,
         kind,
         root_path: root.to_string_lossy().to_string(),
         created_at: db::now(),
+        has_marker,
         ..Default::default()
     };
     locations::resolve(&mut loc, &locations::list_disks());
@@ -297,7 +298,7 @@ pub async fn retry_elevated(app: AppHandle, items: Vec<CopyItem>, is_move: bool,
 #[tauri::command]
 pub fn drive_info(state: State<AppState>, drive: String) -> CmdResult<DriveToolsInfo> {
     let conn = state.db.conn().map_err(err)?;
-    crate::drives::info(&conn, &drive).map_err(err)
+    crate::drives::info(Some(&conn), &drive).map_err(err)
 }
 
 /// Run a drive tool as administrator after the guards; `typed` confirms a format.
@@ -444,7 +445,10 @@ pub fn reset_catalog(app: AppHandle, state: State<AppState>) -> CmdResult<String
 
 #[tauri::command]
 pub fn catalog_health(state: State<AppState>) -> CmdResult<String> {
-    state.db.health().map(|_| "ok".to_string())
+    state.db.health().map(|_| "ok".to_string()).map_err(|h| match h {
+        db::Health::Corrupt(d) => format!("damaged: {d}"),
+        db::Health::Unavailable(d) => format!("could not be checked: {d}"),
+    })
 }
 
 // --------------------------------------------------------------------- plan

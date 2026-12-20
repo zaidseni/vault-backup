@@ -66,6 +66,35 @@ struct Tagged {
     mtime: i64,
 }
 
+/// Before a `delete` or `release` is carried out, make sure the copy that
+/// justifies it is really there. The planner records that copy's drive in
+/// `source_location_id` and its path in `source_rel`.
+fn check_keeper(a: &Action, locs: &[Location]) -> Result<()> {
+    if a.source_location_id.is_empty() {
+        anyhow::bail!("this erase was planned by an older version and names no copy to check; rebuild the plan (scan a drive) and approve it again");
+    }
+    let Some(keeper) = locs.iter().find(|l| l.id == a.source_location_id) else {
+        anyhow::bail!("the drive that holds the other copy is no longer registered; nothing erased");
+    };
+    if keeper.online {
+        let path = Path::new(&keeper.root_path).join(&a.source_rel);
+        match fs::metadata(&path) {
+            Ok(md) if md.is_file() => {
+                // An "identical" erase must still see an identical size.
+                if a.reason.starts_with("Identical copy") && md.len() as i64 != a.size {
+                    anyhow::bail!("the copy on {} has changed since this was planned ({} bytes now, {} then); nothing erased", keeper.name, md.len(), a.size);
+                }
+                Ok(())
+            }
+            _ => anyhow::bail!("the copy on {} that justified this erase is not there ({}); nothing erased", keeper.name, a.source_rel),
+        }
+    } else if crate::plan::record_is_fresh(keeper) {
+        Ok(())
+    } else {
+        anyhow::bail!("{} has not been seen for more than {} days; connect it so the copy can be checked before anything is erased", keeper.name, crate::plan::FRESH_DAYS)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_inner(
     db: &Db,
@@ -93,6 +122,7 @@ fn apply_inner(
 
     // Pass 1: erasures and releases now; copies are checked and queued.
     let mut tasks: Vec<CopyTask<Tagged>> = Vec::new();
+    let mut planner_batch_marked = false;
     for a in actions {
         if cancel.load(Ordering::Relaxed) {
             break;
@@ -100,6 +130,14 @@ fn apply_inner(
         prog.current = a.target_rel.clone();
         let outcome: Result<Option<&'static str>> = match a.kind.as_str() {
             "delete" | "release" => (|| {
+                // Guard: an erase is only as good as the copy it relies on.
+                // Re-check that copy on disk when its drive is here; when it
+                // is away, its record must be recent.
+                check_keeper(&a, &locs)?;
+                if !planner_batch_marked {
+                    crate::trash::mark_planner_batch(root, &stamp);
+                    planner_batch_marked = true;
+                }
                 move_to_trash(root, &a.target_rel, &stamp)?;
                 db::delete_file(&conn, &vault.id, &a.target_rel)?;
                 prog.deleted += 1;
@@ -157,7 +195,11 @@ fn apply_inner(
         }
     }
 
-    // Pass 2: the copies, through the engine.
+    // Pass 2: the copies, through the engine. The whole batch must fit first.
+    if !cancel.load(Ordering::Relaxed) {
+        let needed: u64 = tasks.iter().map(|t| t.size.max(0) as u64).sum();
+        engine::check_free_space(root, needed)?;
+    }
     let base_bytes = prog.bytes_done;
     let moved = AtomicI64::new(0);
     let mut db_error: Option<anyhow::Error> = None;
@@ -261,15 +303,28 @@ mod tests {
         fs::write(phone.join("Pictures/new.jpg"), b"new photo").unwrap();
         fs::write(vault.join("Pictures/dup.jpg"), b"dup").unwrap();
         fs::write(phone.join("Documents.txt"), b"x").unwrap();
+        // A second vault holds the copy that justifies the erase; for
+        // "gone.jpg" it does not, and that erase must be refused.
+        let keeper = dir.join("keeper");
+        fs::create_dir_all(keeper.join("Pictures")).unwrap();
+        fs::write(keeper.join("Pictures/dup.jpg"), b"dup").unwrap();
+        fs::write(vault.join("Pictures/gone.jpg"), b"only copy").unwrap();
         db::insert_location(&c, &mk("vault", "vault", &vault)).unwrap();
+        db::insert_location(&c, &mk("keeper", "vault", &keeper)).unwrap();
         db::insert_location(&c, &mk("phone", "device", &phone)).unwrap();
         db::insert_location(&c, &mk("usb", "device", &dir.join("missing"))).unwrap();
         db::upsert_file(&c, "vault", "Pictures/dup.jpg", 3, 1, None, "s").unwrap();
+        db::upsert_file(&c, "vault", "Pictures/gone.jpg", 9, 1, None, "s").unwrap();
+        let mut dup = act("delete", "vault", "Pictures/dup.jpg", "keeper", 3);
+        dup.reason = "Identical copy also on KEEPER".into();
+        let mut gone = act("delete", "vault", "Pictures/gone.jpg", "keeper", 9);
+        gone.reason = "Identical copy also on KEEPER".into();
         db::replace_pending_actions(
             &c,
             &[
                 act("copy", "vault", "Pictures/new.jpg", "phone", 9),
-                act("delete", "vault", "Pictures/dup.jpg", "", 3),
+                dup,
+                gone,
                 act("copy", "vault", "Videos/far.mp4", "usb", 100),
             ],
         )
@@ -284,10 +339,20 @@ mod tests {
         assert_eq!(fs::read(vault.join("Pictures/new.jpg")).unwrap(), b"new photo");
         assert!(!vault.join("Pictures/dup.jpg").exists());
         assert!(vault.join(crate::locations::TRASH_DIR).is_dir(), "deleted file went to the trash");
+        assert!(vault.join("Pictures/gone.jpg").exists(), "no copy on the keeper: nothing erased");
         let actions = db::list_actions(&c, None, Some("vault"), 10).unwrap();
         let status = |rel: &str| actions.iter().find(|a| a.target_rel == rel).unwrap().clone();
         assert_eq!(status("Pictures/new.jpg").status, "done");
         assert_eq!(status("Pictures/dup.jpg").status, "done");
+        let refused = status("Pictures/gone.jpg");
+        assert_eq!(refused.status, "failed");
+        assert!(refused.note.as_deref().unwrap_or("").contains("not there"), "{:?}", refused.note);
+        // The batch the planner made is never auto-purged.
+        let batches = crate::trash::list(&vault).unwrap();
+        assert!(!batches.is_empty());
+        let r = crate::trash::purge_older_than(&vault, 0).unwrap();
+        assert_eq!(r.purged, 0, "planner batches survive the retention purge");
+        assert!(!vault.join("Pictures/dup.jpg").exists());
         let far = status("Videos/far.mp4");
         assert_eq!(far.status, "approved", "offline source keeps the approval");
         assert!(far.note.as_deref().unwrap_or("").contains("waiting for USB"));
@@ -296,7 +361,7 @@ mod tests {
         assert!(hits[0].hash.is_some());
         let sessions = db::list_sessions(&c, 5).unwrap();
         assert_eq!(sessions.len(), 1);
-        assert_eq!((sessions[0].copied, sessions[0].erased, sessions[0].waiting, sessions[0].status.as_str()), (1, 1, 1, "done"));
+        assert_eq!((sessions[0].copied, sessions[0].erased, sessions[0].waiting, sessions[0].failed), (1, 1, 1, 1));
 
         // A conflict approved by hand replaces the newer vault copy, which goes to the trash.
         fs::write(vault.join("Pictures/new.jpg"), b"edited on the vault").unwrap();
@@ -322,7 +387,10 @@ mod tests {
         fs::write(stage.join("Music/s.mp3"), b"song").unwrap();
         db::insert_location(&c, &mk("stage", "staging", &stage)).unwrap();
         db::upsert_file(&c, "stage", "Music/s.mp3", 4, 1, None, "s").unwrap();
-        db::replace_pending_actions(&c, &[NewAction { kind: "release".into(), target_location_id: "stage".into(), target_rel: "Music/s.mp3".into(), source_location_id: String::new(), source_rel: String::new(), size: 4, reason: String::new() }]).unwrap();
+        // The vault copy the release relies on is really there.
+        fs::create_dir_all(vault.join("Music")).unwrap();
+        fs::write(vault.join("Music/s.mp3"), b"song").unwrap();
+        db::replace_pending_actions(&c, &[NewAction { kind: "release".into(), target_location_id: "stage".into(), target_rel: "Music/s.mp3".into(), source_location_id: "vault".into(), source_rel: "Music/s.mp3".into(), size: 4, reason: String::new() }]).unwrap();
         let ids: Vec<i64> = db::list_actions(&c, Some("pending"), None, 10).unwrap().iter().map(|a| a.id).collect();
         db::set_actions_status(&c, &ids, "approved").unwrap();
         let mut s = mk("stage", "staging", &stage);

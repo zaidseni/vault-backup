@@ -28,6 +28,10 @@ export default function Files({ store }: { store: Store }) {
   const [busy, setBusy] = useState(false);
   const panesRef = useRef(panes);
   panesRef.current = panes;
+  // Read through refs from the drag-drop listener, which is registered once.
+  const policyRef = useRef(policy);
+  policyRef.current = policy;
+  const leftPaneRef = useRef<HTMLElement | null>(null);
 
   const load = useCallback(async (side: Side, path: string, keepSelection = false) => {
     try {
@@ -53,14 +57,22 @@ export default function Files({ store }: { store: Store }) {
   // Files dropped from Explorer land in the pane under the cursor.
   useEffect(() => {
     let unlisten: (() => void) | null = null;
+    let disposed = false;
+    // The position arrives in physical pixels; the panes are laid out in
+    // CSS pixels, so scale it and test against the left pane's real edge.
+    const sideAt = (physicalX: number): Side => {
+      const x = physicalX / (window.devicePixelRatio || 1);
+      const left = leftPaneRef.current?.getBoundingClientRect();
+      return left && x <= left.right ? "left" : "right";
+    };
     void getCurrentWebview().onDragDropEvent((event) => {
       const payload = event.payload;
       if (payload.type === "over" || payload.type === "enter") {
-        setDropSide(payload.position.x < window.innerWidth / 2 ? "left" : "right");
+        setDropSide(sideAt(payload.position.x));
       } else if (payload.type === "leave") {
         setDropSide(null);
       } else if (payload.type === "drop") {
-        const side: Side = payload.position.x < window.innerWidth / 2 ? "left" : "right";
+        const side = sideAt(payload.position.x);
         setDropSide(null);
         const dest = panesRef.current[side].path;
         if (!dest) {
@@ -69,8 +81,10 @@ export default function Files({ store }: { store: Store }) {
         }
         void transfer(payload.paths, dest, false);
       }
-    }).then((u) => { unlisten = u; });
-    return () => { if (unlisten) unlisten(); };
+    }).then((u) => {
+      if (disposed) u(); else unlisten = u;
+    });
+    return () => { disposed = true; if (unlisten) unlisten(); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -78,7 +92,7 @@ export default function Files({ store }: { store: Store }) {
     if (sources.length === 0) return;
     setBusy(true);
     try {
-      await api.startTransfer(sources, dest, isMove, policy || undefined);
+      await api.startTransfer(sources, dest, isMove, policyRef.current || undefined);
       store.toast(`${isMove ? "Moving" : "Copying"} ${formatCount(sources.length)} item${sources.length === 1 ? "" : "s"}…`);
     } catch (e) {
       store.toast(errorText(e), "error");
@@ -220,7 +234,7 @@ export default function Files({ store }: { store: Store }) {
           const selBytes = sel.reduce((a, e) => a + (e.is_dir ? 0 : e.size), 0);
           const atRoot = !pane.path;
           return (
-            <section key={side} className={`pane ${active === side ? "pane-active" : ""} ${dropSide === side ? "pane-drop" : ""}`} onMouseDown={() => setActive(side)}
+            <section key={side} ref={side === "left" ? leftPaneRef : undefined} className={`pane ${active === side ? "pane-active" : ""} ${dropSide === side ? "pane-drop" : ""}`} onMouseDown={() => setActive(side)}
               onDragOver={(ev) => { ev.preventDefault(); setDropSide(side); }} onDragLeave={() => setDropSide(null)} onDrop={(ev) => onDrop(side, ev)}>
               <div className="pane-head">
                 <button className="btn btn-sm" title="Up one level" disabled={atRoot} onClick={() => load(side, pane.listing?.parent ?? "")}>↑</button>

@@ -92,8 +92,11 @@ pub fn resolve(loc: &mut Location, disks: &[DiskInfo]) -> bool {
     let mut changed = false;
     let mut online = match read_marker(&root) {
         Some(id) => id == loc.id,
-        // No marker (read-only media, network share): trust the path itself.
-        None => root.is_dir(),
+        // No marker: trust the bare path only for a location that was
+        // registered without one (read-only media, network share). A vault
+        // registered with a marker is never confused with a stranger's drive
+        // that happens to get its letter.
+        None => !loc.has_marker && root.is_dir(),
     };
     if !online {
         if let Some(rel) = strip_mount(&root, disks) {

@@ -81,7 +81,9 @@ fn run(app: AppHandle) -> Result<()> {
         // a quick_check over a large catalog is not free.
         if ticks > 0 && ticks % 3600 == 0 && !corruption_reported {
             let state = app.state::<AppState>();
-            if let Err(detail) = state.db.health() {
+            // Only real corruption is reported: a busy catalog must never
+            // lead the user to reset a sound one.
+            if let Err(db::Health::Corrupt(detail)) = state.db.health() {
                 corruption_reported = true;
                 let _ = app.emit(
                     "drive-event",
@@ -114,8 +116,15 @@ fn run(app: AppHandle) -> Result<()> {
         let disks = locations::list_disks();
         let mounts: HashSet<String> = disks.iter().map(|d| d.mount_point.clone()).collect();
         let state = app.state::<AppState>();
-        let conn = state.db.conn()?;
-        let mut locs = db::list_locations(&conn)?;
+        // A busy catalog must not end drive detection for the session.
+        let (conn, mut locs) = match state.db.conn().and_then(|c| db::list_locations(&c).map(|l| (c, l))) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("watcher: catalog busy, retrying: {e}");
+                std::thread::sleep(POLL);
+                continue;
+            }
+        };
         for l in locs.iter_mut() {
             if locations::resolve(l, &disks) {
                 let _ = db::update_location_meta(&conn, l);
@@ -204,10 +213,10 @@ fn run(app: AppHandle) -> Result<()> {
             for id in &due {
                 dirty.remove(id);
             }
-            continue_after_pause(&mut dirty);
         }
         for id in due {
-            if ops::is_running(&app, &format!("scan:{id}")) {
+            // Already scanning, or receiving changes: look again later.
+            if ops::is_running(&app, &format!("scan:{id}")) || ops::is_running(&app, &format!("apply:{id}")) {
                 continue;
             }
             dirty.remove(&id);
@@ -269,7 +278,3 @@ fn check_schedule(app: &AppHandle) -> Result<()> {
     }
     Ok(())
 }
-
-/// Automatic rescans are off: the dirty marks are dropped, the folders are
-/// picked up by the next manual scan.
-fn continue_after_pause(_dirty: &mut HashMap<String, Instant>) {}

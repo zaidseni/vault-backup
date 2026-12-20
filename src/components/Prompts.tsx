@@ -20,7 +20,9 @@ type DistributiveOmit<T, K extends keyof never> = T extends unknown ? Omit<T, K>
 export type PromptInput = DistributiveOmit<Prompt, "id">;
 
 export default function Prompts({ prompts, dismiss, store }: { prompts: Prompt[]; dismiss: (id: number) => void; store: Store }) {
-  const current = prompts[0];
+  // A question an operation is waiting on (a conflict, files Windows
+  // refused) goes first: a copy must not sit behind a reminder.
+  const current = prompts.find((p) => p.kind === "conflict" || p.kind === "denied") ?? prompts[0];
   if (!current) return null;
   return (
     <div className="modal-backdrop">

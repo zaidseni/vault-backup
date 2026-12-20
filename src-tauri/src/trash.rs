@@ -14,6 +14,19 @@ use walkdir::WalkDir;
 /// How deep below the root a mirror job's trash folder is looked for.
 const MAX_DEPTH: usize = 4;
 
+/// Written into a trash batch that holds files the planner erased (vault
+/// duplicates, released staged copies). Such a batch is never purged by the
+/// retention setting.
+pub const PLANNER_MARKER: &str = ".vault-backup-planner";
+
+/// Mark a trash batch as made by the planner (see `PLANNER_MARKER`).
+pub fn mark_planner_batch(root: &Path, stamp: &str) {
+    let dir = root.join(TRASH_DIR).join(stamp);
+    if fs::create_dir_all(&dir).is_ok() {
+        let _ = fs::write(dir.join(PLANNER_MARKER), b"erased by the planner; purge by hand only\n");
+    }
+}
+
 fn is_safe_segment(s: &str) -> bool {
     !s.is_empty() && Path::new(s).components().all(|c| matches!(c, Component::Normal(_)))
 }
@@ -133,6 +146,11 @@ pub fn purge_older_than(root: &Path, days: u32) -> Result<TrashReport> {
     let mut report = TrashReport::default();
     for b in list(root)? {
         let Ok(when) = chrono::NaiveDateTime::parse_from_str(&b.stamp, "%Y-%m-%d_%H-%M-%S") else { continue };
+        // Batches made by the planner's own erasures are the last copy of
+        // what they hold: only the user purges those, by hand.
+        if batch_dir(root, &b.base, &b.stamp).map(|d| d.join(PLANNER_MARKER).exists()).unwrap_or(true) {
+            continue;
+        }
         if when < cutoff.naive_local() {
             let r = purge(root, Some(&b.base), Some(&b.stamp))?;
             report.purged += r.purged;

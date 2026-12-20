@@ -54,7 +54,7 @@ fn system_letter() -> Option<char> {
 
 /// Facts about a drive the tools panel shows: file system, label and what
 /// is allowed.
-pub fn info(conn: &rusqlite::Connection, drive: &str) -> Result<DriveToolsInfo> {
+pub fn info(conn: Option<&rusqlite::Connection>, drive: &str) -> Result<DriveToolsInfo> {
     let l = letter(drive)?;
     let root = format!("{l}:\\");
     let (fs, label) = volume_facts(&root);
@@ -68,7 +68,11 @@ pub fn info(conn: &rusqlite::Connection, drive: &str) -> Result<DriveToolsInfo> 
             blockers.push("Vault Backup is running from this drive".to_string());
         }
     }
-    for loc in db::list_locations(conn)? {
+    let registered = match conn {
+        Some(c) => db::list_locations(c)?,
+        None => Vec::new(),
+    };
+    for loc in registered {
         let kind = loc.kind.as_str();
         if loc.root_path.to_uppercase().starts_with(&format!("{l}:")) && matches!(kind, "vault" | "staging" | "cloud" | "device") {
             let role = match kind {
@@ -122,7 +126,7 @@ pub fn volume_facts(_root: &str) -> (String, String) {
 /// Refuse what must never run, before any prompt. `typed` is what the user
 /// typed to confirm a format: the drive's label, or its letter when it has
 /// none.
-pub fn guard(conn: &rusqlite::Connection, op: &DriveOp, typed: Option<&str>) -> Result<DriveToolsInfo> {
+pub fn guard(conn: Option<&rusqlite::Connection>, op: &DriveOp, typed: Option<&str>) -> Result<DriveToolsInfo> {
     let i = info(conn, op.letter())?;
     if !i.blockers.is_empty() {
         bail!("{}", i.blockers.join(". "));
@@ -236,8 +240,8 @@ fn tail(text: &str, n: usize) -> String {
 
 /// Run a drive tool as administrator, after the guards.
 pub fn run_as_admin(conn: &rusqlite::Connection, op: DriveOp, typed: Option<&str>) -> Result<String> {
-    guard(conn, &op, typed)?;
-    let r = crate::worker::run_elevated(&crate::worker::WorkerJob::Drive { op: op.clone() })?;
+    guard(Some(conn), &op, typed)?;
+    let r = crate::worker::run_elevated(&crate::worker::WorkerJob::Drive { op: op.clone(), typed: typed.map(str::to_string) })?;
     if r.ok {
         Ok(r.message)
     } else {
@@ -263,14 +267,17 @@ mod tests {
         let c = db.conn().unwrap();
         // The Windows drive is always refused.
         if let Some(sys) = system_letter() {
-            let e = guard(&c, &DriveOp::Label { letter: sys.to_string(), label: "x".into() }, None).unwrap_err().to_string();
+            let e = guard(Some(&c), &DriveOp::Label { letter: sys.to_string(), label: "x".into() }, None).unwrap_err().to_string();
+            assert!(e.contains("Windows drive"), "{e}");
+            // The worker re-checks without a catalog too.
+            let e = guard(None, &DriveOp::Format { letter: sys.to_string(), fs: "ntfs".into(), label: "x".into(), quick: true }, Some("C")).unwrap_err().to_string();
             assert!(e.contains("Windows drive"), "{e}");
         }
         // A format needs the typed name (Q: does not exist here, so its
         // "name" is the letter).
-        let e = guard(&c, &op, Some("wrong")).unwrap_err().to_string();
+        let e = guard(Some(&c), &op, Some("wrong")).unwrap_err().to_string();
         assert!(e.contains("Type the drive's name"), "{e}");
-        let e = guard(&c, &DriveOp::Format { letter: "Q".into(), fs: "hfs".into(), label: "x".into(), quick: true }, Some("Q")).unwrap_err().to_string();
+        let e = guard(Some(&c), &DriveOp::Format { letter: "Q".into(), fs: "hfs".into(), label: "x".into(), quick: true }, Some("Q")).unwrap_err().to_string();
         assert!(e.contains("NTFS, exFAT or FAT32"), "{e}");
     }
 }

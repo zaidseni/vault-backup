@@ -21,11 +21,14 @@ type Panel = { kind: "compare"; result: CompareResult | null; busy: boolean } | 
 
 export default function Jobs({ store }: { store: Store }) {
   const [editing, setEditing] = useState<JobInput | null>(null);
+  // The exclude box as typed, one pattern per line (the list is derived).
+  const [excludesText, setExcludesText] = useState("");
   const [saving, setSaving] = useState(false);
   const [open, setOpen] = useState<string | null>(null);
   const [panel, setPanel] = useState<Panel>(null);
 
   const startEdit = (job?: Job) => {
+    setExcludesText(job ? job.excludes.join("\n") : "");
     setEditing(
       job
         ? {
@@ -199,8 +202,13 @@ export default function Jobs({ store }: { store: Store }) {
               <span>Exclude (one per line, names or patterns like *.iso or Cache/)</span>
               <textarea
                 rows={3}
-                value={editing.excludes.join("\n")}
-                onChange={(e) => setEditing({ ...editing, excludes: e.target.value.split("\n").map((s) => s.trim()).filter(Boolean) })}
+                value={excludesText}
+                onChange={(e) => {
+                  // Keep the raw text while typing (so Enter works) and
+                  // derive the list from it.
+                  setExcludesText(e.target.value);
+                  setEditing({ ...editing, excludes: e.target.value.split("\n").map((s) => s.trim()).filter(Boolean) });
+                }}
                 placeholder={"node_modules\n*.iso"}
               />
             </label>

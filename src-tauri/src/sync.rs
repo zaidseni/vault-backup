@@ -110,7 +110,7 @@ fn execute(
     // Phase 1: enumerate the source.
     let mut list: Vec<Walked> = Vec::new();
     let mut last_emit = Instant::now();
-    walk_files(&src_root, &ex, cancel, |w| {
+    let src_skipped = walk_files(&src_root, &ex, cancel, |w| {
         prog.files_total += 1;
         prog.bytes_total += w.size;
         list.push(w);
@@ -120,7 +120,25 @@ fn execute(
         }
         Ok(true)
     })?;
+    if src_skipped > 0 && errors.len() < 2000 {
+        errors.push(format!("{src_skipped} item(s) under the source could not be read and were left out"));
+    }
     emit(app, prog);
+
+    // Catalog rows are written in short bursts, never while a copy or a
+    // question to the user is in flight, so scans and the UI keep working.
+    let mut rows: Vec<(String, String, i64, i64, Option<String>)> = Vec::new();
+    let flush = |conn: &rusqlite::Connection, rows: &mut Vec<(String, String, i64, i64, Option<String>)>| -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        conn.execute_batch("BEGIN")?;
+        for (loc_id, rel, size, mtime, hash) in rows.drain(..) {
+            db::upsert_file(conn, &loc_id, &rel, size, mtime, hash.as_deref(), &seen)?;
+        }
+        conn.execute_batch("COMMIT")?;
+        Ok(())
+    };
 
     // Phase 2: decide what happens to every file (fast), then run the copies
     // through the engine, small files in parallel. A file already at the
@@ -140,12 +158,13 @@ fn execute(
     }
     let mut tasks: Vec<CopyTask<Planned>> = Vec::new();
     let total = list.len();
-    conn.execute_batch("BEGIN")?;
     for (i, w) in list.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        src_set.insert(w.rel.clone());
+        // Windows paths are case-insensitive: the mirror pass must not trash
+        // a destination file that differs from its source only in case.
+        src_set.insert(w.rel.to_lowercase());
         let dst_path = dst_root.join(&w.rel);
         let src_rel = join_rel(&job.source_subpath, &w.rel);
         let dst_rel = join_rel(&job.dest_subpath, &w.rel);
@@ -205,8 +224,11 @@ fn execute(
             Resolution::Skip => {
                 prog.skipped += 1;
                 if existing == Existing::Same {
-                    db::upsert_file(&conn, &src.id, &src_rel, w.size, w.mtime, None, &seen)?;
-                    db::upsert_file(&conn, &dst.id, &dst_rel, w.size, w.mtime, None, &seen)?;
+                    rows.push((src.id.clone(), src_rel, w.size, w.mtime, None));
+                    rows.push((dst.id.clone(), dst_rel, w.size, w.mtime, None));
+                    if rows.len() >= 1000 {
+                        flush(&conn, &mut rows)?;
+                    }
                 }
                 prog.files_done += 1;
                 prog.bytes_done += w.size;
@@ -229,24 +251,32 @@ fn execute(
             last_emit = Instant::now();
         }
     }
-    conn.execute_batch("COMMIT")?;
+    flush(&conn, &mut rows)?;
+
+    // Guard: the whole batch must fit before the first byte moves.
+    if !cancel.load(Ordering::Relaxed) {
+        let needed: u64 = tasks.iter().map(|t| t.size.max(0) as u64).sum();
+        engine::check_free_space(&dst_root, needed)?;
+    }
 
     let base_bytes = prog.bytes_done;
     let moved = AtomicI64::new(0);
     let mut db_error: Option<anyhow::Error> = None;
     let mut denied: Vec<CopyItem> = Vec::new();
-    conn.execute_batch("BEGIN")?;
+    let mut last_flush = Instant::now();
     engine::run_copies(tasks, opts, cancel, pause, &moved, |event| {
         if let Some(o) = event {
             prog.current = o.tag.rel.clone();
             match o.result {
                 Ok(c) => {
                     prog.copied += 1;
-                    let hash = c.hash.as_deref();
-                    if let Err(e) = db::upsert_file(&conn, &src.id, &o.tag.src_rel, o.tag.size, o.tag.mtime, hash, &seen)
-                        .and_then(|_| db::upsert_file(&conn, &dst.id, &o.tag.dst_rel, o.tag.size, o.tag.mtime, hash, &seen))
-                    {
-                        db_error.get_or_insert(e);
+                    rows.push((src.id.clone(), o.tag.src_rel, o.tag.size, o.tag.mtime, c.hash.clone()));
+                    rows.push((dst.id.clone(), o.tag.dst_rel, o.tag.size, o.tag.mtime, c.hash));
+                    if rows.len() >= 400 || last_flush.elapsed() > Duration::from_secs(5) {
+                        if let Err(e) = flush(&conn, &mut rows) {
+                            db_error.get_or_insert(e);
+                        }
+                        last_flush = Instant::now();
                     }
                 }
                 Err(e) if e.is::<Cancelled>() => {}
@@ -268,7 +298,7 @@ fn execute(
             last_emit = Instant::now();
         }
     });
-    conn.execute_batch("COMMIT")?;
+    flush(&conn, &mut rows)?;
     if !denied.is_empty() {
         app.denied(&DeniedFiles { op_id: format!("job:{}", job.id), items: denied, is_move: false, verify: opts.verify, trash_root: dst_root.display().to_string() });
     }
@@ -280,16 +310,24 @@ fn execute(
 
     // Phase 3: mirror mode moves files that no longer exist at the source
     // into a dated trash folder on the destination.
-    if job.mode == "mirror" && !cancel.load(Ordering::Relaxed) {
+    if job.mode == "mirror" && src_skipped > 0 && !cancel.load(Ordering::Relaxed) {
+        // An incomplete view of the source must never decide what the
+        // destination loses.
+        errors.push("mirroring skipped: part of the source could not be read, so nothing was moved to the trash".to_string());
+        prog.failed += 1;
+    } else if job.mode == "mirror" && !cancel.load(Ordering::Relaxed) {
         prog.phase = "mirroring".to_string();
         emit(app, prog);
         let mut extras: Vec<Walked> = Vec::new();
-        walk_files(&dst_root, &ex, cancel, |w| {
-            if !src_set.contains(&w.rel) {
+        let dst_skipped = walk_files(&dst_root, &ex, cancel, |w| {
+            if !src_set.contains(&w.rel.to_lowercase()) {
                 extras.push(w);
             }
             Ok(true)
         })?;
+        if dst_skipped > 0 && errors.len() < 2000 {
+            errors.push(format!("{dst_skipped} item(s) under the destination could not be read"));
+        }
         let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
         conn.execute_batch("BEGIN")?;
         for w in extras {

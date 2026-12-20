@@ -406,7 +406,7 @@ export default function Locations({ store }: { store: Store }) {
           )}
         </div>
       )}
-      {editing && editing.kind === "ignored" && !active.some((l) => l.id === editing.id) && (
+      {editing && store.locations.find((l) => l.id === editing.id)?.kind === "ignored" && !active.some((l) => l.id === editing.id) && (
         <div className="modal-backdrop">
           <div className="modal">
             <h3>Give {editing.name} a role</h3>

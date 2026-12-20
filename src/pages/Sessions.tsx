@@ -9,7 +9,9 @@ export default function Sessions({ store }: { store: Store }) {
   const refreshKey = store.plan?.done ?? 0;
   useEffect(() => {
     api.listSessions(200).then(setSessions).catch((e) => { store.toast(errorText(e), "error"); setSessions([]); });
-  }, [store, refreshKey]);
+    // `store` changes every app render; refetch only when asked.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [refreshKey]);
 
   return (
     <div className="page">

@@ -115,6 +115,11 @@ export default function App() {
 
   useEffect(() => {
     const unlisteners: (() => void)[] = [];
+    // A listener that resolves after this effect was cleaned up (StrictMode
+    // mounts twice) is released at once instead of living on and doubling
+    // every event.
+    let disposed = false;
+    const keep = (u: () => void) => { if (disposed) u(); else unlisteners.push(u); };
     void api.onScanProgress((p) => {
       setScans((s) => ({ ...s, [p.location_id]: p }));
       if (p.done) {
@@ -128,7 +133,7 @@ export default function App() {
           return copy;
         }), 4000);
       }
-    }).then((u) => unlisteners.push(u));
+    }).then(keep);
     void api.onJobProgress((p) => {
       setRuns((r) => ({ ...r, [p.job_id]: p }));
       if (p.done) {
@@ -141,7 +146,7 @@ export default function App() {
           return copy;
         }), 6000);
       }
-    }).then((u) => unlisteners.push(u));
+    }).then(keep);
     void api.onApplyProgress((p) => {
       setApplies((r) => ({ ...r, [p.job_id]: p }));
       if (p.done) {
@@ -154,7 +159,7 @@ export default function App() {
           return copy;
         }), 6000);
       }
-    }).then((u) => unlisteners.push(u));
+    }).then(keep);
     void api.onDriveEvent((e: DriveEvent) => {
       switch (e.kind) {
         case "unknown":
@@ -200,33 +205,33 @@ export default function App() {
           pushPrompt({ kind: "catalog-corrupt", text: e.message ?? "" });
           break;
       }
-    }).then((u) => unlisteners.push(u));
+    }).then(keep);
     void api.onPlanUpdated((p) => {
       setPlan(p);
       offerVaultReview(p);
-    }).then((u) => unlisteners.push(u));
+    }).then(keep);
     void api.onRecommendation((r) => {
       pushPrompt({ kind: "backup-day", rec: r });
-    }).then((u) => unlisteners.push(u));
+    }).then(keep);
     void api.onFilesProgress((p) => {
       setFileOps((m) => ({ ...m, [p.job_id]: p }));
       if (p.done) {
         const text = p.status === "done" ? `Copied ${p.copied} file${p.copied === 1 ? "" : "s"}` : p.status === "cancelled" ? "Copy stopped" : p.status === "done_with_errors" ? `Copied ${p.copied}, ${p.failed} failed` : "Copy failed";
         toast(text, p.status === "done" ? "success" : p.status === "cancelled" ? "info" : "error");
       }
-    }).then((u) => unlisteners.push(u));
+    }).then(keep);
     void api.onFilesErrors((e) => {
       setFileErrors((m) => ({ ...m, [e.op_id]: e.errors }));
-    }).then((u) => unlisteners.push(u));
+    }).then(keep);
     void api.onDeniedFiles((d) => {
       pushPrompt({ kind: "denied", d });
-    }).then((u) => unlisteners.push(u));
+    }).then(keep);
     void api.onConflictQuestion((q) => {
       pushPrompt({ kind: "conflict", q });
-    }).then((u) => unlisteners.push(u));
+    }).then(keep);
     void api.onConflictClosed((id) => {
       setPrompts((list) => list.filter((p) => !(p.kind === "conflict" && p.q.id === id)));
-    }).then((u) => unlisteners.push(u));
+    }).then(keep);
     // The backend's reminder can fire before this window is listening
     // (startup, or the window hidden in the tray): ask once on load too.
     void api.recommendation().then((r) => {
@@ -234,8 +239,8 @@ export default function App() {
     }).catch(() => {});
     void api.onNavigate((p) => {
       if ((PAGES as string[]).includes(p)) setPage(p as Page);
-    }).then((u) => unlisteners.push(u));
-    return () => unlisteners.forEach((u) => u());
+    }).then(keep);
+    return () => { disposed = true; unlisteners.forEach((u) => u()); };
   }, [refresh, toast, pushPrompt, offerVaultReview]);
 
   const store: Store = { locations, jobs, scans, runs, applies, fileOps, fileErrors, dismissFileOp, plan, focusVault, setFocusVault, loading, refresh, refreshPlan, toast, go: setPage };

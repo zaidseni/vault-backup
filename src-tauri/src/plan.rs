@@ -34,6 +34,25 @@ struct Ctx<'a> {
     assignments: HashMap<String, String>,
     names: HashMap<&'a str, &'a str>,
     online: HashMap<&'a str, bool>,
+    /// Drives whose record is recent enough to justify erasing a copy
+    /// elsewhere: connected now, or seen within `FRESH_DAYS`.
+    fresh: HashMap<&'a str, bool>,
+}
+
+/// How long a vault's record stays trustworthy as the reason to erase a
+/// duplicate on another vault.
+pub const FRESH_DAYS: i64 = 30;
+
+/// True when a location is connected, or was last seen within `FRESH_DAYS`.
+pub fn record_is_fresh(l: &Location) -> bool {
+    if l.online {
+        return true;
+    }
+    l.last_seen
+        .as_deref()
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|t| chrono::Utc::now().signed_duration_since(t.with_timezone(&chrono::Utc)).num_days() <= FRESH_DAYS)
+        .unwrap_or(false)
 }
 
 impl Ctx<'_> {
@@ -43,6 +62,10 @@ impl Ctx<'_> {
 
     fn is_online(&self, id: &str) -> bool {
         self.online.get(id).copied().unwrap_or(false)
+    }
+
+    fn is_fresh(&self, id: &str) -> bool {
+        self.fresh.get(id).copied().unwrap_or(false)
     }
 
     /// The vault a file should live on, and whether that is the user's
@@ -92,8 +115,9 @@ pub fn rebuild_with(db: &Db, locs: Vec<Location>) -> Result<usize> {
     let clouds: Vec<&Location> = locs.iter().filter(|l| l.kind == roles::CLOUD).collect();
     let names: HashMap<&str, &str> = locs.iter().map(|l| (l.id.as_str(), l.name.as_str())).collect();
     let online: HashMap<&str, bool> = locs.iter().map(|l| (l.id.as_str(), l.online)).collect();
+    let fresh: HashMap<&str, bool> = locs.iter().map(|l| (l.id.as_str(), record_is_fresh(l))).collect();
     let assignments = db::folder_vaults(&conn)?;
-    let ctx = Ctx { vaults, staging, clouds, assignments, names, online };
+    let ctx = Ctx { vaults, staging, clouds, assignments, names, online, fresh };
     let mut out: Vec<NewAction> = Vec::new();
     if !ctx.vaults.is_empty() || ctx.staging.is_some() {
         route_sources(&conn, &ctx, &mut out)?;
@@ -305,12 +329,16 @@ fn release_staged(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) -> Res
         .query_map(params![stage.id, MTIME_TOLERANCE, MAX_ACTIONS as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<rusqlite::Result<_>>()?;
     for (rel, size, vault_id) in rows {
+        if !ctx.is_fresh(&vault_id) {
+            continue;
+        }
         out.push(NewAction {
             kind: "release".into(),
             target_location_id: stage.id.clone(),
-            target_rel: rel,
-            source_location_id: String::new(),
-            source_rel: String::new(),
+            target_rel: rel.clone(),
+            // The vault that holds the copy, so the release can be re-checked.
+            source_location_id: vault_id.clone(),
+            source_rel: rel,
             size,
             reason: format!("Already on vault {}; the staged copy goes to the staging drive's trash", ctx.name(&vault_id)),
         });
@@ -371,6 +399,12 @@ fn vault_same_path(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) -> Re
             (a.2, a.1, ia).cmp(&(b.2, b.1, ib)).then_with(|| b.0.cmp(&a.0))
         }) else { continue };
         let keep_name = ctx.name(&keep.0);
+        // The keeper's record must be recent: a vault not seen for months
+        // may no longer hold the file, and an erase on that basis would be
+        // the only copy going.
+        if !ctx.is_fresh(&keep.0) {
+            continue;
+        }
         for (loc, size, mtime) in &copies {
             if *loc == keep.0 {
                 continue;
@@ -380,8 +414,9 @@ fn vault_same_path(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) -> Re
                 kind: "delete".into(),
                 target_location_id: loc.clone(),
                 target_rel: rel.clone(),
-                source_location_id: String::new(),
-                source_rel: String::new(),
+                // The keeper, so the erase can be re-checked against it.
+                source_location_id: keep.0.clone(),
+                source_rel: rel.clone(),
                 size: *size,
                 reason: if identical {
                     format!("Identical copy also on {keep_name}")
@@ -419,6 +454,9 @@ fn vault_same_content(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) ->
         }
         let Some(keep) = copies.iter().max_by_key(|c| (!c.1.starts_with("Unprocessed/"), c.3, std::cmp::Reverse(c.1.len()))) else { continue };
         let keep_name = ctx.name(&keep.0);
+        if !ctx.is_fresh(&keep.0) {
+            continue;
+        }
         for (loc, rel, size, _) in &copies {
             if *loc == keep.0 {
                 continue; // copies inside the kept vault are a within-drive matter
@@ -427,8 +465,8 @@ fn vault_same_content(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) ->
                 kind: "delete".into(),
                 target_location_id: loc.clone(),
                 target_rel: rel.clone(),
-                source_location_id: String::new(),
-                source_rel: String::new(),
+                source_location_id: keep.0.clone(),
+                source_rel: keep.1.clone(),
                 size: *size,
                 reason: format!("Same content as {keep_name}: {}", keep.1),
             });
@@ -465,7 +503,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("vault-backup-plan-{}", uuid::Uuid::new_v4()));
         let db = Db::open(&dir).unwrap();
         let c = db.conn().unwrap();
-        let locs = vec![loc("phone", "device", 0, true), loc("vaulta", "vault", 500, true), loc("vaultb", "vault", 900, false)];
+        let mut locs = vec![loc("phone", "device", 0, true), loc("vaulta", "vault", 500, true), loc("vaultb", "vault", 900, false)];
+        // Vault B is away but was seen recently: its record may still justify
+        // erasing a duplicate elsewhere.
+        locs[2].last_seen = Some(db::now());
         for l in &locs {
             db::insert_location(&c, l).unwrap();
         }
@@ -495,9 +536,24 @@ mod tests {
         let new = find(&actions, "copy", "vaulta", "Pictures/new.jpg").expect("suggested vault");
         assert!(new.reason.contains("suggested by free space"), "{}", new.reason);
         assert!(find(&actions, "replace", "vaulta", "Documents/report.docx").is_some());
-        assert!(find(&actions, "delete", "vaulta", "Videos/clip.mp4").is_some());
+        let clip_delete = find(&actions, "delete", "vaulta", "Videos/clip.mp4").expect("older copy erased");
+        assert_eq!((clip_delete.source_location_id.as_str(), clip_delete.source_rel.as_str()), ("vaultb", "Videos/clip.mp4"), "the keeper is recorded");
         assert!(find(&actions, "delete", "vaultb", "Unprocessed/IMG_1.jpg").is_some());
         assert!(actions.iter().all(|a| a.status == "pending"));
+        // Approve all never approves an erase of a non-identical copy.
+        assert_eq!(db::set_actions_status_for_vault(&c, "vaulta", "pending", "approved").unwrap(), 2, "copy + replace only");
+        db::set_actions_status_for_vault(&c, "vaulta", "approved", "pending").unwrap();
+
+        // A vault not seen for months no longer justifies erasing anything.
+        {
+            let mut stale = locs.clone();
+            stale[2].last_seen = Some((chrono::Utc::now() - chrono::Duration::days(FRESH_DAYS + 5)).to_rfc3339());
+            rebuild_with(&db, stale).unwrap();
+            let actions = db::list_actions(&c, None, None, 100).unwrap();
+            assert!(find(&actions, "delete", "vaulta", "Videos/clip.mp4").is_none(), "stale keeper: no erase proposed");
+            assert!(find(&actions, "delete", "vaultb", "Unprocessed/IMG_1.jpg").is_some(), "vault A is online: still the keeper");
+            rebuild(&db).unwrap();
+        }
 
         // Assigning Pictures to vault B moves the proposal there.
         db::set_folder_vault(&c, "Pictures", Some("vaultb")).unwrap();

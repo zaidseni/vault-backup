@@ -21,8 +21,13 @@ pub enum WorkerJob {
     Copy { items: Vec<CopyItem>, is_move: bool, verify: bool, trash_root: String },
     /// Move paths to the trash of their drive.
     Trash { paths: Vec<String> },
-    /// A drive tool.
-    Drive { op: crate::drives::DriveOp },
+    /// A drive tool. `typed` is the user's typed confirmation for a format,
+    /// re-checked by the worker along with every other guard.
+    Drive {
+        op: crate::drives::DriveOp,
+        #[serde(default)]
+        typed: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -35,34 +40,62 @@ pub struct WorkerResult {
 }
 
 const WORKER_FLAG: &str = "--worker";
+const HASH_FLAG: &str = "--job-hash";
 
 /// Called first thing at start-up: when this process is a worker, do the
 /// job and exit; otherwise return and let the app start.
 pub fn maybe_run_as_worker() {
-    let mut args = std::env::args().skip(1);
-    while let Some(a) = args.next() {
-        if a == WORKER_FLAG {
-            let code = match args.next() {
-                Some(path) => match worker_main(Path::new(&path)) {
-                    Ok(()) => 0,
-                    Err(e) => {
-                        eprintln!("worker: {e}");
-                        2
-                    }
-                },
-                None => 2,
-            };
-            std::process::exit(code);
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Some(i) = args.iter().position(|a| a == WORKER_FLAG) else { return };
+    let path = args.get(i + 1).cloned();
+    let hash = args.iter().position(|a| a == HASH_FLAG).and_then(|j| args.get(j + 1)).cloned();
+    let code = match (path, hash) {
+        (Some(path), Some(hash)) => match worker_main(Path::new(&path), &hash) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("worker: {e}");
+                2
+            }
+        },
+        _ => {
+            eprintln!("worker: usage: {WORKER_FLAG} <job file> {HASH_FLAG} <blake3 of the job file>");
+            2
         }
-    }
+    };
+    std::process::exit(code);
 }
 
-fn worker_main(job_path: &Path) -> Result<()> {
-    let text = fs::read_to_string(job_path)?;
-    let job: WorkerJob = serde_json::from_str(&text)?;
+/// The worker runs with administrator rights, so it trusts nothing it is
+/// handed: the job file must hash to what the app put on the command line
+/// (so it cannot be swapped between the prompt and the work), and a drive
+/// job passes the same guards again here.
+fn worker_main(job_path: &Path, expected_hash: &str) -> Result<()> {
+    let bytes = fs::read(job_path)?;
+    let actual = blake3::hash(&bytes).to_hex().to_string();
+    if !actual.eq_ignore_ascii_case(expected_hash.trim()) {
+        bail!("the job file does not match what the app asked for; nothing was done");
+    }
+    let job: WorkerJob = serde_json::from_slice(&bytes)?;
     let result = run_job(job);
     fs::write(result_path(job_path), serde_json::to_vec(&result)?)?;
     Ok(())
+}
+
+/// The catalog as the app stores it, for the guards that need it. The
+/// worker opens it read-only and only if it is there.
+fn catalog_read_only() -> Option<rusqlite::Connection> {
+    let appdata = std::env::var_os("APPDATA").map(PathBuf::from)?;
+    let identifier = include_str!("../tauri.conf.json")
+        .lines()
+        .find(|l| l.contains("\"identifier\""))
+        .and_then(|l| l.split('"').nth(3))
+        .unwrap_or("com.zaidseni.vaultbackup")
+        .to_string();
+    let path = appdata.join(identifier).join("vault-backup.sqlite");
+    if !path.is_file() {
+        return None;
+    }
+    rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX).ok()
 }
 
 fn result_path(job_path: &Path) -> PathBuf {
@@ -99,7 +132,7 @@ pub fn run_job(job: WorkerJob) -> WorkerResult {
                         Ok(_) => {
                             r.copied += 1;
                             if is_move {
-                                if let Err(e) = fs::remove_file(&items[o.tag].src) {
+                                if let Err(e) = engine::remove_file_force(Path::new(&items[o.tag].src)) {
                                     r.errors.push(format!("{}: copied, but the original could not be removed: {e}", items[o.tag].src));
                                 }
                             }
@@ -119,10 +152,19 @@ pub fn run_job(job: WorkerJob) -> WorkerResult {
             Ok(t) => WorkerResult { ok: t.failed == 0, copied: t.purged, failed: t.failed, message: format!("{} moved to the trash, {} failed", t.purged, t.failed), errors: t.errors },
             Err(e) => WorkerResult { message: e.to_string(), ..Default::default() },
         },
-        WorkerJob::Drive { op } => match crate::drives::run(&op) {
-            Ok(msg) => WorkerResult { ok: true, message: msg, ..Default::default() },
-            Err(e) => WorkerResult { ok: false, message: e.to_string(), ..Default::default() },
-        },
+        WorkerJob::Drive { op, typed } => {
+            // The same guards as in the app, with the catalog when it can be
+            // read (registered drives) and without it otherwise (the Windows
+            // drive, this program's drive, the file system rules).
+            let conn = catalog_read_only();
+            if let Err(e) = crate::drives::guard(conn.as_ref(), &op, typed.as_deref()) {
+                return WorkerResult { ok: false, message: format!("refused: {e}"), ..Default::default() };
+            }
+            match crate::drives::run(&op) {
+                Ok(msg) => WorkerResult { ok: true, message: msg, ..Default::default() },
+                Err(e) => WorkerResult { ok: false, message: e.to_string(), ..Default::default() },
+            }
+        }
     }
 }
 
@@ -139,11 +181,13 @@ fn jobs_dir() -> Result<PathBuf> {
 pub fn run_elevated(job: &WorkerJob) -> Result<WorkerResult> {
     let dir = jobs_dir()?;
     let job_path = dir.join(format!("{}.json", uuid::Uuid::new_v4()));
-    fs::write(&job_path, serde_json::to_vec_pretty(job)?)?;
+    let bytes = serde_json::to_vec_pretty(job)?;
+    let hash = blake3::hash(&bytes).to_hex().to_string();
+    fs::write(&job_path, &bytes)?;
     let result_path = result_path(&job_path);
     let _ = fs::remove_file(&result_path);
     let exe = std::env::current_exe()?;
-    let params = format!("{WORKER_FLAG} \"{}\"", job_path.display());
+    let params = format!("{WORKER_FLAG} \"{}\" {HASH_FLAG} {hash}", job_path.display());
     let exit = run_as_admin(&exe, &params)?;
     let out = match fs::read(&result_path) {
         Ok(bytes) => serde_json::from_slice::<WorkerResult>(&bytes).map_err(|e| anyhow!("the administrator worker wrote an unreadable result: {e}"))?,

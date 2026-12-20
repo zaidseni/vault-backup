@@ -2,6 +2,7 @@
 
 use crate::models::*;
 use crate::{compare, db, layout, locations, ops, AppState};
+use crate::roles;
 use anyhow::anyhow;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -94,7 +95,8 @@ pub fn add_location(
     if name.is_empty() {
         return Err("Give the location a name".to_string());
     }
-    if !matches!(kind.as_str(), "vault" | "source" | "cloud") {
+    let kind = roles::normalise(&kind).to_string();
+    if !roles::is_valid(&kind) {
         return Err("Unknown location type".to_string());
     }
     let root = layout::location_root_for(&kind, chosen);
@@ -126,10 +128,46 @@ pub fn add_location(
     Ok(loc)
 }
 
+/// Rename a location and/or change its role. A role change may move the
+/// folder, reset the records or retire a vault (see `roles::change_role`).
 #[tauri::command]
-pub fn update_location(state: State<AppState>, id: String, name: String, kind: String) -> CmdResult<()> {
+pub fn update_location(app: AppHandle, state: State<AppState>, id: String, name: String, kind: String) -> CmdResult<Location> {
     let conn = state.db.conn().map_err(err)?;
-    db::update_location(&conn, &id, name.trim(), &kind).map_err(err)
+    let mut loc = load_location(&conn, &id)?;
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("Give the location a name".to_string());
+    }
+    if name != loc.name {
+        db::rename_location(&conn, &id, name).map_err(err)?;
+        loc.name = name.to_string();
+    }
+    let kind = roles::normalise(&kind).to_string();
+    let role_changed = kind != loc.kind;
+    if role_changed {
+        if ops::is_running(&app, &format!("scan:{id}")) || ops::is_running(&app, &format!("apply:{id}")) {
+            return Err("Stop the running scan or apply first".to_string());
+        }
+        let changed = roles::change_role(&conn, &loc, &kind).map_err(err)?;
+        if changed.records_reset {
+            eprintln!("{}: role changed to {}, folder moved to {}, records reset", changed.location.name, kind, changed.location.root_path);
+        }
+        loc = changed.location;
+    }
+    drop(conn);
+    if role_changed && loc.online {
+        ops::on_attached(&app, &loc);
+    } else if loc.online {
+        locations::refresh_marker(Path::new(&loc.root_path), &loc);
+    }
+    ops::rebuild_plan(&app);
+    Ok(loc)
+}
+
+#[tauri::command]
+pub fn role_history(state: State<AppState>, location_id: String) -> CmdResult<Vec<RoleChange>> {
+    let conn = state.db.conn().map_err(err)?;
+    db::list_role_changes(&conn, &location_id).map_err(err)
 }
 
 #[tauri::command]
@@ -154,12 +192,7 @@ pub fn check_layout(state: State<AppState>, location_id: String) -> CmdResult<La
     if !loc.online {
         return Err(format!("'{}' is offline.", loc.name));
     }
-    let root = Path::new(&loc.root_path);
-    if loc.kind == "vault" {
-        layout::ensure_vault(root).map_err(err)
-    } else {
-        layout::ensure_device(root).map_err(err)
-    }
+    roles::layout_for(&loc.kind, Path::new(&loc.root_path)).map_err(err)
 }
 
 #[tauri::command]

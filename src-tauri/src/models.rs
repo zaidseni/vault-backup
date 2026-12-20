@@ -17,9 +17,13 @@ pub struct DiskInfo {
 pub struct Location {
     pub id: String,
     pub name: String,
-    /// "vault" | "source" | "cloud"
+    /// "device" | "staging" | "vault" | "cloud" | "ignored" (see `roles`)
     pub kind: String,
     pub root_path: String,
+    /// A vault that was retired (role changed to ignored) keeps its file
+    /// records so its files can be moved to another vault.
+    #[serde(default)]
+    pub retired_vault: bool,
     pub volume_label: Option<String>,
     pub total_bytes: Option<i64>,
     pub free_bytes: Option<i64>,
@@ -243,4 +247,13 @@ pub struct LayoutReport {
     pub root: String,
     pub created: Vec<String>,
     pub moved: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoleChange {
+    pub id: i64,
+    pub location_id: String,
+    pub old_kind: String,
+    pub new_kind: String,
+    pub changed_at: String,
 }

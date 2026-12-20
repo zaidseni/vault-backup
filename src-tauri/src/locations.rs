@@ -43,6 +43,18 @@ pub fn read_marker(root: &Path) -> Option<String> {
     read_marker_full(root).map(|m| m.id)
 }
 
+/// Rewrite the marker when the catalog knows a newer name or role for the
+/// drive (a role changed while it was away, or an old marker without a role).
+pub fn refresh_marker(root: &Path, loc: &crate::models::Location) {
+    match read_marker_full(root) {
+        Some(m) if m.id == loc.id && m.name == loc.name && m.kind.as_deref() == Some(loc.kind.as_str()) => {}
+        Some(m) if m.id != loc.id => {}
+        _ => {
+            let _ = write_marker(root, &loc.id, &loc.name, &loc.kind);
+        }
+    }
+}
+
 pub fn write_marker(root: &Path, id: &str, name: &str, kind: &str) -> Result<()> {
     let marker = Marker {
         id: id.to_string(),

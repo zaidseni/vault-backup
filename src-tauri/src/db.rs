@@ -15,7 +15,15 @@ CREATE TABLE IF NOT EXISTS locations (
     total_bytes INTEGER,
     free_bytes INTEGER,
     last_seen TEXT,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    retired_vault INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS role_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    location_id TEXT NOT NULL,
+    old_kind TEXT NOT NULL,
+    new_kind TEXT NOT NULL,
+    changed_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS scans (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -169,15 +177,22 @@ impl Db {
 }
 
 /// Additive schema changes for catalogs created by older versions.
-fn migrate(c: &Connection) -> Result<()> {
-    let has_error: bool = c
-        .prepare("PRAGMA table_info(scans)")?
+fn has_column(c: &Connection, table: &str, column: &str) -> Result<bool> {
+    Ok(c.prepare(&format!("PRAGMA table_info({table})"))?
         .query_map([], |r| r.get::<_, String>(1))?
         .filter_map(Result::ok)
-        .any(|col| col == "error");
-    if !has_error {
+        .any(|col| col == column))
+}
+
+fn migrate(c: &Connection) -> Result<()> {
+    if !has_column(c, "scans", "error")? {
         c.execute_batch("ALTER TABLE scans ADD COLUMN error TEXT")?;
     }
+    if !has_column(c, "locations", "retired_vault")? {
+        c.execute_batch("ALTER TABLE locations ADD COLUMN retired_vault INTEGER NOT NULL DEFAULT 0")?;
+    }
+    // Devices used to be called "source".
+    c.execute("UPDATE locations SET kind='device' WHERE kind='source'", [])?;
     Ok(())
 }
 
@@ -188,7 +203,7 @@ pub fn now() -> String {
 // ---------------------------------------------------------------- locations
 
 const LOC_COLS: &str =
-    "id, name, kind, root_path, volume_label, total_bytes, free_bytes, last_seen, created_at";
+    "id, name, kind, root_path, volume_label, total_bytes, free_bytes, last_seen, created_at, retired_vault";
 
 fn row_location(r: &Row) -> rusqlite::Result<Location> {
     Ok(Location {
@@ -201,6 +216,7 @@ fn row_location(r: &Row) -> rusqlite::Result<Location> {
         free_bytes: r.get(6)?,
         last_seen: r.get(7)?,
         created_at: r.get(8)?,
+        retired_vault: r.get::<_, i64>(9)? != 0,
         ..Default::default()
     })
 }
@@ -224,7 +240,7 @@ pub fn get_location(c: &Connection, id: &str) -> Result<Option<Location>> {
 
 pub fn insert_location(c: &Connection, l: &Location) -> Result<()> {
     c.execute(
-        &format!("INSERT INTO locations({LOC_COLS}) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)"),
+        &format!("INSERT INTO locations({LOC_COLS}) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)"),
         params![
             l.id,
             l.name,
@@ -234,7 +250,8 @@ pub fn insert_location(c: &Connection, l: &Location) -> Result<()> {
             l.total_bytes,
             l.free_bytes,
             l.last_seen,
-            l.created_at
+            l.created_at,
+            l.retired_vault as i64
         ],
     )?;
     Ok(())
@@ -248,10 +265,42 @@ pub fn update_location_meta(c: &Connection, l: &Location) -> Result<()> {
     Ok(())
 }
 
-pub fn update_location(c: &Connection, id: &str, name: &str, kind: &str) -> Result<()> {
+pub fn rename_location(c: &Connection, id: &str, name: &str) -> Result<()> {
+    c.execute("UPDATE locations SET name=?1 WHERE id=?2", params![name, id])?;
+    Ok(())
+}
+
+pub fn set_role(c: &Connection, id: &str, kind: &str, root_path: &str, retired_vault: bool) -> Result<()> {
     c.execute(
-        "UPDATE locations SET name=?1, kind=?2 WHERE id=?3",
-        params![name, kind, id],
+        "UPDATE locations SET kind=?1, root_path=?2, retired_vault=?3 WHERE id=?4",
+        params![kind, root_path, retired_vault as i64, id],
+    )?;
+    Ok(())
+}
+
+pub fn add_role_change(c: &Connection, id: &str, old_kind: &str, new_kind: &str) -> Result<()> {
+    c.execute(
+        "INSERT INTO role_history(location_id, old_kind, new_kind, changed_at) VALUES(?1,?2,?3,?4)",
+        params![id, old_kind, new_kind, now()],
+    )?;
+    Ok(())
+}
+
+pub fn list_role_changes(c: &Connection, id: &str) -> Result<Vec<RoleChange>> {
+    let mut st = c.prepare("SELECT id, location_id, old_kind, new_kind, changed_at FROM role_history WHERE location_id=?1 ORDER BY id")?;
+    let rows = st.query_map(params![id], |r| {
+        Ok(RoleChange { id: r.get(0)?, location_id: r.get(1)?, old_kind: r.get(2)?, new_kind: r.get(3)?, changed_at: r.get(4)? })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// Drop a location's file records and scan history (the location stays).
+pub fn reset_records(c: &Connection, id: &str) -> Result<()> {
+    c.execute("DELETE FROM files WHERE location_id=?1", params![id])?;
+    c.execute("DELETE FROM scans WHERE location_id=?1", params![id])?;
+    c.execute(
+        "DELETE FROM actions WHERE (target_location_id=?1 OR source_location_id=?1) AND status IN ('pending','approved')",
+        params![id],
     )?;
     Ok(())
 }
@@ -259,6 +308,7 @@ pub fn update_location(c: &Connection, id: &str, name: &str, kind: &str) -> Resu
 pub fn delete_location(c: &Connection, id: &str) -> Result<()> {
     c.execute("DELETE FROM files WHERE location_id=?1", params![id])?;
     c.execute("DELETE FROM scans WHERE location_id=?1", params![id])?;
+    c.execute("DELETE FROM role_history WHERE location_id=?1", params![id])?;
     c.execute("DELETE FROM locations WHERE id=?1", params![id])?;
     Ok(())
 }

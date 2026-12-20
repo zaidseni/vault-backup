@@ -12,6 +12,7 @@
   --danger: #ff6b6b;
   --vault: #a78bfa;
   --source: #5cc8ff;
+  --staging: #f2b84b;
   --cloud: #3ccf91;
   --radius: 10px;
   font-family: "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
@@ -105,7 +106,11 @@ section { display: flex; flex-direction: column; }
 
 .badge { font-size: 11px; padding: 2px 8px; border-radius: 999px; border: 1px solid; white-space: nowrap; }
 .badge-vault { color: var(--vault); border-color: var(--vault); }
-.badge-source { color: var(--source); border-color: var(--source); }
+.badge-device { color: var(--source); border-color: var(--source); }
+.badge-staging { color: var(--staging); border-color: var(--staging); }
+.badge-ignored { color: var(--muted); border-color: var(--line); }
+.role-history { margin-top: 6px; padding-left: 14px; }
+.role-history li { margin: 2px 0; }
 .badge-cloud { color: var(--cloud); border-color: var(--cloud); }
 .badge-warn { color: var(--warn); border-color: var(--warn); }
 .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; flex: none; vertical-align: middle; }

@@ -46,7 +46,14 @@ function UnknownDrive({ p, dismiss, store }: { p: Extract<Prompt, { kind: "unkno
     setBusy(true);
     try {
       await api.addLocation(name, kind, p.mount);
-      store.toast(kind === "vault" ? `${name} registered as a vault. Scanning it now.` : `${name} registered. Its "to Backup" folder is ready.`, "success");
+      const done: Record<LocationKind, string> = {
+        vault: `${name} registered as a vault. Checking its folders and scanning it now.`,
+        staging: `${name} registered as the staging drive. Its folders are ready and it is being scanned.`,
+        device: `${name} registered. Its "to Backup" folder is ready.`,
+        cloud: `${name} registered as a cloud folder.`,
+        ignored: `${name} will be ignored from now on.`,
+      };
+      store.toast(done[kind], kind === "ignored" ? "info" : "success");
       await store.refresh();
       dismiss(p.id);
     } catch (e) {
@@ -71,13 +78,21 @@ function UnknownDrive({ p, dismiss, store }: { p: Extract<Prompt, { kind: "unkno
           <b>This is a vault</b>
           <span className="small muted">Backups live here. Music, Documents, Pictures, Movies, Videos, Others and Unprocessed are created at its root and a full scan starts.</span>
         </button>
-        <button className="choice" disabled={busy || !name.trim()} onClick={() => register("source")}>
+        <button className="choice" disabled={busy || !name.trim()} onClick={() => register("device")}>
           <b>Device to back up</b>
-          <span className="small muted">A "to Backup" folder with the same seven folders is created at {p.mount}. Whatever you put there is backed up to a vault.</span>
+          <span className="small muted">A "to Backup" folder with the same seven folders is created at {p.mount}. Only what you put there is backed up; the rest of the drive is never touched.</span>
+        </button>
+        <button className="choice" disabled={busy || !name.trim()} onClick={() => register("staging")}>
+          <b>Staging drive</b>
+          <span className="small muted">Collects new and changed files from your devices so the vaults are written rarely, in batches. The seven folders are created at its root.</span>
+        </button>
+        <button className="choice" disabled={busy || !name.trim()} onClick={() => register("ignored")}>
+          <b>Ignore this drive</b>
+          <span className="small muted">Remember it and never ask again. Nothing on it is read or changed. You can give it a role later under Drives & vaults.</span>
         </button>
       </div>
       <div className="row-end">
-        <button className="btn btn-ghost" disabled={busy} onClick={() => dismiss(p.id)}>Ignore for now</button>
+        <button className="btn btn-ghost" disabled={busy} onClick={() => dismiss(p.id)}>Decide later</button>
       </div>
     </>
   );

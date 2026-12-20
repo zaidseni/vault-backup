@@ -3,7 +3,7 @@
 //! changes the catalog finishes by rebuilding the plan.
 
 use crate::models::*;
-use crate::{apply, db, layout, locations, plan, scan, AppState};
+use crate::{apply, db, locations, plan, scan, AppState};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager};
@@ -160,24 +160,21 @@ pub fn start_disconnect(app: &AppHandle, loc: Location) -> Result<String, String
     Ok(key)
 }
 
-/// Called when a registered location becomes reachable: vaults get their
-/// folders checked and a full scan; devices get their layout enforced.
+/// Called when a registered location becomes reachable, and after a role
+/// change while connected: the marker is brought up to date, the folders
+/// for the role are checked, and roles that scan automatically are scanned.
 pub fn on_attached(app: &AppHandle, loc: &Location) -> Option<LayoutReport> {
     let root = std::path::Path::new(&loc.root_path);
-    let report = if loc.kind == "vault" {
-        layout::ensure_vault(root)
-    } else {
-        layout::ensure_device(root)
-    };
-    let report = match report {
+    crate::locations::refresh_marker(root, loc);
+    let report = match crate::roles::layout_for(&loc.kind, root) {
         Ok(r) => Some(r),
         Err(e) => {
             eprintln!("layout check failed for {}: {e}", loc.name);
             None
         }
     };
-    if loc.kind == "vault" {
-        let _ = start_scan(app, loc.clone(), true);
+    if let Some(deep) = crate::roles::auto_scan(&loc.kind) {
+        let _ = start_scan(app, loc.clone(), deep);
     }
     report
 }

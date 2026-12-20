@@ -39,7 +39,7 @@ fn adopt_from_marker(state: &AppState, locs: &[Location], mount: &str) -> bool {
         if locs.iter().any(|l| l.id == marker.id) {
             return false;
         }
-        let kind = marker.kind.clone().unwrap_or_else(|| "vault".to_string());
+        let kind = crate::roles::normalise(marker.kind.as_deref().unwrap_or("vault")).to_string();
         let loc = Location {
             id: marker.id.clone(),
             name: marker.name.clone(),
@@ -144,7 +144,7 @@ fn run(app: AppHandle) -> Result<()> {
             if l.online && !was {
                 online.insert(l.id.clone());
                 let report = ops::on_attached(&app, l);
-                if l.kind != "vault" {
+                if crate::roles::is_watched(&l.kind) {
                     let root = PathBuf::from(&l.root_path);
                     if watcher.watch(&root, RecursiveMode::Recursive).is_ok() {
                         watched.insert(l.id.clone(), root);

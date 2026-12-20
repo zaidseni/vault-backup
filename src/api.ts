@@ -2,7 +2,15 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 
-export type LocationKind = "source" | "vault" | "cloud";
+export type LocationKind = "device" | "staging" | "vault" | "cloud" | "ignored";
+
+export interface RoleChange {
+  id: number;
+  location_id: string;
+  old_kind: LocationKind;
+  new_kind: LocationKind;
+  changed_at: string;
+}
 export type JobMode = "mirror" | "add";
 
 export interface DiskInfo {
@@ -24,6 +32,8 @@ export interface Location {
   free_bytes: number | null;
   last_seen: string | null;
   created_at: string;
+  /** A retired vault keeps its record so its files can be moved to another vault. */
+  retired_vault: boolean;
   online: boolean;
   file_count: number;
   byte_count: number;
@@ -211,7 +221,8 @@ export const api = {
   addLocation: (name: string, kind: LocationKind, rootPath: string) =>
     invoke<Location>("add_location", { name, kind, rootPath }),
   updateLocation: (id: string, name: string, kind: LocationKind) =>
-    invoke<void>("update_location", { id, name, kind }),
+    invoke<Location>("update_location", { id, name, kind }),
+  roleHistory: (locationId: string) => invoke<RoleChange[]>("role_history", { locationId }),
   removeLocation: (id: string) => invoke<void>("remove_location", { id }),
   startScan: (locationId: string, deep: boolean) =>
     invoke<string>("start_scan", { locationId, deep }),

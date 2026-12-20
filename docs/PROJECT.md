@@ -203,7 +203,7 @@ Prompts (modal, one at a time): new drive role, scan now, vault changes waiting,
 | # | Milestone | Contents |
 |---|---|---|
 | 0 | **Sign-off** | This document agreed, decisions recorded (done 2026-12-20). |
-| 1 | **Roles and layout** | Staging and cloud roles; role change with history; retire a vault; sweep confirmed inside `to Backup` only. |
+| 1 | **Roles and layout** (done 2026-12-20) | Staging and cloud roles; persistent ignore; role change with history; retire a vault; sweep confirmed inside `to Backup` only. Planner already treats the staging drive and retired vaults as sources. |
 | 2 | **Staging flow** | Device → staging copies; staging → vault batches with the per-folder vault assignment; `Documents` ↔ OneDrive; release rule; session log. |
 | 3 | **Schedule** | Sunday recommendations; tray and start with Windows; notifications; Settings page. |
 | 4 | **Hardening** | Tests with the real drives; trash browser and purge; long paths; interrupted-copy cleanup. |

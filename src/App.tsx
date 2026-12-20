@@ -144,10 +144,22 @@ export default function App() {
           break;
         case "attached":
           if (e.location) {
-            if (e.location.kind === "vault") {
-              toast(`${e.location.name} connected. Checking its folders and scanning it.${e.message ? ` (${e.message})` : ""}`, "success");
-            } else {
-              pushPrompt({ kind: "scan-device", location: e.location, message: e.message });
+            const extra = e.message ? ` (${e.message})` : "";
+            switch (e.location.kind) {
+              case "vault":
+                toast(`${e.location.name} connected. Checking its folders and scanning it.${extra}`, "success");
+                break;
+              case "staging":
+                toast(`Staging drive ${e.location.name} connected. Scanning it.${extra}`, "success");
+                break;
+              case "cloud":
+                toast(`Cloud folder ${e.location.name} is reachable. Scanning it.${extra}`);
+                break;
+              case "device":
+                pushPrompt({ kind: "scan-device", location: e.location, message: e.message });
+                break;
+              default:
+                break; // ignored drives: nothing to say
             }
           }
           void refresh();
@@ -155,7 +167,7 @@ export default function App() {
         case "detached":
           if (e.location) {
             promptedVaults.current.delete(e.location.id);
-            toast(`${e.location.name} disconnected`);
+            if (e.location.kind !== "ignored") toast(`${e.location.name} disconnected`);
           }
           void refresh();
           break;

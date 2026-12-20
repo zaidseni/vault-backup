@@ -7,6 +7,7 @@ mod locations;
 mod models;
 mod ops;
 mod plan;
+mod roles;
 mod scan;
 mod sync;
 mod watch;
@@ -43,6 +44,7 @@ pub fn run() {
             commands::list_locations,
             commands::add_location,
             commands::update_location,
+            commands::role_history,
             commands::remove_location,
             commands::start_scan,
             commands::cancel_op,

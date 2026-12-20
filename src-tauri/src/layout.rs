@@ -22,7 +22,7 @@ pub const TO_BACKUP: &str = "to Backup";
 /// folder itself; devices and synced folders are backed up only through a
 /// `to Backup` folder inside the chosen folder (created on demand).
 pub fn location_root_for(kind: &str, chosen: &Path) -> PathBuf {
-    if kind == "vault" {
+    if crate::roles::normalise(kind) != crate::roles::DEVICE {
         return chosen.to_path_buf();
     }
     let already = chosen
@@ -119,12 +119,23 @@ fn unique_target(dir: &Path, name: &str) -> PathBuf {
 }
 
 /// Vaults: make sure the standard folders exist. Nothing is moved.
-pub fn ensure_vault(root: &Path) -> Result<LayoutReport> {
+pub fn ensure_root_folders(root: &Path) -> Result<LayoutReport> {
     Ok(LayoutReport {
         root: root.to_string_lossy().into(),
         created: ensure_folders(root)?,
         moved: Vec::new(),
     })
+}
+
+/// Cloud folders (OneDrive / SharePoint) only ever carry `Documents`.
+pub fn ensure_cloud(root: &Path) -> Result<LayoutReport> {
+    let docs = root.join("Documents");
+    let mut created = Vec::new();
+    if !docs.is_dir() {
+        fs::create_dir_all(&docs)?;
+        created.push("Documents".to_string());
+    }
+    Ok(LayoutReport { root: root.to_string_lossy().into(), created, moved: Vec::new() })
 }
 
 /// Devices: make sure the standard folders exist and that nothing else sits
@@ -146,10 +157,18 @@ mod tests {
     #[test]
     fn device_layout_creates_and_sweeps() {
         let dir = std::env::temp_dir().join(format!("vault-backup-layout-{}", uuid::Uuid::new_v4()));
-        let root = location_root_for("source", &dir);
+        let root = location_root_for("device", &dir);
         assert_eq!(root, dir.join(TO_BACKUP));
-        assert_eq!(location_root_for("source", &root), root, "already a to Backup folder");
+        assert_eq!(location_root_for("device", &root), root, "already a to Backup folder");
+        assert_eq!(location_root_for("source", &dir), root, "old name for device");
         assert_eq!(location_root_for("vault", &dir), dir);
+        assert_eq!(location_root_for("staging", &dir), dir);
+        assert_eq!(location_root_for("cloud", &dir), dir);
+        assert_eq!(location_root_for("ignored", &dir), dir);
+        // Things next to "to Backup" on the drive are never touched.
+        fs::create_dir_all(dir.join("My Private Folder")).unwrap();
+        fs::write(dir.join("My Private Folder/secret.txt"), b"s").unwrap();
+        fs::write(dir.join("loose-on-drive.txt"), b"d").unwrap();
         fs::create_dir_all(root.join("Random Stuff")).unwrap();
         fs::write(root.join("Random Stuff/a.txt"), b"a").unwrap();
         fs::write(root.join("loose.pdf"), b"p").unwrap();
@@ -163,6 +182,20 @@ mod tests {
         assert!(root.join("Unprocessed/Random Stuff/a.txt").exists());
         assert!(root.join("Unprocessed/loose.pdf").exists());
         assert!(!root.join("loose.pdf").exists());
+        assert!(dir.join("My Private Folder/secret.txt").exists(), "outside to Backup: untouched");
+        assert!(dir.join("loose-on-drive.txt").exists(), "outside to Backup: untouched");
+        assert!(!root.join("Unprocessed/My Private Folder").exists());
+        // Vaults and staging drives get the folders only; nothing is swept.
+        let vault = dir.join("vault");
+        fs::create_dir_all(vault.join("Old Backup 2019")).unwrap();
+        let r = ensure_root_folders(&vault).unwrap();
+        assert_eq!(r.created.len(), 7);
+        assert!(r.moved.is_empty() && vault.join("Old Backup 2019").exists());
+        // Cloud folders only get Documents.
+        let cloud = dir.join("cloud");
+        let r = ensure_cloud(&cloud).unwrap();
+        assert_eq!(r.created, vec!["Documents"]);
+        assert!(!cloud.join("Music").exists());
         // Second sweep moves nothing, and a name clash gets a suffix.
         fs::write(root.join("loose.pdf"), b"again").unwrap();
         let again = ensure_device(&root).unwrap();

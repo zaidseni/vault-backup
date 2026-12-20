@@ -1,6 +1,10 @@
-//! The planner: cross the catalog of every device and vault and decide what
-//! has to change so that every file in a "to Backup" folder is on exactly
-//! one vault, up to date, and no two vaults hold the same file.
+//! The planner: cross the catalog of every device, staging drive and vault
+//! and decide what has to change so that every file in a "to Backup" folder
+//! is on exactly one vault, up to date, and no two vaults hold the same file.
+//!
+//! Sources are devices, staging drives and retired vaults. A device file
+//! that already sits on a staging drive is not proposed again from the
+//! device: the staging copy is the one that will travel to the vault.
 
 use crate::db::{self, Db};
 use crate::models::*;
@@ -46,23 +50,37 @@ fn device_to_vault(
     out: &mut Vec<NewAction>,
 ) -> Result<()> {
     let mut candidates = conn.prepare(
-        "SELECT d.location_id, d.rel_path, d.size, d.mtime
+        "SELECT d.location_id, d.rel_path, d.size, d.mtime, ld.kind, ld.retired_vault
          FROM files d JOIN locations ld ON ld.id = d.location_id
-         WHERE ld.kind <> 'vault' AND NOT EXISTS (
+         WHERE (ld.kind IN ('device', 'staging') OR ld.retired_vault = 1)
+           AND NOT EXISTS (
             SELECT 1 FROM files v JOIN locations lv ON lv.id = v.location_id
             WHERE lv.kind = 'vault' AND v.rel_path = d.rel_path
               AND v.size = d.size AND v.mtime >= d.mtime - ?1)
+           AND NOT (ld.kind = 'device' AND EXISTS (
+            SELECT 1 FROM files s JOIN locations ls ON ls.id = s.location_id
+            WHERE ls.kind = 'staging' AND s.rel_path = d.rel_path
+              AND s.size = d.size AND s.mtime >= d.mtime - ?1))
          ORDER BY d.rel_path LIMIT ?2",
     )?;
     let mut holders = conn.prepare(
         "SELECT v.location_id, v.size, v.mtime FROM files v JOIN locations lv ON lv.id = v.location_id
          WHERE lv.kind = 'vault' AND v.rel_path = ?1",
     )?;
-    let rows: Vec<(String, String, i64, i64)> = candidates
-        .query_map(params![MTIME_TOLERANCE, MAX_ACTIONS as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+    let rows: Vec<(String, String, i64, i64, String, i64)> = candidates
+        .query_map(params![MTIME_TOLERANCE, MAX_ACTIONS as i64], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+        })?
         .collect::<rusqlite::Result<_>>()?;
-    for (dev_id, rel, size, mtime) in rows {
+    for (dev_id, rel, size, mtime, src_kind, retired) in rows {
         let dev_name = names.get(dev_id.as_str()).copied().unwrap_or("device");
+        let origin = if retired != 0 {
+            format!("retired vault {dev_name}")
+        } else if src_kind == "staging" {
+            format!("staging drive {dev_name}")
+        } else {
+            dev_name.to_string()
+        };
         let existing: Vec<(String, i64, i64)> = holders
             .query_map(params![rel], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<rusqlite::Result<_>>()?;
@@ -78,7 +96,7 @@ fn device_to_vault(
                 source_location_id: dev_id.clone(),
                 source_rel: rel.clone(),
                 size,
-                reason: format!("Newer version on {dev_name}; the vault copy is outdated"),
+                reason: format!("Newer version on {origin}; the vault copy is outdated"),
             });
         } else if let Some(target) = choose_vault(vaults) {
             out.push(NewAction {
@@ -88,7 +106,11 @@ fn device_to_vault(
                 source_location_id: dev_id.clone(),
                 source_rel: rel.clone(),
                 size,
-                reason: format!("Not on any vault yet (from {dev_name})"),
+                reason: if retired != 0 {
+                    format!("Only on {origin}; move it to a vault that stays in service")
+                } else {
+                    format!("Not on any vault yet (from {origin})")
+                },
             });
         }
     }
@@ -202,7 +224,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("vault-backup-plan-{}", uuid::Uuid::new_v4()));
         let db = Db::open(&dir).unwrap();
         let c = db.conn().unwrap();
-        for l in [loc("phone", "source", 0, true), loc("vaulta", "vault", 500, true), loc("vaultb", "vault", 900, false)] {
+        for l in [loc("phone", "device", 0, true), loc("vaulta", "vault", 500, true), loc("vaultb", "vault", 900, false)] {
             db::insert_location(&c, &l).unwrap();
         }
         let t = 1_700_000_000;
@@ -242,6 +264,43 @@ mod tests {
         assert_eq!(actions.iter().find(|a| a.id == clip).unwrap().status, "approved");
         let summary = db::plan_summary(&c, &db::list_locations(&c).unwrap()).unwrap();
         assert_eq!((summary.pending, summary.approved), (2, 1));
+        drop(c);
+        drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn staging_and_retired_vaults_are_sources() {
+        let dir = std::env::temp_dir().join(format!("vault-backup-plan2-{}", uuid::Uuid::new_v4()));
+        let db = Db::open(&dir).unwrap();
+        let c = db.conn().unwrap();
+        for l in [loc("usb", "device", 0, true), loc("stage", "staging", 100, true), loc("vaulta", "vault", 500, true)] {
+            db::insert_location(&c, &l).unwrap();
+        }
+        let mut old = loc("oldvault", "ignored", 0, false);
+        old.retired_vault = true;
+        db::insert_location(&c, &old).unwrap();
+        let t = 1_700_000_000;
+        db::upsert_file(&c, "usb", "Pictures/a.jpg", 10, t, None, "s").unwrap();   // on staging already -> only staging proposes
+        db::upsert_file(&c, "stage", "Pictures/a.jpg", 10, t, None, "s").unwrap();
+        db::upsert_file(&c, "usb", "Pictures/b.jpg", 11, t, None, "s").unwrap();   // nowhere else -> copy from usb
+        db::upsert_file(&c, "stage", "Music/c.mp3", 12, t, None, "s").unwrap();    // staging only -> copy from staging
+        db::upsert_file(&c, "oldvault", "Videos/d.mp4", 13, t, None, "s").unwrap(); // retired vault -> copy to vaulta
+        db::upsert_file(&c, "oldvault", "Videos/e.mp4", 14, t, None, "s").unwrap(); // already on vaulta -> nothing
+        db::upsert_file(&c, "vaulta", "Videos/e.mp4", 14, t, None, "s").unwrap();
+
+        let n = rebuild(&db).unwrap();
+        let actions = db::list_actions(&c, None, None, 100).unwrap();
+        let find = |src: &str, rel: &str| actions.iter().find(|a| a.kind == "copy" && a.source_location_id == src && a.target_rel == rel);
+        assert_eq!(n, 4, "{actions:?}");
+        assert!(find("stage", "Pictures/a.jpg").is_some());
+        assert!(find("usb", "Pictures/a.jpg").is_none(), "device copy already staged");
+        assert!(find("usb", "Pictures/b.jpg").is_some());
+        assert!(find("stage", "Music/c.mp3").is_some());
+        let retired = find("oldvault", "Videos/d.mp4").expect("retired vault file is moved on");
+        assert_eq!(retired.target_location_id, "vaulta");
+        assert!(retired.reason.contains("retired vault"));
+        assert!(find("oldvault", "Videos/e.mp4").is_none());
         drop(c);
         drop(db);
         std::fs::remove_dir_all(&dir).unwrap();

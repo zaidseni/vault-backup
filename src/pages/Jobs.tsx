@@ -40,7 +40,7 @@ export default function Jobs({ store }: { store: Store }) {
           }
         : {
             ...EMPTY,
-            source_location_id: store.locations.find((l) => l.kind !== "vault")?.id ?? "",
+            source_location_id: store.locations.find((l) => l.kind === "device" || l.kind === "staging")?.id ?? "",
             dest_location_id: store.locations.find((l) => l.kind === "vault")?.id ?? "",
           },
     );

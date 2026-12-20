@@ -1,5 +1,6 @@
 import { useState } from "react";
-import { api, errorText, type DiskInfo, type Location, type LocationKind } from "../api";
+import { api, errorText, type DiskInfo, type Location, type LocationKind, type Recommendation } from "../api";
+import { describeTarget } from "./Recommendation";
 import { formatBytes, formatCount } from "../format";
 import type { Store } from "../store";
 
@@ -8,7 +9,8 @@ export type Prompt =
   | { id: number; kind: "scan-device"; location: Location; message: string | null }
   | { id: number; kind: "vault-plan"; locationId: string; name: string; role: LocationKind; pending: number; approved: number; bytes: number }
   | { id: number; kind: "notice"; title: string; text: string; tone: "info" | "warn" }
-  | { id: number; kind: "catalog-corrupt"; text: string };
+  | { id: number; kind: "catalog-corrupt"; text: string }
+  | { id: number; kind: "backup-day"; rec: Recommendation };
 
 type DistributiveOmit<T, K extends keyof never> = T extends unknown ? Omit<T, K> : never;
 /** A prompt before it is queued (the queue assigns the id). */
@@ -24,6 +26,25 @@ export default function Prompts({ prompts, dismiss, store }: { prompts: Prompt[]
         {current.kind === "scan-device" && <ScanDevice p={current} dismiss={dismiss} store={store} />}
         {current.kind === "vault-plan" && <VaultPlanPrompt p={current} dismiss={dismiss} store={store} />}
         {current.kind === "catalog-corrupt" && <CatalogCorrupt p={current} dismiss={dismiss} store={store} />}
+        {current.kind === "backup-day" && (
+          <>
+            <h3>Backup day</h3>
+            {current.rec.targets.length === 0 ? (
+              <p className="muted">Nothing is waiting: every file the app knows about is on a vault, up to date.</p>
+            ) : (
+              <>
+                <p className="muted">Connect these drives together, then review and approve the pending changes:</p>
+                <ul className="rec-list">
+                  {current.rec.targets.map((t) => <li key={t.location_id}>{describeTarget(t)}</li>)}
+                </ul>
+              </>
+            )}
+            <div className="row-end">
+              <button className="btn btn-ghost" onClick={() => dismiss(current.id)}>Later</button>
+              <button className="btn btn-primary" onClick={() => { store.go("dashboard"); dismiss(current.id); }}>Open the overview</button>
+            </div>
+          </>
+        )}
         {current.kind === "notice" && (
           <>
             <h3>{current.title}</h3>

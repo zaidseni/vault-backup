@@ -3,7 +3,7 @@
 //! "to Backup" folder so changes there turn into pending vault changes.
 
 use crate::models::*;
-use crate::{db, locations, ops, AppState};
+use crate::{db, locations, ops, schedule, tray, AppState};
 use anyhow::Result;
 use notify::{RecursiveMode, Watcher};
 use std::collections::{HashMap, HashSet};
@@ -96,6 +96,14 @@ fn run(app: AppHandle) -> Result<()> {
             }
         }
         ticks += 1;
+
+        // The backup calendar: shortly after startup (once the window
+        // listens) and then once an hour.
+        if ticks == 5 || ticks % 1800 == 0 {
+            if let Err(e) = check_schedule(&app) {
+                eprintln!("schedule check failed: {e}");
+            }
+        }
 
         while let Ok(p) = rx.try_recv() {
             if let Some((id, _)) = watched.iter().find(|(_, root)| p.starts_with(root)) {
@@ -211,4 +219,47 @@ fn run(app: AppHandle) -> Result<()> {
         first = false;
         std::thread::sleep(POLL);
     }
+}
+
+/// On a backup day (or within the week after one the machine missed) work
+/// out which drives should meet, tell the window and, if allowed, Windows.
+fn check_schedule(app: &AppHandle) -> Result<()> {
+    let state = app.state::<AppState>();
+    let conn = state.db.conn()?;
+    let settings = schedule::settings(&conn)?;
+    let today = schedule::today();
+    if !schedule::reminder_due(today, &settings.recommend_weeks, settings.last_recommended.as_deref()) {
+        return Ok(());
+    }
+    let disks = locations::list_disks();
+    let mut locs = db::list_locations(&conn)?;
+    for l in locs.iter_mut() {
+        locations::resolve(l, &disks);
+    }
+    let rec = schedule::recommendation(&conn, &locs, today, &settings.recommend_weeks)?;
+    schedule::mark_recommended(&conn)?;
+    drop(conn);
+    let _ = app.emit("recommendation", &rec);
+    if settings.notifications {
+        let body = if rec.targets.is_empty() {
+            "Backup day: nothing is waiting. Every file the app knows about is on a vault.".to_string()
+        } else {
+            let lines: Vec<String> = rec
+                .targets
+                .iter()
+                .take(3)
+                .map(|t| {
+                    let with: Vec<&str> = t.sources.iter().map(|s| s.name.as_str()).take(3).collect();
+                    if with.is_empty() {
+                        format!("Connect {} ({} changes)", t.name, t.pending + t.approved)
+                    } else {
+                        format!("Connect {} together with {} ({} changes)", t.name, with.join(", "), t.pending + t.approved)
+                    }
+                })
+                .collect();
+            lines.join("\n")
+        };
+        tray::notify(app, "Backup day", &body);
+    }
+    Ok(())
 }

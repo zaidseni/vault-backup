@@ -8,6 +8,8 @@ import Pending from "./pages/Pending";
 import Jobs from "./pages/Jobs";
 import Catalog from "./pages/Catalog";
 import Duplicates from "./pages/Duplicates";
+import Sessions from "./pages/Sessions";
+import Settings from "./pages/Settings";
 
 const NAV: { page: Page; label: string; icon: string }[] = [
   { page: "dashboard", label: "Overview", icon: "◫" },
@@ -16,7 +18,10 @@ const NAV: { page: Page; label: string; icon: string }[] = [
   { page: "catalog", label: "Catalog", icon: "⌕" },
   { page: "duplicates", label: "Duplicates", icon: "≡" },
   { page: "jobs", label: "Manual jobs", icon: "⇄" },
+  { page: "sessions", label: "Sessions", icon: "☰" },
+  { page: "settings", label: "Settings", icon: "⚙" },
 ];
+const PAGES: Page[] = NAV.map((n) => n.page);
 
 export default function App() {
   const [page, setPage] = useState<Page>("dashboard");
@@ -46,7 +51,8 @@ export default function App() {
       const dupe = q.some((x) =>
         (x.kind === "unknown-drive" && p.kind === "unknown-drive" && x.mount === p.mount) ||
         (x.kind === "scan-device" && p.kind === "scan-device" && x.location.id === p.location.id) ||
-        (x.kind === "vault-plan" && p.kind === "vault-plan" && x.locationId === p.locationId),
+        (x.kind === "vault-plan" && p.kind === "vault-plan" && x.locationId === p.locationId) ||
+        (x.kind === "backup-day" && p.kind === "backup-day"),
       );
       return dupe ? q : [...q, { ...p, id: ++nextId.current } as Prompt];
     });
@@ -187,6 +193,17 @@ export default function App() {
       setPlan(p);
       offerVaultReview(p);
     }).then((u) => unlisteners.push(u));
+    void api.onRecommendation((r) => {
+      pushPrompt({ kind: "backup-day", rec: r });
+    }).then((u) => unlisteners.push(u));
+    // The backend's reminder can fire before this window is listening
+    // (startup, or the window hidden in the tray): ask once on load too.
+    void api.recommendation().then((r) => {
+      if (r.backup_day && r.targets.length > 0) pushPrompt({ kind: "backup-day", rec: r });
+    }).catch(() => {});
+    void api.onNavigate((p) => {
+      if ((PAGES as string[]).includes(p)) setPage(p as Page);
+    }).then((u) => unlisteners.push(u));
     return () => unlisteners.forEach((u) => u());
   }, [refresh, toast, pushPrompt, offerVaultReview]);
 
@@ -228,6 +245,8 @@ export default function App() {
         {page === "jobs" && <Jobs store={store} />}
         {page === "catalog" && <Catalog store={store} />}
         {page === "duplicates" && <Duplicates store={store} />}
+        {page === "sessions" && <Sessions store={store} />}
+        {page === "settings" && <Settings store={store} />}
       </main>
       <Prompts prompts={prompts} dismiss={dismiss} store={store} />
       <div className="toasts">

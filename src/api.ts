@@ -118,6 +118,41 @@ export interface PlanSummary {
   done: number;
 }
 
+export interface Settings {
+  start_with_windows: boolean;
+  close_to_tray: boolean;
+  notifications: boolean;
+  recommend_weeks: number[];
+  last_recommended: string | null;
+}
+
+export interface RecommendedSource {
+  location_id: string;
+  name: string;
+  kind: LocationKind;
+  online: boolean;
+  count: number;
+  bytes: number;
+}
+
+export interface RecommendedTarget {
+  location_id: string;
+  name: string;
+  kind: LocationKind;
+  online: boolean;
+  sources: RecommendedSource[];
+  pending: number;
+  approved: number;
+  bytes: number;
+}
+
+export interface Recommendation {
+  today: string;
+  backup_day: boolean;
+  next_backup_day: string | null;
+  targets: RecommendedTarget[];
+}
+
 export interface FolderVault {
   folder: string;
   location_id: string | null;
@@ -287,6 +322,9 @@ export const api = {
   setFolderVault: (folder: string, locationId: string | null) =>
     invoke<void>("set_folder_vault", { folder, locationId }),
   listSessions: (limit = 20) => invoke<Session[]>("list_sessions", { limit }),
+  getSettings: () => invoke<Settings>("get_settings"),
+  setSettings: (settings: Settings) => invoke<Settings>("set_settings", { settings }),
+  recommendation: () => invoke<Recommendation>("recommendation"),
 
   pickFolder: async (title?: string): Promise<string | null> => {
     const picked = await open({ directory: true, multiple: false, title });
@@ -301,6 +339,10 @@ export const api = {
     listen<JobProgress>("apply-progress", (e) => cb(e.payload)),
   onDriveEvent: (cb: (e: DriveEvent) => void): Promise<UnlistenFn> =>
     listen<DriveEvent>("drive-event", (e) => cb(e.payload)),
+  onRecommendation: (cb: (r: Recommendation) => void): Promise<UnlistenFn> =>
+    listen<Recommendation>("recommendation", (e) => cb(e.payload)),
+  onNavigate: (cb: (page: string) => void): Promise<UnlistenFn> =>
+    listen<string>("navigate", (e) => cb(e.payload)),
   onPlanUpdated: (cb: (p: PlanSummary) => void): Promise<UnlistenFn> =>
     listen<PlanSummary>("plan-updated", (e) => cb(e.payload)),
 };

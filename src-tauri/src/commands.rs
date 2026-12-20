@@ -3,6 +3,7 @@
 use crate::models::*;
 use crate::{compare, db, layout, locations, ops, AppState};
 use crate::roles;
+use crate::schedule;
 use anyhow::anyhow;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -198,6 +199,36 @@ pub fn set_folder_vault(app: AppHandle, state: State<AppState>, folder: String, 
 pub fn list_sessions(state: State<AppState>, limit: Option<i64>) -> CmdResult<Vec<Session>> {
     let conn = state.db.conn().map_err(err)?;
     db::list_sessions(&conn, limit.unwrap_or(20)).map_err(err)
+}
+
+// ------------------------------------------------------------------ settings
+
+#[tauri::command]
+pub fn get_settings(state: State<AppState>) -> CmdResult<Settings> {
+    let conn = state.db.conn().map_err(err)?;
+    schedule::settings(&conn).map_err(err)
+}
+
+#[tauri::command]
+pub fn set_settings(app: AppHandle, state: State<AppState>, settings: Settings) -> CmdResult<Settings> {
+    let conn = state.db.conn().map_err(err)?;
+    schedule::save_settings(&conn, &settings).map_err(err)?;
+    crate::tray::sync_autostart(&app, settings.start_with_windows);
+    schedule::settings(&conn).map_err(err)
+}
+
+/// The backup calendar and which drives should meet, from the waiting
+/// changes.
+#[tauri::command]
+pub fn recommendation(state: State<AppState>) -> CmdResult<Recommendation> {
+    let conn = state.db.conn().map_err(err)?;
+    let disks = locations::list_disks();
+    let mut locs = db::list_locations(&conn).map_err(err)?;
+    for l in locs.iter_mut() {
+        locations::resolve(l, &disks);
+    }
+    let settings = schedule::settings(&conn).map_err(err)?;
+    schedule::recommendation(&conn, &locs, schedule::today(), &settings.recommend_weeks).map_err(err)
 }
 
 #[tauri::command]

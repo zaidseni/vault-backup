@@ -240,6 +240,50 @@ pub struct FolderVault {
     pub location_id: Option<String>,
 }
 
+/// User preferences (stored in the settings table).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Settings {
+    pub start_with_windows: bool,
+    pub close_to_tray: bool,
+    pub notifications: bool,
+    /// Which Sundays of the month are backup days (1-5).
+    pub recommend_weeks: Vec<u8>,
+    pub last_recommended: Option<String>,
+}
+
+/// A source drive that holds files waiting for a target.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecommendedSource {
+    pub location_id: String,
+    pub name: String,
+    pub kind: String,
+    pub online: bool,
+    pub count: i64,
+    pub bytes: i64,
+}
+
+/// A target drive with waiting changes and the drives that must be
+/// connected with it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecommendedTarget {
+    pub location_id: String,
+    pub name: String,
+    pub kind: String,
+    pub online: bool,
+    pub sources: Vec<RecommendedSource>,
+    pub pending: i64,
+    pub approved: i64,
+    pub bytes: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Recommendation {
+    pub today: String,
+    pub backup_day: bool,
+    pub next_backup_day: Option<String>,
+    pub targets: Vec<RecommendedTarget>,
+}
+
 /// One backup session: approved changes applied on a connected drive.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Session {

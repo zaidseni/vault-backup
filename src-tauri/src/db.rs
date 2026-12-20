@@ -65,6 +65,10 @@ CREATE TABLE IF NOT EXISTS actions (
     note TEXT,
     UNIQUE(kind, target_location_id, target_rel, source_location_id)
 );
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS folder_vaults (
     folder TEXT PRIMARY KEY,
     location_id TEXT NOT NULL
@@ -310,6 +314,22 @@ pub fn list_role_changes(c: &Connection, id: &str) -> Result<Vec<RoleChange>> {
         Ok(RoleChange { id: r.get(0)?, location_id: r.get(1)?, old_kind: r.get(2)?, new_kind: r.get(3)?, changed_at: r.get(4)? })
     })?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+// ----------------------------------------------------------------- settings
+
+pub fn all_settings(c: &Connection) -> Result<std::collections::HashMap<String, String>> {
+    let mut st = c.prepare("SELECT key, value FROM settings")?;
+    let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+pub fn set_setting(c: &Connection, key: &str, value: &str) -> Result<()> {
+    c.execute(
+        "INSERT INTO settings(key, value) VALUES(?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, value],
+    )?;
+    Ok(())
 }
 
 // ------------------------------------------------------------ folder vaults

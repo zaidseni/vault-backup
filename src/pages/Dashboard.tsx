@@ -3,6 +3,7 @@ import { api, errorText, type Session } from "../api";
 import { formatBytes, formatCount, formatDate, statusLabel, timeAgo } from "../format";
 import { locationById, type Store } from "../store";
 import { Empty, KindBadge, OnlineDot, Progress, Stat } from "../components/ui";
+import RecommendationPanel from "../components/Recommendation";
 
 export default function Dashboard({ store }: { store: Store }) {
   const { locations, jobs, runs, scans } = store;
@@ -37,6 +38,8 @@ export default function Dashboard({ store }: { store: Store }) {
           sub={store.plan ? `${formatCount(store.plan.pending)} to decide · ${formatCount(store.plan.approved)} approved` : undefined}
         />
       </div>
+
+      <RecommendationPanel store={store} />
 
       {store.plan && store.plan.targets.length > 0 && (
         <section>

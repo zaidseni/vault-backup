@@ -9,7 +9,9 @@ mod ops;
 mod plan;
 mod roles;
 mod scan;
+mod schedule;
 mod sync;
+mod tray;
 mod watch;
 
 use std::collections::HashMap;
@@ -29,6 +31,11 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            Some(vec!["--minimized"]),
+        ))
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             let db = db::Db::open(&dir)?;
@@ -36,9 +43,11 @@ pub fn run() {
                 db,
                 ops: Mutex::new(HashMap::new()),
             });
+            tray::setup(app.handle())?;
             watch::start(app.handle().clone());
             Ok(())
         })
+        .on_window_event(tray::on_window_event)
         .invoke_handler(tauri::generate_handler![
             commands::list_disks,
             commands::list_locations,
@@ -48,6 +57,9 @@ pub fn run() {
             commands::folder_vaults,
             commands::set_folder_vault,
             commands::list_sessions,
+            commands::get_settings,
+            commands::set_settings,
+            commands::recommendation,
             commands::remove_location,
             commands::start_scan,
             commands::cancel_op,

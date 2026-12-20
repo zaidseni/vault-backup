@@ -1,6 +1,6 @@
 import type { Job, JobProgress, Location, PlanSummary, ScanProgress } from "./api";
 
-export type Page = "dashboard" | "locations" | "pending" | "jobs" | "catalog" | "duplicates";
+export type Page = "dashboard" | "locations" | "pending" | "jobs" | "catalog" | "duplicates" | "sessions" | "settings";
 
 export interface Toast {
   id: number;

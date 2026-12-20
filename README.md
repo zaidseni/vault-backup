@@ -50,7 +50,8 @@ where erased and released files wait.
   and moves on at the next backup day. One copy per file on the vaults.
 - **Library**: browse every file the app has ever seen, even on a drive in the
   drawer; see what each vault holds and find duplicate folders across vaults.
-- **Safety**: nothing is ever deleted outright. Erases go to the drive's trash,
+- **Safety**: the computer is kept awake while a backup runs (the screen may
+  still turn off). Nothing is ever deleted outright. Erases go to the drive's trash,
   listed and restorable. Copies are verified with BLAKE3 checksums. Files
   changed on a vault after the source are reported, never overwritten silently.
 - **Drive identity and health**: drives are recognised by their marker, not the

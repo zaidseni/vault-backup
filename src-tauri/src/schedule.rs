@@ -59,6 +59,7 @@ pub fn settings(conn: &Connection) -> Result<Settings> {
         default_conflict: map.get("default_conflict").cloned().filter(|v| crate::engine::Policy::ALL.contains(&v.as_str())).unwrap_or_else(|| "ask".to_string()),
         trash_keep_days: num(&map, "trash_keep_days", 0) as u32,
         pause_auto_scans: flag("pause_auto_scans", false),
+        keep_awake: flag("keep_awake", true),
         theme: map.get("theme").cloned().filter(|t| matches!(t.as_str(), "system" | "dark" | "light")).unwrap_or_else(|| "system".to_string()),
         ui_scale: num(&map, "ui_scale", 100).clamp(90, 130) as u32,
     })
@@ -95,6 +96,7 @@ pub fn save_settings(conn: &Connection, s: &Settings) -> Result<()> {
     db::set_setting(conn, "default_conflict", if s.default_conflict == "ask" { "ask" } else { policy.as_str() })?;
     db::set_setting(conn, "trash_keep_days", &s.trash_keep_days.to_string())?;
     db::set_setting(conn, "pause_auto_scans", if s.pause_auto_scans { "1" } else { "0" })?;
+    db::set_setting(conn, "keep_awake", if s.keep_awake { "1" } else { "0" })?;
     db::set_setting(conn, "theme", if matches!(s.theme.as_str(), "dark" | "light") { &s.theme } else { "system" })?;
     db::set_setting(conn, "ui_scale", &s.ui_scale.clamp(90, 130).to_string())?;
     Ok(())

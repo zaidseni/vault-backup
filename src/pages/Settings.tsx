@@ -180,6 +180,10 @@ export default function Settings({ store }: { store: Store }) {
           <input type="checkbox" disabled={busy} checked={settings.notifications} onChange={(e) => save({ ...settings, notifications: e.target.checked })} />
           <span>Windows notifications on backup days</span>
         </label>
+        <label className="field check">
+          <input type="checkbox" disabled={busy} checked={settings.keep_awake} onChange={(e) => save({ ...settings, keep_awake: e.target.checked })} />
+          <span>Keep the computer awake while a backup, scan or job runs (the screen may still turn off)</span>
+        </label>
         <p className="small muted">The app only watches for drives and scans them while it runs; nothing is copied or erased without your approval.</p>
       </div>
 

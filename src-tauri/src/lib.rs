@@ -12,6 +12,7 @@ mod locations;
 mod models;
 mod ops;
 mod plan;
+mod power;
 mod roles;
 mod rules;
 mod scan;

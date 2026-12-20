@@ -220,6 +220,9 @@ pub fn set_settings(app: AppHandle, state: State<AppState>, settings: Settings) 
     let conn = state.db.conn().map_err(err)?;
     schedule::save_settings(&conn, &settings).map_err(err)?;
     crate::tray::sync_autostart(&app, settings.start_with_windows);
+    // Apply the keep-awake choice to whatever is running right now.
+    let running = state.ops.lock().map(|o| !o.is_empty()).unwrap_or(false);
+    crate::power::sync(&app, running);
     schedule::settings(&conn).map_err(err)
 }
 

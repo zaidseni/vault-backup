@@ -93,6 +93,16 @@ unmodified 64-bit `smartctl.exe` and `drivedb.h` from smartmontools 7.5,
 installs the folder as `smartctl\` beside the exe, where health.rs looks
 first.
 
+Keep-awake (added 2026-12-20 after the "is it safe to sleep?" question):
+`power.rs` holds a system-required power request (PowerCreateRequest, the
+kind a download holds; visible in `powercfg /requests`) while any
+operation is registered in `ops`, and clears it when the last one ends.
+The screen may still turn off; only sleep is held back. Settings →
+Background has the switch (`keep_awake`, on by default). Sleep or a lock
+never damages a vault anyway: copies go through a `.vbtmp` file that is
+flushed, verified and only then renamed, and a cut copy comes back as a
+pending change.
+
 M8 left out: the *mirror* mode (erasing from the vault what a device
 dropped goes against the archive purpose, so rules only add and update;
 the column exists for later), per-rule schedules (the Sunday rhythm stays

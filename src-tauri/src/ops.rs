@@ -30,6 +30,8 @@ pub fn register_with(app: &AppHandle, key: &str, paths: Vec<String>) -> Result<O
     }
     let flags = OpFlags { paths: Arc::new(paths), ..Default::default() };
     ops.insert(key.to_string(), flags.clone());
+    drop(ops);
+    crate::power::sync(app, true);
     Ok(flags)
 }
 
@@ -70,11 +72,14 @@ pub fn states(app: &AppHandle) -> Vec<OpState> {
 }
 
 pub fn unregister(app: &AppHandle, key: &str) {
+    let mut any = false;
     if let Some(state) = app.try_state::<AppState>() {
         if let Ok(mut ops) = state.ops.lock() {
             ops.remove(key);
+            any = !ops.is_empty();
         }
     }
+    crate::power::sync(app, any);
 }
 
 pub fn is_running(app: &AppHandle, key: &str) -> bool {

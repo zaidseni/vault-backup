@@ -650,6 +650,10 @@ pub struct Settings {
     /// Days a trash batch is kept before automatic purge; 0 = only by hand.
     pub trash_keep_days: u32,
     pub pause_auto_scans: bool,
+    /// Hold a system-required power request while something runs, so a
+    /// laptop does not sleep mid-backup.
+    #[serde(default = "default_true")]
+    pub keep_awake: bool,
     /// "system" | "dark" | "light".
     #[serde(default = "default_theme")]
     pub theme: String,

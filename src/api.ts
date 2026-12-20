@@ -238,6 +238,7 @@ export interface Settings {
   default_conflict: ConflictPolicy;
   trash_keep_days: number;
   pause_auto_scans: boolean;
+  keep_awake: boolean;
   theme: "system" | "dark" | "light";
   ui_scale: number;
 }

@@ -5,12 +5,13 @@
 //!
 //! Routing (see docs/PROJECT.md, section 4):
 //! - With a staging drive registered, new and changed files from devices and
-//!   the cloud folder go to the staging drive first. A direct copy to the
-//!   vault is proposed as well only when the staging drive is not connected
-//!   while the source and the vault are, clearly marked as the exception.
-//! - Files on the staging drive go to the vault the user assigned for their
-//!   top-level folder (or, until one is assigned, to the vault with the most
-//!   free space, marked as a suggestion).
+//!   the cloud folder go to the staging drive first, unless the source and
+//!   its vault are both connected: then the copy goes straight to the vault
+//!   and the transit drive is left alone (design v4 §8, step 4).
+//! - The vault for a device file follows the hierarchy: the backup rule for
+//!   that device folder, the folder's assigned vault, the vault that already
+//!   holds that folder, then the vault with the most free space (marked as a
+//!   suggestion). Dismissed rules and their exclusions keep files out.
 //! - A staged copy whose vault copy is in place is released (moved to the
 //!   staging drive's trash).
 //! - Retired vaults are copied straight to a vault in service.
@@ -20,6 +21,7 @@
 use crate::db::{self, Db};
 use crate::models::*;
 use crate::roles;
+use crate::rules::PlanRule;
 use anyhow::Result;
 use rusqlite::{params, Connection};
 use std::collections::{HashMap, HashSet};
@@ -37,6 +39,10 @@ struct Ctx<'a> {
     /// Drives whose record is recent enough to justify erasing a copy
     /// elsewhere: connected now, or seen within `FRESH_DAYS`.
     fresh: HashMap<&'a str, bool>,
+    /// Backup rules by (device id, lower-case folder).
+    rules: HashMap<(String, String), PlanRule>,
+    /// The vault holding the most files of each standard folder.
+    neighbours: HashMap<String, (String, i64)>,
 }
 
 /// How long a vault's record stays trustworthy as the reason to erase a
@@ -80,6 +86,32 @@ impl Ctx<'_> {
         choose_vault(&self.vaults).map(|v| (v, false))
     }
 
+    fn rule_for(&self, src_id: &str, rel: &str) -> Option<&PlanRule> {
+        let folder = rel.split('/').next().unwrap_or("").to_lowercase();
+        self.rules.get(&(src_id.to_string(), folder))
+    }
+
+    /// The hierarchy for a device file: its rule's vault, the folder's
+    /// assigned vault, the vault that already holds the folder, then free
+    /// space. Returns the vault and the note for the reason.
+    fn vault_for_src(&self, src_id: &str, rel: &str) -> Option<(&Location, String)> {
+        let folder = rel.split('/').next().unwrap_or("");
+        if let Some(vid) = self.rule_for(src_id, rel).and_then(|r| r.vault_id.as_ref()) {
+            if let Some(v) = self.vaults.iter().find(|v| &v.id == vid) {
+                return Some((v, format!("; the rule for {folder} on {} sends it here", self.name(src_id))));
+            }
+        }
+        if let Some((v, true)) = self.vault_for(rel) {
+            return Some((v, format!("; {}", self.assignment_note(rel, true))));
+        }
+        if let Some((vid, n)) = self.neighbours.get(&crate::library::top_folder(rel)) {
+            if let Some(v) = self.vaults.iter().find(|v| &v.id == vid) {
+                return Some((v, format!("; {} already holds {n} file{} of {folder}; assign a vault for {folder} to change", v.name, if *n == 1 { "" } else { "s" })));
+            }
+        }
+        self.vault_for(rel).map(|(v, a)| (v, format!("; {}", self.assignment_note(rel, a))))
+    }
+
     fn assignment_note(&self, rel: &str, assigned: bool) -> String {
         let folder = rel.split('/').next().unwrap_or("");
         if assigned {
@@ -117,7 +149,9 @@ pub fn rebuild_with(db: &Db, locs: Vec<Location>) -> Result<usize> {
     let online: HashMap<&str, bool> = locs.iter().map(|l| (l.id.as_str(), l.online)).collect();
     let fresh: HashMap<&str, bool> = locs.iter().map(|l| (l.id.as_str(), record_is_fresh(l))).collect();
     let assignments = db::folder_vaults(&conn)?;
-    let ctx = Ctx { vaults, staging, clouds, assignments, names, online, fresh };
+    let rules = crate::rules::planner_rules(&conn)?;
+    let neighbours = crate::rules::folder_holders(&conn)?;
+    let ctx = Ctx { vaults, staging, clouds, assignments, names, online, fresh, rules, neighbours };
     let mut out: Vec<NewAction> = Vec::new();
     if !ctx.vaults.is_empty() || ctx.staging.is_some() {
         route_sources(&conn, &ctx, &mut out)?;
@@ -222,6 +256,19 @@ fn route_sources(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) -> Resu
         .collect::<rusqlite::Result<_>>()?;
     for (src_id, rel, size, mtime, src_kind, retired) in rows {
         let src_online = ctx.is_online(&src_id);
+        if src_kind == roles::DEVICE {
+            if let Some(r) = ctx.rule_for(&src_id, &rel) {
+                if r.dismissed {
+                    continue; // the owner chose not to back this folder up from this device
+                }
+                if let Some(x) = &r.excluder {
+                    let name = rel.rsplit('/').next().unwrap_or(&rel);
+                    if x.is_excluded(&rel, name) {
+                        continue;
+                    }
+                }
+            }
+        }
         let origin = if retired != 0 {
             format!("retired vault {}", ctx.name(&src_id))
         } else if src_kind == roles::CLOUD {
@@ -271,6 +318,7 @@ fn route_sources(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) -> Resu
         // Where would it go on a vault?
         let vault_target: Option<(&Location, String)> = match holder {
             Some((vid, _, _)) => ctx.vaults.iter().find(|v| &v.id == vid).map(|v| (*v, String::new())),
+            None if src_kind == roles::DEVICE => ctx.vault_for_src(&src_id, &rel),
             None => ctx.vault_for(&rel).map(|(v, assigned)| (v, format!("; {}", ctx.assignment_note(&rel, assigned)))),
         };
 
@@ -281,15 +329,18 @@ fn route_sources(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) -> Resu
                 if up_to_date(on_stage, size, mtime) {
                     continue; // staged already: staging_to_vault takes it from here
                 }
+                // Source and vault both connected: straight to the vault, the
+                // transit drive is left alone (design v4 §8, step 4).
+                if let Some((v, note)) = &vault_target {
+                    if src_online && v.online {
+                        let via = if stage.online { "" } else { " (direct: the staging drive is not needed while both are connected)" };
+                        out.push(action(direct_kind, &v.id, &rel, &src_id, size, format!("{}{}{}", direct_reason(""), note, via)));
+                        continue;
+                    }
+                }
                 let kind = if on_stage.is_some() { "replace" } else { "copy" };
                 let what = if is_update { "newer version" } else { "new file" };
                 out.push(action(kind, &stage.id, &rel, &src_id, size, format!("To the staging drive: {what} from {origin}, not on any vault yet")));
-                // The exception: staging away, source and vault connected.
-                if let Some((v, note)) = &vault_target {
-                    if !stage.online && src_online && v.online {
-                        out.push(action(direct_kind, &v.id, &rel, &src_id, size, format!("Direct copy, staging drive not connected. {}{}", direct_reason(""), note)));
-                    }
-                }
             }
             None => {
                 if let Some((v, note)) = &vault_target {
@@ -587,7 +638,7 @@ mod tests {
         let conflict = find(&actions, "conflict", "vaulta", "Documents/old.txt").expect("older device copy is a conflict");
         assert!(conflict.reason.contains("newer than the one on PHONE"), "{}", conflict.reason);
         let new = find(&actions, "copy", "vaulta", "Pictures/new.jpg").expect("suggested vault");
-        assert!(new.reason.contains("suggested by free space"), "{}", new.reason);
+        assert!(new.reason.contains("already holds 1 file of Pictures"), "{}", new.reason);
         assert!(find(&actions, "replace", "vaulta", "Documents/report.docx").is_some());
         let clip_delete = find(&actions, "delete", "vaulta", "Videos/clip.mp4").expect("older copy erased");
         assert_eq!((clip_delete.source_location_id.as_str(), clip_delete.source_rel.as_str()), ("vaultb", "Videos/clip.mp4"), "the keeper is recorded");
@@ -661,8 +712,8 @@ mod tests {
 
         rebuild_with(&db, locs.clone()).unwrap();
         let actions = db::list_actions(&c, None, None, 100).unwrap();
-        assert!(find(&actions, "copy", "stage", "Pictures/b.jpg").is_some(), "{actions:?}");
-        assert!(find(&actions, "copy", "vaulta", "Pictures/b.jpg").is_none(), "staging is connected: no direct copy");
+        assert!(find(&actions, "copy", "stage", "Pictures/b.jpg").is_none(), "device and vault connected: the transit drive is left alone {actions:?}");
+        assert!(find(&actions, "copy", "vaulta", "Pictures/b.jpg").is_some(), "device and vault connected: direct copy");
         assert!(find(&actions, "copy", "stage", "Pictures/a.jpg").is_none(), "already staged");
         let a = find(&actions, "copy", "vaulta", "Pictures/a.jpg").expect("staged file goes to the vault");
         assert_eq!(a.source_location_id, "stage");
@@ -671,18 +722,28 @@ mod tests {
         assert!(rel.reason.contains("VAULTA"));
         let moved = find(&actions, "copy", "vaulta", "Videos/e.mp4").expect("retired vault goes direct");
         assert_eq!(moved.source_location_id, "oldvault");
-        let upd = find(&actions, "copy", "stage", "Documents/r.docx").expect("newer version staged");
-        assert!(upd.reason.contains("newer version"));
-        assert!(find(&actions, "replace", "vaulta", "Documents/r.docx").is_none(), "no direct update while staging is connected");
+        let upd = find(&actions, "replace", "vaulta", "Documents/r.docx").expect("newer version goes straight to the connected vault");
+        assert!(upd.reason.contains("Newer version"));
+        assert!(find(&actions, "copy", "stage", "Documents/r.docx").is_none());
         assert_eq!(actions.len(), 6, "{actions:?}");
 
-        // Staging drive away, device and vault connected: the direct copy appears as the exception.
+        // Vault away, staging connected: new files go to the transit drive.
+        locs.iter_mut().find(|l| l.id == "vaulta").unwrap().online = false;
+        rebuild_with(&db, locs.clone()).unwrap();
+        let actions = db::list_actions(&c, None, None, 100).unwrap();
+        assert!(find(&actions, "copy", "vaulta", "Pictures/b.jpg").is_none(), "vault away: no direct copy");
+        assert!(find(&actions, "copy", "stage", "Pictures/b.jpg").is_some(), "staged instead {actions:?}");
+        let upd = find(&actions, "copy", "stage", "Documents/r.docx").expect("newer version staged");
+        assert!(upd.reason.contains("newer version"));
+
+        // Staging away too, vault back: direct again, with the note.
+        locs.iter_mut().find(|l| l.id == "vaulta").unwrap().online = true;
         locs.iter_mut().find(|l| l.id == "stage").unwrap().online = false;
         rebuild_with(&db, locs.clone()).unwrap();
         let actions = db::list_actions(&c, None, None, 100).unwrap();
-        let direct = find(&actions, "copy", "vaulta", "Pictures/b.jpg").expect("direct exception");
-        assert!(direct.reason.starts_with("Direct copy, staging drive not connected"));
-        assert!(find(&actions, "copy", "stage", "Pictures/b.jpg").is_some(), "the staging proposal stays");
+        let direct = find(&actions, "copy", "vaulta", "Pictures/b.jpg").expect("direct copy");
+        assert!(direct.reason.contains("staging drive is not needed"), "{}", direct.reason);
+        assert!(find(&actions, "copy", "stage", "Pictures/b.jpg").is_none(), "no staging proposal while the vault is here");
         assert!(find(&actions, "replace", "vaulta", "Documents/r.docx").is_some());
         drop(c);
         drop(db);

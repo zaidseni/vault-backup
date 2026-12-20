@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api, errorText, type FolderProtection } from "../api";
+import { api, errorText, type FolderProtection, type Rule } from "../api";
 import { formatBytes, formatCount, timeAgo } from "../format";
 import type { Store } from "../store";
 import { DriveName, Empty, Help, PageHead, Progress } from "../components/ui";
@@ -19,6 +19,12 @@ export default function Dashboard({ store }: { store: Store }) {
 
   const toDecide = store.plan?.pending ?? 0;
   const approved = store.plan?.approved ?? 0;
+  const [proposedRules, setProposedRules] = useState<Rule[]>([]);
+  useEffect(() => {
+    if (!locations.some((l) => l.kind === "device")) { setProposedRules([]); return; }
+    api.listRules().then((rs) => setProposedRules(rs.filter((r) => r.status === "proposed"))).catch(() => setProposedRules([]));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [protKey]);
 
   return (
     <div className="page">
@@ -65,6 +71,15 @@ export default function Dashboard({ store }: { store: Store }) {
                 {approved > 0 && <span className="muted"> · {formatCount(approved)} approved, waiting for a drive</span>}
               </div>
               <button className="btn btn-sm btn-primary" onClick={() => store.go("pending")}>Review</button>
+            </div>
+          )}
+          {proposedRules.length > 0 && (
+            <div className="panel row-between" style={{ marginTop: 10 }}>
+              <div>
+                <b>{formatCount(proposedRules.length)} folder{proposedRules.length === 1 ? "" : "s"} need{proposedRules.length === 1 ? "s" : ""} a backup rule</b>
+                <span className="muted"> · {proposedRules.slice(0, 3).map((r) => `${r.folder} on ${r.device_name}`).join(", ")}{proposedRules.length > 3 ? ", …" : ""}</span>
+              </div>
+              <button className="btn btn-sm" onClick={() => store.go("rules")}>Decide</button>
             </div>
           )}
         </section>

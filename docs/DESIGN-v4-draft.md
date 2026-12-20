@@ -1,7 +1,8 @@
 # Vault Backup v4: design draft (2026-12-20)
 
 Status: decisions taken 2026-12-20 (section 11); **M6 built and committed
-2026-12-20 (6925a72)**; **M7 built 2026-12-20** (see "M7 built" below).
+2026-12-20 (6925a72)**; **M7 built and committed 2026-12-20 (a0edd8e)**;
+**M8 built 2026-12-20** (see "M8 built" below).
 M6 delivered: icon-rail sidebar (`Ctrl+B`, remembered),
 `?` popovers instead of page paragraphs, drive identity by volume serial and
 hardware serial with "formatted drive" re-adoption, Drives & vaults as a table
@@ -43,6 +44,42 @@ M7 left out: the head-hash prefilter (the catalog's full BLAKE3 is the cache),
 similar-photo matching, thumbnails, and "propose a move to another vault"
 (belongs with M8's rules). The Overview's protection bars open the Library at
 that folder.
+
+M8 built 2026-12-20: `src-tauri/src/rules.rs`, a `rules` table and
+`src/pages/Rules.tsx` ("Backup rules" replaces "Manual jobs" in the sidebar;
+the jobs page lives on inside it as a collapsed "Manual jobs" group).
+**Proposals**: every standard folder found on a device without a rule gets a
+proposed rule with the vault from step 3 of the hierarchy (assigned vault,
+then the vault already holding that folder, then the connected vault with
+the most free space, then the one with the most free space last seen) and
+the reason; proposals are refreshed whenever rules are listed and after each
+device scan. Accept, edit (vault, exclusions, auto-run) or dismiss; dismissed
+folders are left out of the plan and can be restored. **Planner**: device
+files follow the rule's vault first, then the assignment, then the
+neighbours, then free space (reasons say which); dismissed rules and their
+exclusion patterns keep files out; and when the device and its vault are
+both connected the copy goes straight to the vault whatever the staging
+drive does (step 4), otherwise to the staging drive as before. **Run**: a
+rule's "Copy now" (vault connected) or "Stage now" (vault away, staging
+connected) approves the planner's copies for that device folder and starts
+the apply; nothing but copies and updates is ever approved by a rule.
+**Hierarchy prompt**: after a device scan the window gets a device report
+(files not on a vault, per target what the planner lined up, folders
+without a rule) and shows "PHONE scanned: Big vault is connected: 312 files
+can go straight to it [Copy now]" / "Big vault is away. 312 files can wait
+on the transit drive [Stage now]" / "2 folders have no backup rule yet".
+**Auto-run** (D3): per rule, off by default; when on, the copies to a
+connected vault are approved and applied right after the device scan and a
+notice reports it. **History**: the drive panel's History now lists scans,
+applied sessions, files received and sent per source or target, manual
+jobs and role changes (one query over the existing tables; no
+`drive_events` table was needed). The Overview's Next block counts folders
+that need a rule.
+
+M8 left out: the *mirror* mode (erasing from the vault what a device
+dropped goes against the archive purpose, so rules only add and update;
+the column exists for later), per-rule schedules (the Sunday rhythm stays
+global), and health events in the history (health is not stored).
 
 ## 0. What prompted it
 

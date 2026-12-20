@@ -412,3 +412,11 @@ tr.muted td { opacity: .6; }
 .pair-text { min-width: 0; flex: 1; word-break: break-all; }
 .dedup-opts select { width: auto; }
 .dedup-tie label { white-space: nowrap; }
+
+/* ---- v4 Backup rules ---- */
+.embedded { display: flex; flex-direction: column; gap: 14px; padding-top: 6px; }
+.rule-card .card-head { flex-wrap: wrap; }
+.rule-title { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.report-lines { display: flex; flex-direction: column; gap: 8px; margin: 0 0 12px; }
+.report-lines li { gap: 12px; }
+.form-grid code { font-size: 12px; background: var(--bg-3); padding: 0 4px; border-radius: 4px; }

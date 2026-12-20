@@ -399,6 +399,114 @@ pub struct DupPair {
     pub sample: Vec<DupSample>,
 }
 
+// ------------------------------------------------------------ backup rules
+
+/// "Folder X of device D goes to vault V" (design v4 §8).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Rule {
+    pub id: String,
+    pub device_location_id: String,
+    pub device_name: String,
+    pub device_online: bool,
+    pub folder: String,
+    pub vault_location_id: Option<String>,
+    pub vault_name: Option<String>,
+    pub vault_online: bool,
+    /// Only "add" (copy new and changed files, never erase) for now.
+    pub mode: String,
+    pub excludes: Vec<String>,
+    /// Run without asking when the device and the vault are both connected.
+    pub auto_run: bool,
+    /// "proposed" | "active" | "dismissed"
+    pub status: String,
+    /// Why the vault was proposed.
+    pub reason: String,
+    pub created_at: String,
+    pub updated_at: String,
+    /// Files under the folder on the device, and those not on any vault.
+    pub files: i64,
+    pub bytes: i64,
+    pub waiting_files: i64,
+    pub waiting_bytes: i64,
+    /// When a copy from this folder last finished.
+    pub last_copy: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RuleInput {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub device_location_id: String,
+    pub folder: String,
+    #[serde(default)]
+    pub vault_location_id: Option<String>,
+    #[serde(default)]
+    pub excludes: Vec<String>,
+    #[serde(default)]
+    pub auto_run: bool,
+    /// Omitted: active.
+    #[serde(default)]
+    pub status: Option<String>,
+}
+
+/// One folder of a freshly scanned device.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DeviceFolder {
+    pub folder: String,
+    pub files: i64,
+    pub bytes: i64,
+    pub waiting_files: i64,
+    pub waiting_bytes: i64,
+    /// "none" | "proposed" | "active" | "dismissed"
+    pub rule_status: String,
+    pub reason: String,
+    pub target_location_id: Option<String>,
+    pub target_name: Option<String>,
+    pub target_online: bool,
+}
+
+/// Copies the planner has lined up from a device to one target.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TargetSummary {
+    pub location_id: String,
+    pub name: String,
+    pub kind: String,
+    pub online: bool,
+    pub files: i64,
+    pub bytes: i64,
+}
+
+/// What a device needs after its scan: the hierarchy prompt's facts.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DeviceReport {
+    pub location: Location,
+    pub folders: Vec<DeviceFolder>,
+    pub waiting_files: i64,
+    pub waiting_bytes: i64,
+    pub targets: Vec<TargetSummary>,
+    /// The staging (transit) drive, when one is registered.
+    pub staging: Option<TargetSummary>,
+    /// Folders without an accepted rule.
+    pub new_rules: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RuleRun {
+    pub approved: i64,
+    pub target_location_id: Option<String>,
+    pub target_name: Option<String>,
+    pub op_id: Option<String>,
+    pub message: String,
+}
+
+/// One line of a drive's history (scans, sessions, rule runs, jobs, roles).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DriveEventRow {
+    pub at: String,
+    pub kind: String,
+    pub text: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DupReport {
     pub pairs: Vec<DupPair>,

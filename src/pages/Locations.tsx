@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { confirm } from "@tauri-apps/plugin-dialog";
-import { api, errorText, type DiskInfo, type DriveHealth, type Location, type LocationKind, type RoleChange, type TrashBatch } from "../api";
+import { api, errorText, type DiskInfo, type DriveEventRow, type DriveHealth, type Location, type LocationKind, type TrashBatch } from "../api";
 import { formatBytes, formatCount, formatDate, timeAgo } from "../format";
 import type { Store } from "../store";
 import { DriveName, Empty, Help, HealthLight, KindBadge, LIGHT_LABEL, OnlineDot, PageHead, Progress, ROLE_LABEL, roleLabel, whereNow } from "../components/ui";
@@ -286,7 +286,7 @@ function DriveRow({ l, store, open, toggle }: { l: Location; store: Store; open:
 function DrivePanel({ l, store }: { l: Location; store: Store }) {
   const [name, setName] = useState(l.name);
   const [kind, setKind] = useState<LocationKind>(l.kind);
-  const [history, setHistory] = useState<RoleChange[] | null>(null);
+  const [history, setHistory] = useState<DriveEventRow[] | null>(null);
   const [trash, setTrash] = useState<TrashBatch[] | null>(null);
   const [tools, setTools] = useState(false);
   const [reading, setReading] = useState(false);
@@ -384,7 +384,7 @@ function DrivePanel({ l, store }: { l: Location; store: Store }) {
 
   const loadHistory = async () => {
     try {
-      setHistory(await api.roleHistory(l.id));
+      setHistory(await api.driveHistory(l.id));
     } catch (e) {
       store.toast(errorText(e), "error");
     }
@@ -510,10 +510,13 @@ function DrivePanel({ l, store }: { l: Location; store: Store }) {
         </div>
       )}
       {history && (
-        <ul className="role-history small muted">
-          {history.length === 0 && <li>Registered as {roleLabel(l.kind).toLowerCase()} on {formatDate(l.created_at)}; no role changes.</li>}
-          {history.map((h) => <li key={h.id}>{formatDate(h.changed_at)}: {roleLabel(h.old_kind).toLowerCase()} → {roleLabel(h.new_kind).toLowerCase()}</li>)}
-        </ul>
+        <div className="subpanel">
+          <b className="small">History</b>
+          <ul className="role-history small muted">
+            <li>Registered as {roleLabel(l.kind).toLowerCase()} on {formatDate(l.created_at)}.</li>
+            {history.map((h, i) => <li key={i} title={h.kind}><span className="mono">{formatDate(h.at)}</span> · {h.text}</li>)}
+          </ul>
+        </div>
       )}
       {tools && mount && <DriveTools store={store} mount={mount} />}
     </div>

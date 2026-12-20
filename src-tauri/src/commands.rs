@@ -826,6 +826,129 @@ pub fn search_files(
     .map_err(err)
 }
 
+// -------------------------------------------------------------------- rules
+
+/// Every backup rule, after proposing one for each device folder without a rule.
+#[tauri::command]
+pub async fn list_rules(state: State<'_, AppState>) -> CmdResult<Vec<Rule>> {
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = db.conn().map_err(err)?;
+        let locs = resolved_locations(&conn).map_err(err)?;
+        crate::rules::sync_proposals(&conn, &locs).map_err(err)?;
+        crate::rules::list_rules(&conn, &locs).map_err(err)
+    })
+    .await
+    .map_err(err)?
+}
+
+/// Create, accept or change a rule; the plan follows it at once.
+#[tauri::command]
+pub fn save_rule(app: AppHandle, state: State<AppState>, rule: RuleInput) -> CmdResult<Rule> {
+    let conn = state.db.conn().map_err(err)?;
+    let locs = resolved_locations(&conn).map_err(err)?;
+    let saved = crate::rules::save_rule(&conn, &locs, &rule).map_err(err)?;
+    drop(conn);
+    ops::rebuild_plan(&app);
+    Ok(saved)
+}
+
+#[tauri::command]
+pub fn set_rule_status(app: AppHandle, state: State<AppState>, id: String, status: String) -> CmdResult<()> {
+    let conn = state.db.conn().map_err(err)?;
+    crate::rules::set_status(&conn, &id, &status).map_err(err)?;
+    drop(conn);
+    ops::rebuild_plan(&app);
+    Ok(())
+}
+
+/// Run one rule now: approve the planner's copies from that device folder to
+/// the rule's vault (or to the staging drive while the vault is away) and
+/// start applying them.
+#[tauri::command]
+pub fn run_rule(app: AppHandle, state: State<AppState>, id: String) -> CmdResult<RuleRun> {
+    let conn = state.db.conn().map_err(err)?;
+    let locs = resolved_locations(&conn).map_err(err)?;
+    let rule = crate::rules::get_rule(&conn, &id).map_err(err)?.ok_or_else(|| "Rule not found".to_string())?;
+    let device = locs.iter().find(|l| l.id == rule.device_location_id).ok_or_else(|| "The device no longer exists".to_string())?;
+    if !device.online {
+        return Err(format!("Connect {} first.", device.name));
+    }
+    let vault = rule.vault_location_id.as_deref().and_then(|v| locs.iter().find(|l| l.id == v));
+    let staging = locs.iter().filter(|l| l.kind == roles::STAGING && l.online).max_by_key(|l| l.free_bytes.unwrap_or(0));
+    let target = match (vault, staging) {
+        (Some(v), _) if v.online => v,
+        (_, Some(s)) => s,
+        (Some(v), None) => return Err(format!("Connect {} (or the staging drive) to run this rule.", v.name)),
+        (None, None) => return Err("Choose a vault for this rule first.".to_string()),
+    };
+    let n = crate::rules::approve_device_actions(&conn, &device.id, &target.id, Some(&rule.folder)).map_err(err)?;
+    drop(conn);
+    let mut run = RuleRun { approved: n as i64, target_location_id: Some(target.id.clone()), target_name: Some(target.name.clone()), op_id: None, message: String::new() };
+    if n == 0 {
+        run.message = format!("Nothing to copy from {} ({}) to {}: everything there is on a vault already, or already approved.", device.name, rule.folder, target.name);
+    } else {
+        match ops::start_apply(&app, target.clone()) {
+            Ok(op) => {
+                run.message = format!("Copying {n} files from {} ({}) to {}…", device.name, rule.folder, target.name);
+                run.op_id = Some(op);
+            }
+            Err(e) => run.message = format!("{n} files approved for {}; {e}", target.name),
+        }
+    }
+    if let Some(summary) = ops::current_plan(&app) {
+        use tauri::Emitter;
+        let _ = app.emit("plan-updated", &summary);
+    }
+    Ok(run)
+}
+
+/// Approve every copy the planner lined up from one device to one target
+/// (the hierarchy prompt's "copy now" / "stage now") and start applying.
+#[tauri::command]
+pub fn approve_device(app: AppHandle, state: State<AppState>, device_id: String, target_id: String) -> CmdResult<RuleRun> {
+    let conn = state.db.conn().map_err(err)?;
+    let target = load_location(&conn, &target_id)?;
+    let device = load_location(&conn, &device_id)?;
+    let n = crate::rules::approve_device_actions(&conn, &device_id, &target_id, None).map_err(err)?;
+    drop(conn);
+    let mut run = RuleRun { approved: n as i64, target_location_id: Some(target.id.clone()), target_name: Some(target.name.clone()), op_id: None, message: String::new() };
+    if n == 0 {
+        run.message = format!("Nothing new to approve from {} for {}.", device.name, target.name);
+    } else {
+        match ops::start_apply(&app, target.clone()) {
+            Ok(op) => {
+                run.message = format!("Copying {n} files from {} to {}…", device.name, target.name);
+                run.op_id = Some(op);
+            }
+            Err(e) => run.message = format!("{n} files approved for {}; {e}", target.name),
+        }
+    }
+    if let Some(summary) = ops::current_plan(&app) {
+        use tauri::Emitter;
+        let _ = app.emit("plan-updated", &summary);
+    }
+    Ok(run)
+}
+
+#[tauri::command]
+pub async fn device_report(state: State<'_, AppState>, device_id: String) -> CmdResult<DeviceReport> {
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = db.conn().map_err(err)?;
+        let locs = resolved_locations(&conn).map_err(err)?;
+        crate::rules::device_report(&conn, &locs, &device_id).map_err(err)
+    })
+    .await
+    .map_err(err)?
+}
+
+#[tauri::command]
+pub fn drive_history(state: State<AppState>, location_id: String, limit: Option<i64>) -> CmdResult<Vec<DriveEventRow>> {
+    let conn = state.db.conn().map_err(err)?;
+    db::drive_history(&conn, &location_id, limit.unwrap_or(100).clamp(1, 1000)).map_err(err)
+}
+
 // ------------------------------------------------------------------ library
 
 /// One folder of the Library: everything the catalog knows under `path`,

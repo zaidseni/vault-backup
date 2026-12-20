@@ -492,6 +492,89 @@ export interface SpaceReport {
   drives: DriveSpace[];
 }
 
+export type RuleStatus = "proposed" | "active" | "dismissed";
+
+/** "Folder X of device D goes to vault V". */
+export interface Rule {
+  id: string;
+  device_location_id: string;
+  device_name: string;
+  device_online: boolean;
+  folder: string;
+  vault_location_id: string | null;
+  vault_name: string | null;
+  vault_online: boolean;
+  mode: string;
+  excludes: string[];
+  auto_run: boolean;
+  status: RuleStatus;
+  reason: string;
+  created_at: string;
+  updated_at: string;
+  files: number;
+  bytes: number;
+  waiting_files: number;
+  waiting_bytes: number;
+  last_copy: string | null;
+}
+
+export interface RuleInput {
+  id?: string | null;
+  device_location_id: string;
+  folder: string;
+  vault_location_id?: string | null;
+  excludes: string[];
+  auto_run: boolean;
+  status?: RuleStatus;
+}
+
+export interface DeviceFolder {
+  folder: string;
+  files: number;
+  bytes: number;
+  waiting_files: number;
+  waiting_bytes: number;
+  rule_status: RuleStatus | "none";
+  reason: string;
+  target_location_id: string | null;
+  target_name: string | null;
+  target_online: boolean;
+}
+
+export interface TargetSummary {
+  location_id: string;
+  name: string;
+  kind: LocationKind;
+  online: boolean;
+  files: number;
+  bytes: number;
+}
+
+/** What a device needs after its scan. */
+export interface DeviceReport {
+  location: Location;
+  folders: DeviceFolder[];
+  waiting_files: number;
+  waiting_bytes: number;
+  targets: TargetSummary[];
+  staging: TargetSummary | null;
+  new_rules: number;
+}
+
+export interface RuleRun {
+  approved: number;
+  target_location_id: string | null;
+  target_name: string | null;
+  op_id: string | null;
+  message: string;
+}
+
+export interface DriveEventRow {
+  at: string;
+  kind: "scan" | "session" | "copy" | "job" | "role";
+  text: string;
+}
+
 export type DedupScope = "within" | "vaults";
 
 export interface DedupOptions {
@@ -623,6 +706,14 @@ export const api = {
   spaceReport: () => invoke<SpaceReport>("space_report"),
   dedupPairs: (opts: DedupOptions, limit = 300) => invoke<DupReport>("dedup_pairs", { opts, limit }),
   dedupErase: (opts: DedupOptions, key: string) => invoke<number>("dedup_erase", { opts, key }),
+
+  listRules: () => invoke<Rule[]>("list_rules"),
+  saveRule: (rule: RuleInput) => invoke<Rule>("save_rule", { rule }),
+  setRuleStatus: (id: string, status: RuleStatus) => invoke<void>("set_rule_status", { id, status }),
+  runRule: (id: string) => invoke<RuleRun>("run_rule", { id }),
+  approveDevice: (deviceId: string, targetId: string) => invoke<RuleRun>("approve_device", { deviceId, targetId }),
+  deviceReport: (deviceId: string) => invoke<DeviceReport>("device_report", { deviceId }),
+  driveHistory: (locationId: string, limit = 100) => invoke<DriveEventRow[]>("drive_history", { locationId, limit }),
   startHashCandidates: () => invoke<string>("start_hash_candidates"),
 
   standardFolders: () => invoke<string[]>("standard_folders"),
@@ -697,6 +788,10 @@ export const api = {
     listen<string>("conflict-closed", (e) => cb(e.payload)),
   onRecommendation: (cb: (r: Recommendation) => void): Promise<UnlistenFn> =>
     listen<Recommendation>("recommendation", (e) => cb(e.payload)),
+  onDeviceReport: (cb: (r: DeviceReport) => void): Promise<UnlistenFn> =>
+    listen<DeviceReport>("device-report", (e) => cb(e.payload)),
+  onRuleRun: (cb: (message: string) => void): Promise<UnlistenFn> =>
+    listen<string>("rule-run", (e) => cb(e.payload)),
   onNavigate: (cb: (page: string) => void): Promise<UnlistenFn> =>
     listen<string>("navigate", (e) => cb(e.payload)),
   onPlanUpdated: (cb: (p: PlanSummary) => void): Promise<UnlistenFn> =>

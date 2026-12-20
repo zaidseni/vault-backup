@@ -1,0 +1,256 @@
+import { useCallback, useEffect, useState } from "react";
+import { api, errorText, type Rule, type RuleInput } from "../api";
+import { formatBytes, formatCount, timeAgo } from "../format";
+import { locationById, type Store } from "../store";
+import { Empty, Help, KindBadge, OnlineDot, PageHead } from "../components/ui";
+import Jobs from "./Jobs";
+
+const STANDARD = ["Music", "Documents", "Pictures", "Movies", "Videos", "Others", "Unprocessed"];
+
+interface Draft {
+  id: string | null;
+  device_location_id: string;
+  folder: string;
+  vault_location_id: string;
+  excludesText: string;
+  auto_run: boolean;
+}
+
+/** Backup rules: "folder X of device D goes to vault V", proposed by the app, accepted or edited here. */
+export default function Rules({ store }: { store: Store }) {
+  const [rules, setRules] = useState<Rule[] | null>(null);
+  const [draft, setDraft] = useState<Draft | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [showDismissed, setShowDismissed] = useState(false);
+  const [showJobs, setShowJobs] = useState(false);
+  const key = `${store.locations.map((l) => `${l.id}:${l.online}:${l.file_count}`).join("|")}/${store.plan?.done ?? 0}`;
+
+  const load = useCallback(async () => {
+    try {
+      setRules(await api.listRules());
+    } catch (e) {
+      store.toast(errorText(e), "error");
+      setRules([]);
+    }
+  }, [store]);
+
+  useEffect(() => {
+    void load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [key]);
+
+  const act = async (fn: () => Promise<unknown>, after?: string) => {
+    setBusy(true);
+    try {
+      await fn();
+      if (after) store.toast(after, "success");
+      await load();
+      await store.refreshPlan();
+    } catch (e) {
+      store.toast(errorText(e), "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const input = (r: Rule, status: "active" | "proposed" | "dismissed"): RuleInput => ({
+    id: r.id,
+    device_location_id: r.device_location_id,
+    folder: r.folder,
+    vault_location_id: r.vault_location_id,
+    excludes: r.excludes,
+    auto_run: r.auto_run,
+    status,
+  });
+  const accept = (r: Rule) => act(() => api.saveRule(input(r, "active")), `${r.folder} on ${r.device_name} goes to ${r.vault_name ?? "the chosen vault"}.`);
+  const dismiss = (r: Rule) => act(() => api.setRuleStatus(r.id, "dismissed"), `${r.folder} on ${r.device_name} is left out of backups.`);
+  const restore = (r: Rule) => act(() => api.setRuleStatus(r.id, "proposed"));
+  const run = (r: Rule) =>
+    act(async () => {
+      const res = await api.runRule(r.id);
+      store.toast(res.message, res.approved > 0 ? "success" : "info");
+    });
+  const edit = (r: Rule) => setDraft({ id: r.id, device_location_id: r.device_location_id, folder: r.folder, vault_location_id: r.vault_location_id ?? "", excludesText: r.excludes.join("\n"), auto_run: r.auto_run });
+  const newDraft = () => {
+    const device = store.locations.find((l) => l.kind === "device");
+    const vault = store.locations.find((l) => l.kind === "vault");
+    setDraft({ id: null, device_location_id: device?.id ?? "", folder: "Pictures", vault_location_id: vault?.id ?? "", excludesText: "", auto_run: false });
+  };
+  const saveDraft = () => {
+    if (!draft) return;
+    const excludes = draft.excludesText.split("\n").map((s) => s.trim()).filter(Boolean);
+    void act(
+      () => api.saveRule({ id: draft.id, device_location_id: draft.device_location_id, folder: draft.folder, vault_location_id: draft.vault_location_id || null, excludes, auto_run: draft.auto_run, status: "active" }),
+      "Rule saved.",
+    ).then(() => setDraft(null));
+  };
+
+  const devices = store.locations.filter((l) => l.kind === "device");
+  const vaults = store.locations.filter((l) => l.kind === "vault");
+  const proposed = rules?.filter((r) => r.status === "proposed") ?? [];
+  const active = rules?.filter((r) => r.status === "active") ?? [];
+  const dismissed = rules?.filter((r) => r.status === "dismissed") ?? [];
+
+  return (
+    <div className="page">
+      <PageHead
+        title="Backup rules"
+        help={<>A rule says where one folder of one device goes: <i>Pictures on PHONE → Big vault</i>. The app proposes a rule for every folder it finds on a device, following your folder assignments, then the vault that already holds that folder, then free space. Accepted rules steer the planner; <b>Copy now</b> approves the planner's copies for that folder and applies them, straight to the vault when it is connected, to the staging drive while it is away. Rules only add and update files; nothing is ever erased by a rule.</>}
+      >
+        <button className="btn btn-primary" disabled={devices.length === 0 || vaults.length === 0} onClick={() => (draft ? setDraft(null) : newDraft())}>{draft ? "Close" : "+ Rule"}</button>
+      </PageHead>
+
+      {draft && (
+        <div className="panel">
+          <h3 style={{ margin: 0 }}>{draft.id ? "Edit rule" : "New rule"}</h3>
+          <div className="form-grid">
+            <label>
+              <span>Device</span>
+              <select value={draft.device_location_id} disabled={!!draft.id} onChange={(e) => setDraft({ ...draft, device_location_id: e.target.value })}>
+                {devices.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
+              </select>
+            </label>
+            <label>
+              <span>Folder</span>
+              <select value={draft.folder} disabled={!!draft.id} onChange={(e) => setDraft({ ...draft, folder: e.target.value })}>
+                {STANDARD.map((f) => <option key={f} value={f}>{f}</option>)}
+              </select>
+            </label>
+            <label>
+              <span>Vault</span>
+              <select value={draft.vault_location_id} onChange={(e) => setDraft({ ...draft, vault_location_id: e.target.value })}>
+                <option value="">by folder assignment / free space</option>
+                {vaults.map((v) => <option key={v.id} value={v.id}>{v.name}</option>)}
+              </select>
+            </label>
+            <label className="row" style={{ alignItems: "center", gap: 8 }}>
+              <input type="checkbox" checked={draft.auto_run} onChange={(e) => setDraft({ ...draft, auto_run: e.target.checked })} />
+              <span>Run without asking when both drives are connected</span>
+              <Help>Copies and updates only, started right after the device's scan; the result shows as a notice and in the drive's history. Off by default: the app asks each time.</Help>
+            </label>
+            <label className="span-2">
+              <span>Leave out (one pattern per line, e.g. <code>*.tmp</code> or <code>Screenshots/</code>)</span>
+              <textarea rows={3} value={draft.excludesText} onChange={(e) => setDraft({ ...draft, excludesText: e.target.value })} />
+            </label>
+          </div>
+          <div className="row-end">
+            <button className="btn btn-ghost" onClick={() => setDraft(null)}>Cancel</button>
+            <button className="btn btn-primary" disabled={busy || !draft.device_location_id} onClick={saveDraft}>Save</button>
+          </div>
+        </div>
+      )}
+
+      {rules === null ? (
+        <div className="muted">Loading…</div>
+      ) : devices.length === 0 ? (
+        <Empty title="No device registered">Rules appear once a device with a "to Backup" folder has been scanned.</Empty>
+      ) : (
+        <>
+          {proposed.length > 0 && (
+            <section>
+              <div className="section-head"><div className="row"><h2>Proposed</h2><Help>Folders found on your devices without a rule. Accept the proposal, change the vault first, or dismiss the folder to leave it out of backups.</Help></div></div>
+              <div className="list">
+                {proposed.map((r) => (
+                  <div key={r.id} className="card rule-card">
+                    <div className="card-head">
+                      <RuleTitle r={r} store={store} />
+                      <span className="row" style={{ marginLeft: "auto" }}>
+                        <button className="btn btn-sm btn-ghost" disabled={busy} onClick={() => dismiss(r)}>Dismiss</button>
+                        <button className="btn btn-sm" disabled={busy} onClick={() => edit(r)}>Edit</button>
+                        <button className="btn btn-sm btn-primary" disabled={busy || !r.vault_location_id} onClick={() => accept(r)}>Accept</button>
+                      </span>
+                    </div>
+                    <div className="small muted">{r.reason}. {waitingText(r)}</div>
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
+
+          <section>
+            <div className="section-head"><h2>Rules</h2></div>
+            {active.length === 0 ? (
+              <div className="small muted">No rule accepted yet{proposed.length > 0 ? "; the proposals above are waiting." : "."}</div>
+            ) : (
+              <table className="table compact">
+                <thead>
+                  <tr><th>Device</th><th>Folder</th><th>Vault</th><th className="right">Waiting</th><th>Auto-run</th><th>Last copy</th><th></th></tr>
+                </thead>
+                <tbody>
+                  {active.map((r) => {
+                    const device = locationById(store, r.device_location_id);
+                    const vault = r.vault_location_id ? locationById(store, r.vault_location_id) : undefined;
+                    const staging = store.locations.find((l) => l.kind === "staging" && l.online);
+                    const canRun = !!device?.online && (!!vault?.online || !!staging);
+                    const label = vault?.online ? "Copy now" : staging ? "Stage now" : "Copy now";
+                    const why = !device?.online ? `Connect ${r.device_name}` : !vault?.online && !staging ? `Connect ${r.vault_name ?? "a vault"} or the staging drive` : vault?.online ? `Copy straight to ${r.vault_name}` : `${r.vault_name ?? "The vault"} is away: put the files on ${staging?.name} for now`;
+                    return (
+                      <tr key={r.id}>
+                        <td className="nowrap"><OnlineDot online={!!device?.online} /> {r.device_name}</td>
+                        <td className="strong">{r.folder}</td>
+                        <td className="nowrap">{vault ? <><OnlineDot online={vault.online} /> {vault.name}</> : <span className="muted">by assignment / free space</span>}</td>
+                        <td className="right nowrap small" title={`${formatCount(r.files)} files on the device, ${formatBytes(r.bytes)}`}>{r.waiting_files > 0 ? <><b>{formatCount(r.waiting_files)}</b> · {formatBytes(r.waiting_bytes)}</> : <span className="muted">all on a vault</span>}</td>
+                        <td className="small muted">{r.auto_run ? "yes" : "asks"}{r.excludes.length > 0 && <span title={r.excludes.join("\n")}> · {r.excludes.length} left out</span>}</td>
+                        <td className="small muted nowrap">{r.last_copy ? timeAgo(r.last_copy) : "never"}</td>
+                        <td className="nowrap right">
+                          <button className="btn btn-sm" disabled={busy || !canRun || r.waiting_files === 0} title={why} onClick={() => run(r)}>{label}</button>{" "}
+                          <button className="btn btn-sm btn-ghost" disabled={busy} onClick={() => edit(r)}>Edit</button>{" "}
+                          <button className="btn btn-sm btn-ghost danger" disabled={busy} title="Leave this folder out of backups (the rule can be restored)" onClick={() => dismiss(r)}>Remove</button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            )}
+          </section>
+
+          {dismissed.length > 0 && (
+            <section>
+              <button className="group-head" onClick={() => setShowDismissed((v) => !v)} aria-expanded={showDismissed}>
+                <span className={`chev ${showDismissed ? "open" : ""}`}>▶</span>
+                <b>{dismissed.length}</b> folder{dismissed.length === 1 ? "" : "s"} left out of backups
+              </button>
+              {showDismissed && (
+                <ul className="plain small">
+                  {dismissed.map((r) => (
+                    <li key={r.id} className="row-between">
+                      <span><b>{r.folder}</b> on {r.device_name} · {formatCount(r.files)} files, {formatBytes(r.bytes)}</span>
+                      <button className="btn btn-sm btn-ghost" disabled={busy} onClick={() => restore(r)}>Restore</button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
+          )}
+        </>
+      )}
+
+      <section>
+        <button className="group-head" onClick={() => setShowJobs((v) => !v)} aria-expanded={showJobs}>
+          <span className={`chev ${showJobs ? "open" : ""}`}>▶</span>
+          <b>Manual jobs</b> <span className="muted">· {store.jobs.length} · copy any folder to any drive, outside the rules</span>
+        </button>
+        {showJobs && <Jobs store={store} embedded />}
+      </section>
+    </div>
+  );
+}
+
+function waitingText(r: Rule): string {
+  if (r.files === 0) return "Nothing in this folder right now.";
+  if (r.waiting_files === 0) return `${formatCount(r.files)} files, all on a vault already.`;
+  return `${formatCount(r.waiting_files)} of ${formatCount(r.files)} files (${formatBytes(r.waiting_bytes)}) are not on a vault yet.`;
+}
+
+function RuleTitle({ r, store }: { r: Rule; store: Store }) {
+  const device = locationById(store, r.device_location_id);
+  const vault = r.vault_location_id ? locationById(store, r.vault_location_id) : undefined;
+  return (
+    <span className="rule-title">
+      <b>{r.folder}</b> <span className="muted">on</span> <OnlineDot online={!!device?.online} /> {r.device_name} {device && <KindBadge kind={device.kind} />}
+      <span className="muted"> → </span>
+      {vault ? <><OnlineDot online={vault.online} /> <b>{vault.name}</b> <KindBadge kind={vault.kind} /></> : <span className="warn">no vault yet</span>}
+    </span>
+  );
+}

@@ -6,7 +6,7 @@ import Prompts, { type Prompt, type PromptInput } from "./components/Prompts";
 import Dashboard from "./pages/Dashboard";
 import Locations from "./pages/Locations";
 import Pending from "./pages/Pending";
-import Jobs from "./pages/Jobs";
+import Rules from "./pages/Rules";
 import Library from "./pages/Library";
 import Sessions from "./pages/Sessions";
 import Settings from "./pages/Settings";
@@ -18,7 +18,7 @@ const NAV: { page: Page; label: string; icon: string }[] = [
   { page: "locations", label: "Drives & vaults", icon: "⛁" },
   { page: "pending", label: "Pending changes", icon: "☑" },
   { page: "library", label: "Library", icon: "▦" },
-  { page: "jobs", label: "Manual jobs", icon: "⇄" },
+  { page: "rules", label: "Backup rules", icon: "⇄" },
   { page: "files", label: "Files", icon: "▤" },
   { page: "activity", label: "Activity", icon: "◔" },
   { page: "sessions", label: "Sessions", icon: "☰" },
@@ -294,6 +294,12 @@ export default function App() {
     void api.onRecommendation((r) => {
       pushPrompt({ kind: "backup-day", rec: r });
     }).then(keep);
+    void api.onDeviceReport((report) => {
+      pushPrompt({ kind: "device-report", report });
+    }).then(keep);
+    void api.onRuleRun((message) => {
+      toast(message, "success");
+    }).then(keep);
     void api.onFilesProgress((p) => {
       setFileOps((m) => ({ ...m, [p.job_id]: p }));
       if (p.done) {
@@ -348,7 +354,7 @@ export default function App() {
               <span className="nav-icon">{n.icon}</span>
               <span className="nav-label">{n.label}</span>
               {n.page === "pending" && waiting > 0 && <span className="nav-badge">{waiting > 999 ? "999+" : waiting}</span>}
-              {n.page === "jobs" && Object.values(runs).some((r) => !r.done) && <span className="nav-badge">●</span>}
+              {n.page === "rules" && Object.values(runs).some((r) => !r.done) && <span className="nav-badge">●</span>}
               {n.page === "activity" && busy > 0 && <span className="nav-badge">{busy}</span>}
             </button>
           ))}
@@ -361,7 +367,7 @@ export default function App() {
         {page === "dashboard" && <Dashboard store={store} />}
         {page === "locations" && <Locations store={store} />}
         {page === "pending" && <Pending store={store} />}
-        {page === "jobs" && <Jobs store={store} />}
+        {page === "rules" && <Rules store={store} />}
         {page === "library" && <Library store={store} />}
         {page === "sessions" && <Sessions store={store} />}
         {page === "files" && <Files store={store} />}

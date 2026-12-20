@@ -19,7 +19,7 @@ const EMPTY: JobInput = {
 
 type Panel = { kind: "compare"; result: CompareResult | null; busy: boolean } | { kind: "history"; runs: Run[] } | null;
 
-export default function Jobs({ store }: { store: Store }) {
+export default function Jobs({ store, embedded = false }: { store: Store; embedded?: boolean }) {
   const [editing, setEditing] = useState<JobInput | null>(null);
   // The exclude box as typed, one pattern per line (the list is derived).
   const [excludesText, setExcludesText] = useState("");
@@ -111,10 +111,10 @@ export default function Jobs({ store }: { store: Store }) {
   const vaults = store.locations.filter((l) => l.kind === "vault");
 
   return (
-    <div className="page">
+    <div className={embedded ? "embedded" : "page"}>
       <header className="page-head row-between">
         <div>
-          <div className="row"><h1>Backup jobs</h1><Help>Each job copies one folder into a vault. Run them whenever the drives are plugged in.</Help></div>
+          <div className="row">{embedded ? <h3 style={{ margin: 0 }}>Manual jobs</h3> : <h1>Backup jobs</h1>}<Help>Each job copies one folder into a drive of your choice, outside the rules. Run them whenever the drives are plugged in.</Help></div>
         </div>
         <button className="btn btn-primary" disabled={store.locations.length < 2 && !editing} onClick={() => (editing ? setEditing(null) : startEdit())}>
           {editing ? "Close" : "+ New job"}

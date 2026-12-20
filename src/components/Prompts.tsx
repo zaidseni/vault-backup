@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { api, errorText, type ConflictAnswer, type ConflictQuestion, type DeniedFiles, type DiskInfo, type Location, type LocationKind, type Recommendation } from "../api";
+import { api, errorText, type ConflictAnswer, type ConflictQuestion, type DeniedFiles, type DeviceReport, type DiskInfo, type Location, type LocationKind, type Recommendation } from "../api";
 import { formatMtime } from "../format";
 import { describeTarget } from "./Recommendation";
 import { formatBytes, formatCount } from "../format";
@@ -9,6 +9,7 @@ export type Prompt =
   | { id: number; kind: "unknown-drive"; mount: string; disk: DiskInfo | null }
   | { id: number; kind: "formatted-drive"; mount: string; disk: DiskInfo | null; location: Location }
   | { id: number; kind: "scan-device"; location: Location; message: string | null }
+  | { id: number; kind: "device-report"; report: DeviceReport }
   | { id: number; kind: "vault-plan"; locationId: string; name: string; role: LocationKind; pending: number; approved: number; bytes: number }
   | { id: number; kind: "notice"; title: string; text: string; tone: "info" | "warn" }
   | { id: number; kind: "catalog-corrupt"; text: string }
@@ -31,6 +32,7 @@ export default function Prompts({ prompts, dismiss, store }: { prompts: Prompt[]
         {current.kind === "unknown-drive" && <UnknownDrive p={current} dismiss={dismiss} store={store} />}
         {current.kind === "formatted-drive" && <FormattedDrive p={current} dismiss={dismiss} store={store} />}
         {current.kind === "scan-device" && <ScanDevice p={current} dismiss={dismiss} store={store} />}
+        {current.kind === "device-report" && <DeviceReportPrompt p={current} dismiss={dismiss} store={store} />}
         {current.kind === "vault-plan" && <VaultPlanPrompt p={current} dismiss={dismiss} store={store} />}
         {current.kind === "catalog-corrupt" && <CatalogCorrupt p={current} dismiss={dismiss} store={store} />}
         {current.kind === "conflict" && <ConflictPrompt p={current} dismiss={dismiss} store={store} />}
@@ -185,6 +187,69 @@ function ScanDevice({ p, dismiss, store }: { p: Extract<Prompt, { kind: "scan-de
       <div className="row-end">
         <button className="btn btn-ghost" onClick={() => dismiss(p.id)}>Later</button>
         <button className="btn btn-primary" onClick={scan}>Scan now</button>
+      </div>
+    </>
+  );
+}
+
+/** The hierarchy prompt (design v4 §8, step 4): what a scanned device needs and where it can go right now. */
+function DeviceReportPrompt({ p, dismiss, store }: { p: Extract<Prompt, { kind: "device-report" }>; dismiss: (id: number) => void; store: Store }) {
+  const [busy, setBusy] = useState(false);
+  const r = p.report;
+  const vaults = r.targets.filter((t) => t.kind === "vault");
+  const toStaging = r.targets.find((t) => t.kind === "staging");
+  const awayVaults = r.folders.filter((f) => f.target_name && !f.target_online && f.waiting_files > 0).map((f) => f.target_name as string).filter((v, i, a) => a.indexOf(v) === i);
+  const newFolders = r.folders.filter((f) => f.rule_status === "proposed" || f.rule_status === "none").map((f) => f.folder);
+  const go = async (targetId: string) => {
+    setBusy(true);
+    try {
+      const res = await api.approveDevice(r.location.id, targetId);
+      store.toast(res.message, res.approved > 0 ? "success" : "info");
+      await store.refreshPlan();
+      dismiss(p.id);
+    } catch (e) {
+      store.toast(errorText(e), "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+  const review = (targetId?: string) => {
+    if (targetId) store.setFocusVault(targetId);
+    store.go("pending");
+    dismiss(p.id);
+  };
+  return (
+    <>
+      <h3>{r.location.name} scanned</h3>
+      <p className="muted">
+        {r.waiting_files > 0
+          ? <>{formatCount(r.waiting_files)} file{r.waiting_files === 1 ? "" : "s"} ({formatBytes(r.waiting_bytes)}) on it {r.waiting_files === 1 ? "is" : "are"} not on a vault yet.</>
+          : <>Everything on it is already on a vault.</>}
+      </p>
+      {(vaults.length > 0 || toStaging || newFolders.length > 0) && (
+        <ul className="plain report-lines">
+          {vaults.map((t) => (
+            <li key={t.location_id} className="row-between">
+              <span>{t.online ? <><b>{t.name}</b> is connected: {formatCount(t.files)} file{t.files === 1 ? "" : "s"} ({formatBytes(t.bytes)}) can go straight to it.</> : <><b>{t.name}</b> is away; {formatCount(t.files)} file{t.files === 1 ? "" : "s"} ({formatBytes(t.bytes)}) wait for it.</>}</span>
+              {t.online ? <button className="btn btn-sm btn-primary" disabled={busy} onClick={() => go(t.location_id)}>Copy now</button> : <button className="btn btn-sm btn-ghost" disabled={busy} onClick={() => review(t.location_id)}>Review</button>}
+            </li>
+          ))}
+          {toStaging && (
+            <li className="row-between">
+              <span>{awayVaults.length > 0 ? `${awayVaults.join(", ")} ${awayVaults.length === 1 ? "is" : "are"} away. ` : ""}{formatCount(toStaging.files)} file{toStaging.files === 1 ? "" : "s"} ({formatBytes(toStaging.bytes)}) can wait on the transit drive <b>{toStaging.name}</b>{toStaging.online ? "" : ", which is not connected"}.</span>
+              {toStaging.online ? <button className="btn btn-sm btn-primary" disabled={busy} onClick={() => go(toStaging.location_id)}>Stage now</button> : <button className="btn btn-sm btn-ghost" disabled={busy} onClick={() => review(toStaging.location_id)}>Review</button>}
+            </li>
+          )}
+          {newFolders.length > 0 && (
+            <li className="row-between">
+              <span>{newFolders.length === 1 ? "One folder has" : `${newFolders.length} folders have`} no backup rule yet: <b>{newFolders.join(", ")}</b>.</span>
+              <button className="btn btn-sm" disabled={busy} onClick={() => { store.go("rules"); dismiss(p.id); }}>Backup rules</button>
+            </li>
+          )}
+        </ul>
+      )}
+      <div className="row-end">
+        <button className="btn btn-ghost" disabled={busy} onClick={() => dismiss(p.id)}>Later</button>
       </div>
     </>
   );

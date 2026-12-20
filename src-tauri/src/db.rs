@@ -101,6 +101,20 @@ CREATE TABLE IF NOT EXISTS jobs (
     created_at TEXT NOT NULL,
     on_conflict TEXT NOT NULL DEFAULT 'newer_wins'
 );
+CREATE TABLE IF NOT EXISTS rules (
+    id TEXT PRIMARY KEY,
+    device_location_id TEXT NOT NULL,
+    folder TEXT NOT NULL,
+    vault_location_id TEXT,
+    mode TEXT NOT NULL DEFAULT 'add',
+    excludes TEXT NOT NULL DEFAULT '[]',
+    auto_run INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'proposed',
+    reason TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(device_location_id, folder)
+);
 CREATE TABLE IF NOT EXISTS runs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     job_id TEXT NOT NULL,
@@ -518,6 +532,8 @@ pub fn delete_location(c: &Connection, id: &str) -> Result<()> {
     c.execute("DELETE FROM scans WHERE location_id=?1", params![id])?;
     c.execute("DELETE FROM role_history WHERE location_id=?1", params![id])?;
     c.execute("DELETE FROM folder_vaults WHERE location_id=?1", params![id])?;
+    c.execute("DELETE FROM rules WHERE device_location_id=?1", params![id])?;
+    c.execute("UPDATE rules SET vault_location_id=NULL, reason='The vault was removed' WHERE vault_location_id=?1", params![id])?;
     c.execute("DELETE FROM locations WHERE id=?1", params![id])?;
     Ok(())
 }
@@ -906,6 +922,39 @@ fn row_job(r: &Row) -> rusqlite::Result<Job> {
         created_at: r.get(9)?,
         last_run: None,
     })
+}
+
+/// A drive's history, newest first: scans, applied sessions, copies that
+/// landed on it per source, manual jobs touching it and role changes.
+pub fn drive_history(c: &Connection, location_id: &str, limit: i64) -> Result<Vec<DriveEventRow>> {
+    let mut st = c.prepare(
+        "SELECT at, kind, text FROM (
+            SELECT started_at AS at, 'scan' AS kind,
+                   (CASE WHEN deep = 1 THEN 'Deep scan' ELSE 'Quick scan' END) || ': ' || status || ', ' || files || ' files' || COALESCE(' (' || error || ')', '') AS text
+              FROM scans WHERE location_id = ?1
+            UNION ALL
+            SELECT started_at, 'session',
+                   'Changes applied: ' || status || ', ' || copied || ' copied, ' || replaced || ' replaced, ' || erased || ' erased, ' || released || ' released, ' || failed || ' failed'
+              FROM sessions WHERE location_id = ?1
+            UNION ALL
+            SELECT MAX(a.updated_at), 'copy', 'Received ' || COUNT(*) || ' files from ' || COALESCE(ls.name, 'a removed drive')
+              FROM actions a LEFT JOIN locations ls ON ls.id = a.source_location_id
+             WHERE a.target_location_id = ?1 AND a.status = 'done' AND a.kind IN ('copy', 'replace')
+             GROUP BY a.source_location_id, substr(a.updated_at, 1, 13)
+            UNION ALL
+            SELECT MAX(a.updated_at), 'copy', 'Sent ' || COUNT(*) || ' files to ' || COALESCE(lt.name, 'a removed drive')
+              FROM actions a LEFT JOIN locations lt ON lt.id = a.target_location_id
+             WHERE a.source_location_id = ?1 AND a.status = 'done' AND a.kind IN ('copy', 'replace')
+             GROUP BY a.target_location_id, substr(a.updated_at, 1, 13)
+            UNION ALL
+            SELECT r.started_at, 'job', 'Manual job ' || j.name || ': ' || r.status || ', ' || r.copied || ' copied'
+              FROM runs r JOIN jobs j ON j.id = r.job_id WHERE j.source_location_id = ?1 OR j.dest_location_id = ?1
+            UNION ALL
+            SELECT changed_at, 'role', 'Role changed: ' || old_kind || ' to ' || new_kind FROM role_history WHERE location_id = ?1
+         ) ORDER BY at DESC LIMIT ?2",
+    )?;
+    let rows = st.query_map(params![location_id, limit], |r| Ok(DriveEventRow { at: r.get(0)?, kind: r.get(1)?, text: r.get(2)? }))?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
 pub fn list_jobs(c: &Connection) -> Result<Vec<Job>> {

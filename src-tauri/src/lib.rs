@@ -13,6 +13,7 @@ mod models;
 mod ops;
 mod plan;
 mod roles;
+mod rules;
 mod scan;
 mod schedule;
 mod sync;
@@ -124,6 +125,13 @@ pub fn run() {
             commands::space_report,
             commands::dedup_pairs,
             commands::dedup_erase,
+            commands::list_rules,
+            commands::save_rule,
+            commands::set_rule_status,
+            commands::run_rule,
+            commands::approve_device,
+            commands::device_report,
+            commands::drive_history,
             commands::start_hash_candidates,
             commands::list_actions,
             commands::set_actions_status,

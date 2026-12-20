@@ -1,6 +1,6 @@
 import type { DriveHealth, Job, JobProgress, Location, OpState, PlanSummary, ScanProgress } from "./api";
 
-export type Page = "dashboard" | "locations" | "pending" | "jobs" | "library" | "sessions" | "settings" | "files" | "activity";
+export type Page = "dashboard" | "locations" | "pending" | "rules" | "library" | "sessions" | "settings" | "files" | "activity";
 
 export interface Toast {
   id: number;

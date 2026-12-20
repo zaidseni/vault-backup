@@ -137,9 +137,12 @@ pub fn start_scan(app: &AppHandle, loc: Location, deep: bool) -> Result<String, 
     let key2 = key.clone();
     std::thread::spawn(move || {
         let db = app2.state::<AppState>().db.clone();
-        scan::scan_location(&db, &app2, &key2, &loc, deep, cancel);
+        scan::scan_location(&db, &app2, &key2, &loc, deep, cancel.clone());
         unregister(&app2, &key2);
         rebuild_plan(&app2);
+        if loc.kind == crate::roles::DEVICE && !cancel.load(Ordering::Relaxed) {
+            crate::rules::after_device_scan(&app2, &loc);
+        }
     });
     Ok(key)
 }

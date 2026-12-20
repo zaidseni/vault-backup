@@ -1,0 +1,686 @@
+//! SQLite catalog: locations, scanned files, backup jobs and run history.
+
+use crate::models::*;
+use anyhow::Result;
+use rusqlite::{params, Connection, OptionalExtension, Row};
+use std::path::{Path, PathBuf};
+
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS locations (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    root_path TEXT NOT NULL,
+    volume_label TEXT,
+    total_bytes INTEGER,
+    free_bytes INTEGER,
+    last_seen TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS scans (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    location_id TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    files INTEGER NOT NULL DEFAULT 0,
+    bytes INTEGER NOT NULL DEFAULT 0,
+    deep INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS files (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    location_id TEXT NOT NULL,
+    rel_path TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    mtime INTEGER NOT NULL,
+    hash TEXT,
+    last_seen TEXT NOT NULL,
+    UNIQUE(location_id, rel_path)
+);
+CREATE INDEX IF NOT EXISTS idx_files_hash ON files(hash);
+CREATE INDEX IF NOT EXISTS idx_files_loc_size ON files(location_id, size);
+CREATE TABLE IF NOT EXISTS jobs (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    source_location_id TEXT NOT NULL,
+    source_subpath TEXT NOT NULL DEFAULT '',
+    dest_location_id TEXT NOT NULL,
+    dest_subpath TEXT NOT NULL DEFAULT '',
+    mode TEXT NOT NULL,
+    verify INTEGER NOT NULL DEFAULT 0,
+    excludes TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    status TEXT NOT NULL,
+    copied INTEGER NOT NULL DEFAULT 0,
+    skipped INTEGER NOT NULL DEFAULT 0,
+    deleted INTEGER NOT NULL DEFAULT 0,
+    failed INTEGER NOT NULL DEFAULT 0,
+    conflicts INTEGER NOT NULL DEFAULT 0,
+    bytes_copied INTEGER NOT NULL DEFAULT 0,
+    errors TEXT NOT NULL DEFAULT '[]'
+);
+"#;
+
+#[derive(Clone)]
+pub struct Db {
+    path: PathBuf,
+}
+
+impl Db {
+    pub fn open(dir: &Path) -> Result<Self> {
+        std::fs::create_dir_all(dir)?;
+        let db = Db {
+            path: dir.join("vault-backup.sqlite"),
+        };
+        let conn = db.conn()?;
+        conn.execute_batch(SCHEMA)?;
+        Ok(db)
+    }
+
+    /// Open a fresh connection. Each long-running operation uses its own so
+    /// scans, backup runs and UI queries never block each other.
+    pub fn conn(&self) -> Result<Connection> {
+        let conn = Connection::open(&self.path)?;
+        conn.busy_timeout(std::time::Duration::from_secs(30))?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        Ok(conn)
+    }
+}
+
+pub fn now() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+// ---------------------------------------------------------------- locations
+
+const LOC_COLS: &str =
+    "id, name, kind, root_path, volume_label, total_bytes, free_bytes, last_seen, created_at";
+
+fn row_location(r: &Row) -> rusqlite::Result<Location> {
+    Ok(Location {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        kind: r.get(2)?,
+        root_path: r.get(3)?,
+        volume_label: r.get(4)?,
+        total_bytes: r.get(5)?,
+        free_bytes: r.get(6)?,
+        last_seen: r.get(7)?,
+        created_at: r.get(8)?,
+        ..Default::default()
+    })
+}
+
+pub fn list_locations(c: &Connection) -> Result<Vec<Location>> {
+    let mut st = c.prepare(&format!(
+        "SELECT {LOC_COLS} FROM locations ORDER BY kind, name"
+    ))?;
+    let rows = st.query_map([], row_location)?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+pub fn get_location(c: &Connection, id: &str) -> Result<Option<Location>> {
+    Ok(c.query_row(
+        &format!("SELECT {LOC_COLS} FROM locations WHERE id = ?1"),
+        params![id],
+        row_location,
+    )
+    .optional()?)
+}
+
+pub fn insert_location(c: &Connection, l: &Location) -> Result<()> {
+    c.execute(
+        &format!("INSERT INTO locations({LOC_COLS}) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)"),
+        params![
+            l.id,
+            l.name,
+            l.kind,
+            l.root_path,
+            l.volume_label,
+            l.total_bytes,
+            l.free_bytes,
+            l.last_seen,
+            l.created_at
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn update_location_meta(c: &Connection, l: &Location) -> Result<()> {
+    c.execute(
+        "UPDATE locations SET root_path=?1, volume_label=?2, total_bytes=?3, free_bytes=?4, last_seen=?5 WHERE id=?6",
+        params![l.root_path, l.volume_label, l.total_bytes, l.free_bytes, l.last_seen, l.id],
+    )?;
+    Ok(())
+}
+
+pub fn update_location(c: &Connection, id: &str, name: &str, kind: &str) -> Result<()> {
+    c.execute(
+        "UPDATE locations SET name=?1, kind=?2 WHERE id=?3",
+        params![name, kind, id],
+    )?;
+    Ok(())
+}
+
+pub fn delete_location(c: &Connection, id: &str) -> Result<()> {
+    c.execute("DELETE FROM files WHERE location_id=?1", params![id])?;
+    c.execute("DELETE FROM scans WHERE location_id=?1", params![id])?;
+    c.execute("DELETE FROM locations WHERE id=?1", params![id])?;
+    Ok(())
+}
+
+/// (file count, total bytes, time of the last completed scan)
+pub fn location_stats(c: &Connection, id: &str) -> Result<(i64, i64, Option<String>)> {
+    let (count, bytes): (i64, i64) = c.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(size), 0) FROM files WHERE location_id=?1",
+        params![id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let last: Option<String> = c
+        .query_row(
+            "SELECT finished_at FROM scans WHERE location_id=?1 AND status='done' ORDER BY id DESC LIMIT 1",
+            params![id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten();
+    Ok((count, bytes, last))
+}
+
+// -------------------------------------------------------------------- files
+
+pub fn upsert_file(
+    c: &Connection,
+    location_id: &str,
+    rel_path: &str,
+    size: i64,
+    mtime: i64,
+    hash: Option<&str>,
+    seen: &str,
+) -> Result<()> {
+    c.execute(
+        "INSERT INTO files(location_id, rel_path, size, mtime, hash, last_seen)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(location_id, rel_path) DO UPDATE SET
+            hash = CASE
+                WHEN excluded.hash IS NOT NULL THEN excluded.hash
+                WHEN files.size = excluded.size AND files.mtime = excluded.mtime THEN files.hash
+                ELSE NULL END,
+            size = excluded.size,
+            mtime = excluded.mtime,
+            last_seen = excluded.last_seen",
+        params![location_id, rel_path, size, mtime, hash, seen],
+    )?;
+    Ok(())
+}
+
+/// (size, mtime, hash) of a cataloged file, if known.
+pub fn get_file(
+    c: &Connection,
+    location_id: &str,
+    rel_path: &str,
+) -> Result<Option<(i64, i64, Option<String>)>> {
+    Ok(c.query_row(
+        "SELECT size, mtime, hash FROM files WHERE location_id=?1 AND rel_path=?2",
+        params![location_id, rel_path],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )
+    .optional()?)
+}
+
+pub fn set_hash(c: &Connection, location_id: &str, rel_path: &str, hash: &str) -> Result<()> {
+    c.execute(
+        "UPDATE files SET hash=?1 WHERE location_id=?2 AND rel_path=?3",
+        params![hash, location_id, rel_path],
+    )?;
+    Ok(())
+}
+
+pub fn delete_file(c: &Connection, location_id: &str, rel_path: &str) -> Result<()> {
+    c.execute(
+        "DELETE FROM files WHERE location_id=?1 AND rel_path=?2",
+        params![location_id, rel_path],
+    )?;
+    Ok(())
+}
+
+/// Remove catalog entries that a completed full scan did not see.
+pub fn prune_files(c: &Connection, location_id: &str, seen: &str) -> Result<usize> {
+    Ok(c.execute(
+        "DELETE FROM files WHERE location_id=?1 AND last_seen <> ?2",
+        params![location_id, seen],
+    )?)
+}
+
+pub fn insert_scan(c: &Connection, location_id: &str, started: &str, deep: bool) -> Result<i64> {
+    c.execute(
+        "INSERT INTO scans(location_id, started_at, deep, status) VALUES(?1, ?2, ?3, 'running')",
+        params![location_id, started, deep as i64],
+    )?;
+    Ok(c.last_insert_rowid())
+}
+
+pub fn finish_scan(c: &Connection, id: i64, status: &str, files: i64, bytes: i64) -> Result<()> {
+    c.execute(
+        "UPDATE scans SET finished_at=?1, status=?2, files=?3, bytes=?4 WHERE id=?5",
+        params![now(), status, files, bytes, id],
+    )?;
+    Ok(())
+}
+
+const FILE_COLS: &str =
+    "f.id, f.location_id, l.name, f.rel_path, f.size, f.mtime, f.hash, f.last_seen";
+
+fn row_file(r: &Row) -> rusqlite::Result<FileEntry> {
+    Ok(FileEntry {
+        id: r.get(0)?,
+        location_id: r.get(1)?,
+        location_name: r.get(2)?,
+        rel_path: r.get(3)?,
+        size: r.get(4)?,
+        mtime: r.get(5)?,
+        hash: r.get(6)?,
+        last_seen: r.get(7)?,
+    })
+}
+
+pub fn search_files(
+    c: &Connection,
+    query: &str,
+    location_id: Option<&str>,
+    limit: i64,
+) -> Result<Vec<FileEntry>> {
+    let mut sql = format!(
+        "SELECT {FILE_COLS} FROM files f JOIN locations l ON l.id = f.location_id WHERE 1=1"
+    );
+    let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+    for term in query.split_whitespace() {
+        let escaped = term
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        sql.push_str(" AND f.rel_path LIKE ? ESCAPE '\\'");
+        args.push(Box::new(format!("%{escaped}%")));
+    }
+    if let Some(loc) = location_id {
+        sql.push_str(" AND f.location_id = ?");
+        args.push(Box::new(loc.to_string()));
+    }
+    sql.push_str(" ORDER BY f.rel_path LIMIT ?");
+    args.push(Box::new(limit));
+    let mut st = c.prepare(&sql)?;
+    let rows = st.query_map(
+        rusqlite::params_from_iter(args.iter().map(|a| a.as_ref())),
+        row_file,
+    )?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// Duplicate groups. `within` only reports copies inside the same location
+/// (real wasted space); `all` also reports the same file across locations,
+/// which for a backup set is usually intended.
+pub fn duplicates(c: &Connection, scope: &str, limit: i64) -> Result<DupResult> {
+    let within = scope != "all";
+    let group_sql = if within {
+        "SELECT location_id, hash, size, COUNT(*) AS n FROM files
+         WHERE hash IS NOT NULL AND size > 0
+         GROUP BY location_id, hash, size HAVING n > 1
+         ORDER BY (n - 1) * size DESC LIMIT ?1"
+    } else {
+        "SELECT '' AS location_id, hash, size, COUNT(*) AS n FROM files
+         WHERE hash IS NOT NULL AND size > 0
+         GROUP BY hash, size HAVING n > 1
+         ORDER BY (n - 1) * size DESC LIMIT ?1"
+    };
+    let mut st = c.prepare(group_sql)?;
+    let raw: Vec<(String, String, i64, i64)> = st
+        .query_map(params![limit], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+
+    let mut by_hash = c.prepare(&format!(
+        "SELECT {FILE_COLS} FROM files f JOIN locations l ON l.id = f.location_id
+         WHERE f.hash = ?1 AND (?2 = '' OR f.location_id = ?2)
+         ORDER BY l.kind, l.name, f.rel_path"
+    ))?;
+    let mut groups = Vec::with_capacity(raw.len());
+    for (loc, hash, size, n) in raw {
+        let entries = by_hash
+            .query_map(params![hash, loc], row_file)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        groups.push(DupGroup {
+            hash,
+            size,
+            wasted_bytes: (n - 1) * size,
+            entries,
+        });
+    }
+
+    let total_sql = if within {
+        "SELECT COALESCE(SUM((n - 1) * size), 0) FROM (
+            SELECT size, COUNT(*) n FROM files WHERE hash IS NOT NULL AND size > 0
+            GROUP BY location_id, hash, size HAVING n > 1)"
+    } else {
+        "SELECT COALESCE(SUM((n - 1) * size), 0) FROM (
+            SELECT size, COUNT(*) n FROM files WHERE hash IS NOT NULL AND size > 0
+            GROUP BY hash, size HAVING n > 1)"
+    };
+    let total_wasted: i64 = c.query_row(total_sql, [], |r| r.get(0))?;
+    let unhashed_candidates: i64 = c.query_row(
+        "SELECT COUNT(*) FROM files f WHERE f.hash IS NULL AND f.size > 0 AND f.size IN (
+            SELECT size FROM files g WHERE g.location_id = f.location_id AND g.size > 0
+            GROUP BY size HAVING COUNT(*) > 1)",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(DupResult {
+        groups,
+        unhashed_candidates,
+        total_wasted,
+    })
+}
+
+/// Files without a hash that share their size with another file in the same
+/// location: the only ones worth hashing to confirm duplicates.
+pub fn unhashed_candidates(c: &Connection) -> Result<Vec<(String, String, i64)>> {
+    let mut st = c.prepare(
+        "SELECT f.location_id, f.rel_path, f.size FROM files f
+         WHERE f.hash IS NULL AND f.size > 0 AND f.size IN (
+            SELECT size FROM files g WHERE g.location_id = f.location_id AND g.size > 0
+            GROUP BY size HAVING COUNT(*) > 1)
+         ORDER BY f.location_id, f.size DESC",
+    )?;
+    let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+// --------------------------------------------------------------------- jobs
+
+const JOB_COLS: &str = "id, name, source_location_id, source_subpath, dest_location_id, dest_subpath, mode, verify, excludes, created_at";
+
+fn row_job(r: &Row) -> rusqlite::Result<Job> {
+    let excludes: String = r.get(8)?;
+    Ok(Job {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        source_location_id: r.get(2)?,
+        source_subpath: r.get(3)?,
+        dest_location_id: r.get(4)?,
+        dest_subpath: r.get(5)?,
+        mode: r.get(6)?,
+        verify: r.get::<_, i64>(7)? != 0,
+        excludes: serde_json::from_str(&excludes).unwrap_or_default(),
+        created_at: r.get(9)?,
+        last_run: None,
+    })
+}
+
+pub fn list_jobs(c: &Connection) -> Result<Vec<Job>> {
+    let mut st = c.prepare(&format!("SELECT {JOB_COLS} FROM jobs ORDER BY name"))?;
+    let mut jobs = st
+        .query_map([], row_job)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for job in jobs.iter_mut() {
+        job.last_run = last_run(c, &job.id)?;
+    }
+    Ok(jobs)
+}
+
+pub fn get_job(c: &Connection, id: &str) -> Result<Option<Job>> {
+    let job = c
+        .query_row(
+            &format!("SELECT {JOB_COLS} FROM jobs WHERE id = ?1"),
+            params![id],
+            row_job,
+        )
+        .optional()?;
+    Ok(match job {
+        Some(mut j) => {
+            j.last_run = last_run(c, &j.id)?;
+            Some(j)
+        }
+        None => None,
+    })
+}
+
+pub fn save_job(c: &Connection, input: &JobInput) -> Result<Job> {
+    let excludes = serde_json::to_string(&input.excludes)?;
+    let id = match &input.id {
+        Some(id) if !id.is_empty() => {
+            c.execute(
+                "UPDATE jobs SET name=?1, source_location_id=?2, source_subpath=?3, dest_location_id=?4,
+                 dest_subpath=?5, mode=?6, verify=?7, excludes=?8 WHERE id=?9",
+                params![
+                    input.name,
+                    input.source_location_id,
+                    input.source_subpath,
+                    input.dest_location_id,
+                    input.dest_subpath,
+                    input.mode,
+                    input.verify as i64,
+                    excludes,
+                    id
+                ],
+            )?;
+            id.clone()
+        }
+        _ => {
+            let id = uuid::Uuid::new_v4().to_string();
+            c.execute(
+                &format!("INSERT INTO jobs({JOB_COLS}) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)"),
+                params![
+                    id,
+                    input.name,
+                    input.source_location_id,
+                    input.source_subpath,
+                    input.dest_location_id,
+                    input.dest_subpath,
+                    input.mode,
+                    input.verify as i64,
+                    excludes,
+                    now()
+                ],
+            )?;
+            id
+        }
+    };
+    get_job(c, &id)?.ok_or_else(|| anyhow::anyhow!("job vanished after save"))
+}
+
+pub fn delete_job(c: &Connection, id: &str) -> Result<()> {
+    c.execute("DELETE FROM runs WHERE job_id=?1", params![id])?;
+    c.execute("DELETE FROM jobs WHERE id=?1", params![id])?;
+    Ok(())
+}
+
+// --------------------------------------------------------------------- runs
+
+const RUN_COLS: &str = "id, job_id, started_at, finished_at, status, copied, skipped, deleted, failed, conflicts, bytes_copied, errors";
+
+fn row_run(r: &Row) -> rusqlite::Result<Run> {
+    let errors: String = r.get(11)?;
+    Ok(Run {
+        id: r.get(0)?,
+        job_id: r.get(1)?,
+        started_at: r.get(2)?,
+        finished_at: r.get(3)?,
+        status: r.get(4)?,
+        copied: r.get(5)?,
+        skipped: r.get(6)?,
+        deleted: r.get(7)?,
+        failed: r.get(8)?,
+        conflicts: r.get(9)?,
+        bytes_copied: r.get(10)?,
+        errors: serde_json::from_str(&errors).unwrap_or_default(),
+    })
+}
+
+pub fn insert_run(c: &Connection, job_id: &str, started: &str) -> Result<i64> {
+    c.execute(
+        "INSERT INTO runs(job_id, started_at, status) VALUES(?1, ?2, 'running')",
+        params![job_id, started],
+    )?;
+    Ok(c.last_insert_rowid())
+}
+
+pub fn finish_run(
+    c: &Connection,
+    id: i64,
+    status: &str,
+    p: &JobProgress,
+    errors: &[String],
+) -> Result<()> {
+    let bytes_copied = p.bytes_done.min(p.bytes_total).max(0);
+    c.execute(
+        "UPDATE runs SET finished_at=?1, status=?2, copied=?3, skipped=?4, deleted=?5, failed=?6,
+         conflicts=?7, bytes_copied=?8, errors=?9 WHERE id=?10",
+        params![
+            now(),
+            status,
+            p.copied,
+            p.skipped,
+            p.deleted,
+            p.failed,
+            p.conflicts,
+            bytes_copied,
+            serde_json::to_string(errors)?,
+            id
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn list_runs(c: &Connection, job_id: &str, limit: i64) -> Result<Vec<Run>> {
+    let mut st = c.prepare(&format!(
+        "SELECT {RUN_COLS} FROM runs WHERE job_id=?1 ORDER BY id DESC LIMIT ?2"
+    ))?;
+    let rows = st.query_map(params![job_id, limit], row_run)?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+pub fn last_run(c: &Connection, job_id: &str) -> Result<Option<Run>> {
+    Ok(c.query_row(
+        &format!("SELECT {RUN_COLS} FROM runs WHERE job_id=?1 ORDER BY id DESC LIMIT 1"),
+        params![job_id],
+        row_run,
+    )
+    .optional()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fresh() -> (Db, Connection, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("vault-backup-db-{}", uuid::Uuid::new_v4()));
+        let db = Db::open(&dir).unwrap();
+        let conn = db.conn().unwrap();
+        (db, conn, dir)
+    }
+
+    fn loc(id: &str) -> Location {
+        Location { id: id.into(), name: id.to_uppercase(), kind: "vault".into(), root_path: format!("X:\\{id}"), created_at: now(), ..Default::default() }
+    }
+
+    #[test]
+    fn catalog_search_duplicates_and_prune() {
+        let (db, c, dir) = fresh();
+        db_insert(&c);
+        // search
+        assert_eq!(search_files(&c, "x.bin", None, 50).unwrap().len(), 2);
+        assert_eq!(search_files(&c, "x.bin", Some("one"), 50).unwrap().len(), 1);
+        assert_eq!(search_files(&c, "x copy", None, 50).unwrap().len(), 1);
+        assert_eq!(search_files(&c, "100%", None, 50).unwrap().len(), 1, "LIKE wildcards are escaped");
+        assert_eq!(search_files(&c, "", Some("two"), 50).unwrap().len(), 1);
+        // duplicates
+        let within = duplicates(&c, "within", 10).unwrap();
+        assert_eq!(within.groups.len(), 1);
+        assert_eq!(within.groups[0].entries.len(), 2);
+        assert_eq!(within.total_wasted, 10);
+        assert_eq!(within.unhashed_candidates, 2);
+        let all = duplicates(&c, "all", 10).unwrap();
+        assert_eq!(all.groups[0].entries.len(), 3);
+        assert_eq!(all.total_wasted, 20);
+        assert_eq!(unhashed_candidates(&c).unwrap().len(), 2);
+        // stats
+        let (count, bytes, last) = location_stats(&c, "one").unwrap();
+        assert_eq!((count, bytes), (5, 31));
+        assert!(last.is_none());
+        // upsert keeps a hash when unchanged, drops it when the file changed
+        upsert_file(&c, "one", "a/x.bin", 10, 1000, None, "t2").unwrap();
+        assert_eq!(get_file(&c, "one", "a/x.bin").unwrap().unwrap().2.as_deref(), Some("H"));
+        upsert_file(&c, "one", "a/x.bin", 11, 1000, None, "t2").unwrap();
+        assert_eq!(get_file(&c, "one", "a/x.bin").unwrap().unwrap().2, None);
+        // prune removes what the last scan did not see
+        assert_eq!(prune_files(&c, "one", "t2").unwrap(), 4);
+        assert_eq!(location_stats(&c, "one").unwrap().0, 1);
+        // scans
+        let id = insert_scan(&c, "one", &now(), true).unwrap();
+        finish_scan(&c, id, "done", 1, 11).unwrap();
+        assert!(location_stats(&c, "one").unwrap().2.is_some());
+        delete_location(&c, "one").unwrap();
+        assert_eq!(list_locations(&c).unwrap().len(), 1);
+        drop(c);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn db_insert(c: &Connection) {
+        insert_location(c, &loc("one")).unwrap();
+        insert_location(c, &loc("two")).unwrap();
+        upsert_file(c, "one", "a/x.bin", 10, 1000, Some("H"), "t1").unwrap();
+        upsert_file(c, "one", "b/x copy.bin", 10, 1000, Some("H"), "t1").unwrap();
+        upsert_file(c, "two", "a/x.bin", 10, 1000, Some("H"), "t1").unwrap();
+        upsert_file(c, "one", "c.txt", 5, 1000, None, "t1").unwrap();
+        upsert_file(c, "one", "d.txt", 5, 1000, None, "t1").unwrap();
+        upsert_file(c, "one", "report 100%.pdf", 1, 1000, None, "t1").unwrap();
+    }
+
+    #[test]
+    fn jobs_and_runs_roundtrip() {
+        let (db, c, dir) = fresh();
+        insert_location(&c, &loc("src")).unwrap();
+        insert_location(&c, &loc("dst")).unwrap();
+        let input = JobInput {
+            id: None,
+            name: "Photos".into(),
+            source_location_id: "src".into(),
+            source_subpath: "DCIM".into(),
+            dest_location_id: "dst".into(),
+            dest_subpath: "Phone".into(),
+            mode: "add".into(),
+            verify: true,
+            excludes: vec!["*.iso".into()],
+        };
+        let job = save_job(&c, &input).unwrap();
+        assert_eq!(job.excludes, vec!["*.iso".to_string()]);
+        assert!(job.verify);
+        assert!(job.last_run.is_none());
+        let updated = save_job(&c, &JobInput { id: Some(job.id.clone()), name: "Photos 2".into(), mode: "mirror".into(), ..input }).unwrap();
+        assert_eq!((updated.name.as_str(), updated.mode.as_str()), ("Photos 2", "mirror"));
+        assert_eq!(list_jobs(&c).unwrap().len(), 1);
+
+        let run_id = insert_run(&c, &job.id, &now()).unwrap();
+        let prog = JobProgress { copied: 3, skipped: 4, conflicts: 1, bytes_done: 999, bytes_total: 500, ..Default::default() };
+        finish_run(&c, run_id, "done", &prog, &["note".into()]).unwrap();
+        let last = last_run(&c, &job.id).unwrap().unwrap();
+        assert_eq!((last.copied, last.skipped, last.conflicts, last.bytes_copied), (3, 4, 1, 500));
+        assert_eq!(last.errors, vec!["note".to_string()]);
+        assert_eq!(get_job(&c, &job.id).unwrap().unwrap().last_run.unwrap().id, run_id);
+        assert_eq!(list_runs(&c, &job.id, 10).unwrap().len(), 1);
+        delete_job(&c, &job.id).unwrap();
+        assert!(get_job(&c, &job.id).unwrap().is_none());
+        assert!(list_runs(&c, &job.id, 10).unwrap().is_empty());
+        drop(c);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

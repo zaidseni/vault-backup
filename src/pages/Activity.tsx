@@ -21,7 +21,7 @@ export default function Activity({ store }: { store: Store }) {
   for (const [id, s] of Object.entries(store.scans) as [string, ScanProgress][]) {
     if (s.done) continue;
     const loc = locationById(store, id);
-    rows.push({ key: id === "candidates" ? "hash-candidates" : `scan:${id}`, title: id === "candidates" ? "Checksumming duplicate candidates" : `Scanning ${loc?.name ?? id}`, detail: `${formatCount(s.files)} files · ${formatBytes(s.bytes)}`, value: s.files, total: 0, current: s.current, pausable: false });
+    rows.push({ key: id === "candidates" ? "hash-candidates" : `scan:${id}`, title: id === "candidates" ? "Checksumming duplicate candidates" : `Scanning ${loc?.name ?? id}`, detail: `${s.expected_files > 0 ? `${Math.min(99, Math.floor((s.files / s.expected_files) * 100))}% · ` : ""}${formatCount(s.files)} files · ${formatBytes(s.bytes)}`, value: s.files, total: s.expected_files > 0 ? Math.max(s.expected_files, s.files + 1) : 0, current: s.current, pausable: false });
   }
   const jobRows = (map: Record<string, JobProgress>, prefix: string, label: (id: string) => string) => {
     for (const [id, p] of Object.entries(map)) {

@@ -2,6 +2,7 @@
 
 use crate::models::*;
 use anyhow::Result;
+use std::collections::HashMap;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use std::path::{Path, PathBuf};
 
@@ -247,7 +248,10 @@ impl Db {
         let conn = Connection::open(&self.path)?;
         conn.busy_timeout(std::time::Duration::from_secs(30))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.pragma_update(None, "synchronous", "FULL")?;
+        // WAL + NORMAL: a commit no longer waits for the disk, which made
+        // every catalog write a 10 ms fsync. The catalog stays consistent
+        // through a crash; at worst the last moments of a scan are redone.
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
         Ok(conn)
     }
 }
@@ -605,6 +609,44 @@ pub fn set_hash(c: &Connection, location_id: &str, rel_path: &str, hash: &str) -
     Ok(())
 }
 
+/// One row of the record as the scanner needs it.
+#[derive(Debug, Clone)]
+pub struct IndexedFile {
+    pub rel: String,
+    pub size: i64,
+    pub mtime: i64,
+    pub hashed: bool,
+}
+
+/// Everything on record for a location, keyed by the lower-cased relative
+/// path (the table compares paths without case, like Windows). One query,
+/// so a rescan can compare in memory instead of asking per file.
+pub fn files_index(c: &Connection, location_id: &str) -> Result<HashMap<String, IndexedFile>> {
+    let mut st = c.prepare("SELECT rel_path, size, mtime, hash IS NOT NULL FROM files WHERE location_id=?1")?;
+    let rows = st.query_map(params![location_id], |r| {
+        Ok(IndexedFile { rel: r.get(0)?, size: r.get(1)?, mtime: r.get(2)?, hashed: r.get::<_, i64>(3)? != 0 })
+    })?;
+    let mut map = HashMap::new();
+    for row in rows {
+        let f = row?;
+        map.insert(f.rel.to_lowercase(), f);
+    }
+    Ok(map)
+}
+
+/// Stamp every row of a location as seen now (one statement).
+pub fn touch_files(c: &Connection, location_id: &str, seen: &str) -> Result<()> {
+    c.execute("UPDATE files SET last_seen=?2 WHERE location_id=?1", params![location_id, seen])?;
+    Ok(())
+}
+
+/// Rows of a location not stamped by the given scan (test helper; the
+/// scanner itself forgets files by comparing its index with what it saw).
+#[cfg(test)]
+pub fn prune_files(c: &Connection, location_id: &str, seen: &str) -> Result<usize> {
+    Ok(c.execute("DELETE FROM files WHERE location_id=?1 AND last_seen <> ?2", params![location_id, seen])?)
+}
+
 pub fn delete_file(c: &Connection, location_id: &str, rel_path: &str) -> Result<()> {
     c.execute(
         "DELETE FROM files WHERE location_id=?1 AND rel_path=?2",
@@ -613,13 +655,6 @@ pub fn delete_file(c: &Connection, location_id: &str, rel_path: &str) -> Result<
     Ok(())
 }
 
-/// Remove catalog entries that a completed full scan did not see.
-pub fn prune_files(c: &Connection, location_id: &str, seen: &str) -> Result<usize> {
-    Ok(c.execute(
-        "DELETE FROM files WHERE location_id=?1 AND last_seen <> ?2",
-        params![location_id, seen],
-    )?)
-}
 
 pub fn insert_scan(c: &Connection, location_id: &str, started: &str, deep: bool) -> Result<i64> {
     c.execute(

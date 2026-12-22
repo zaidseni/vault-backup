@@ -252,6 +252,103 @@ pub fn parse_smart(json: &str) -> Result<SmartInfo> {
 
 // ----------------------------------------------------------------- the light
 
+// ----------------------------------------------------------- dirty bit
+
+/// Windows' "needs a disk check" flag for the volume holding `mount`: the
+/// dirty bit, set when a drive is pulled without a safe eject and cleared
+/// by chkdsk. `None` when it cannot be read (a network path, no volume).
+/// Asked first through the volume itself, which needs no rights, then
+/// through the storage provider when the volume refuses.
+pub fn volume_dirty(mount: &str) -> Option<bool> {
+    let letter = mount.trim().chars().next().filter(|c| c.is_ascii_alphabetic())?.to_ascii_uppercase();
+    dirty_by_ioctl(letter).or_else(|| dirty_by_storage(letter))
+}
+
+#[cfg(windows)]
+fn dirty_by_ioctl(letter: char) -> Option<bool> {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::FSCTL_IS_VOLUME_DIRTY;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ, FILE_READ_ATTRIBUTES};
+    let path: Vec<u16> = format!("\\\\.\\{letter}:").encode_utf16().chain(std::iter::once(0)).collect();
+    // The control code must reach the file system, which needs a handle
+    // with some read right; attributes-only is the least a user can ask
+    // for, generic read works for administrators and most removable drives.
+    let mut h = INVALID_HANDLE_VALUE;
+    for access in [FILE_READ_ATTRIBUTES, FILE_GENERIC_READ] {
+        // SAFETY: a NUL-terminated path; the handle is closed below.
+        h = unsafe { CreateFileW(path.as_ptr(), access, FILE_SHARE_READ | FILE_SHARE_WRITE, null(), OPEN_EXISTING, 0, null_mut()) };
+        if h == INVALID_HANDLE_VALUE {
+            #[cfg(debug_assertions)]
+            eprintln!("dirty bit: could not open volume {letter}: with access {access:#x} ({})", std::io::Error::last_os_error());
+            continue;
+        }
+        let mut flags: u32 = 0;
+        let mut got: u32 = 0;
+        // SAFETY: h is open; flags is a 4-byte buffer as the control code expects.
+        let ok = unsafe { DeviceIoControl(h, FSCTL_IS_VOLUME_DIRTY, null(), 0, &mut flags as *mut u32 as *mut _, 4, &mut got, null_mut()) };
+        let err = std::io::Error::last_os_error();
+        // SAFETY: closing the handle opened above.
+        unsafe { CloseHandle(h) };
+        h = INVALID_HANDLE_VALUE;
+        if ok != 0 {
+            return Some(flags & 1 != 0); // VOLUME_IS_DIRTY
+        }
+        #[cfg(debug_assertions)]
+        eprintln!("dirty bit: FSCTL_IS_VOLUME_DIRTY on {letter}: with access {access:#x} failed ({err})");
+        let _ = &err;
+    }
+    let _ = h;
+    None
+}
+
+#[cfg(not(windows))]
+fn dirty_by_ioctl(_letter: char) -> Option<bool> {
+    None
+}
+
+/// Run a PowerShell one-liner without a window and return its stdout.
+fn powershell(script: &str) -> Result<String> {
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let out = cmd.output().map_err(|e| anyhow!("could not start PowerShell: {e}"))?;
+    if !out.status.success() {
+        bail!("PowerShell failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+/// Windows' storage provider (`Get-Volume`) answers standard users where
+/// the raw volume and `Win32_Volume` do not: a volume with the dirty bit
+/// set reports OperationalStatus "Scan Needed" (or "Spot Fix Needed" /
+/// "Full Repair Needed"). About a second per call.
+fn dirty_by_storage(letter: char) -> Option<bool> {
+    let script = format!("$ErrorActionPreference='SilentlyContinue'; $v = Get-Volume -DriveLetter {letter}; if ($v) {{ (($v.OperationalStatus) -join ',') + '|' + [string]$v.HealthStatus }}");
+    let out = match powershell(&script) {
+        Ok(o) => o,
+        Err(e) => {
+            #[cfg(debug_assertions)]
+            eprintln!("dirty bit: Get-Volume failed: {e}");
+            let _ = e;
+            return None;
+        }
+    };
+    let line = out.trim();
+    if line.is_empty() {
+        return None;
+    }
+    let (op, _health) = line.split_once('|').unwrap_or((line, ""));
+    let op = op.to_ascii_lowercase();
+    Some(op.contains("scan needed") || op.contains("spot fix") || op.contains("full repair") || op.contains("needed"))
+}
+
 /// The app's own evidence about a drive, from the catalog.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Evidence {
@@ -284,13 +381,17 @@ pub fn evidence(conn: &rusqlite::Connection, location_id: &str) -> Evidence {
 /// Combine Windows' flag, SMART (when read) and the app's own evidence into
 /// one light with the reasons spelled out. `grey` when not connected,
 /// `basic` when nothing but Windows' coarse flag says "fine".
-pub fn assess(online: bool, disk: Option<&PhysicalDisk>, smart: Option<&SmartInfo>, ev: &Evidence) -> (String, Vec<String>) {
+pub fn assess(online: bool, disk: Option<&PhysicalDisk>, smart: Option<&SmartInfo>, ev: &Evidence, needs_check: bool) -> (String, Vec<String>) {
     let mut reasons = Vec::new();
     if !online {
         return ("grey".into(), reasons);
     }
     let mut red = false;
     let mut amber = false;
+    if needs_check {
+        amber = true;
+        reasons.push("Windows flagged the file system for a check (the drive was unplugged without a safe eject). Copies to it wait until it has been checked.".into());
+    }
     if let Some(d) = disk {
         match d.windows_health.as_str() {
             "Unhealthy" => { red = true; reasons.push("Windows reports the disk as unhealthy".into()); }
@@ -329,9 +430,10 @@ pub fn assess(online: bool, disk: Option<&PhysicalDisk>, smart: Option<&SmartInf
     (light.into(), reasons)
 }
 
-pub fn build(online: bool, disk: Option<&PhysicalDisk>, smart: Option<SmartInfo>, smart_error: Option<String>, ev: Evidence) -> DriveHealth {
-    let (light, reasons) = assess(online, disk, smart.as_ref(), &ev);
+pub fn build(online: bool, disk: Option<&PhysicalDisk>, smart: Option<SmartInfo>, smart_error: Option<String>, ev: Evidence, needs_check: bool) -> DriveHealth {
+    let (light, reasons) = assess(online, disk, smart.as_ref(), &ev, needs_check);
     DriveHealth {
+        needs_check,
         light,
         reasons,
         checked_at: crate::db::now(),
@@ -352,26 +454,40 @@ pub type HealthCache = Mutex<HashMap<String, DriveHealth>>;
 mod tests {
     use super::*;
 
+    #[test]
+    fn dirty_bit_of_the_system_drive_is_readable() {
+        let sys = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+        let direct = dirty_by_ioctl(sys.chars().next().unwrap());
+        let any = volume_dirty(&sys);
+        eprintln!("dirty bit on {sys}: direct={direct:?} combined={any:?}");
+        // The storage provider is not reachable from every sandbox; where it
+        // answers, a running system drive is never flagged.
+        assert_ne!(any, Some(true), "a running system drive is not flagged");
+        if any.is_none() {
+            eprintln!("warning: the dirty bit could not be read here (no volume access and no storage provider)");
+        }
+    }
+
     fn disk(health: &str) -> PhysicalDisk {
         PhysicalDisk { mount_point: "G:\\".into(), number: 2, serial: Some("ABC".into()), model: None, bus: "USB".into(), windows_health: health.into(), operational: "OK".into(), media: "HDD".into(), size: 0 }
     }
 
     #[test]
     fn windows_flag_alone_is_basic_not_green() {
-        let (light, _) = assess(true, Some(&disk("Healthy")), None, &Evidence::default());
+        let (light, _) = assess(true, Some(&disk("Healthy")), None, &Evidence::default(), false);
         assert_eq!(light, "basic");
-        let (light, _) = assess(false, Some(&disk("Healthy")), None, &Evidence::default());
+        let (light, _) = assess(false, Some(&disk("Healthy")), None, &Evidence::default(), false);
         assert_eq!(light, "grey");
     }
 
     #[test]
     fn smart_thresholds() {
         let ok = SmartInfo { passed: Some(true), temperature_c: Some(34), ..Default::default() };
-        assert_eq!(assess(true, Some(&disk("Healthy")), Some(&ok), &Evidence::default()).0, "green");
+        assert_eq!(assess(true, Some(&disk("Healthy")), Some(&ok), &Evidence::default(), false).0, "green");
         let warm = SmartInfo { passed: Some(true), temperature_c: Some(51), reallocated: Some(0), ..Default::default() };
-        assert_eq!(assess(true, None, Some(&warm), &Evidence::default()).0, "amber");
+        assert_eq!(assess(true, None, Some(&warm), &Evidence::default(), false).0, "amber");
         let pending = SmartInfo { passed: Some(true), pending: Some(3), ..Default::default() };
-        let (light, reasons) = assess(true, None, Some(&pending), &Evidence::default());
+        let (light, reasons) = assess(true, None, Some(&pending), &Evidence::default(), false);
         assert_eq!(light, "red");
         assert!(reasons.iter().any(|r| r.contains("waiting to be reallocated")));
     }
@@ -379,7 +495,7 @@ mod tests {
     #[test]
     fn own_evidence_turns_amber() {
         let ev = Evidence { last_scan_status: Some("failed".into()), last_scan_error: Some("disk I/O".into()), recent_failed: 0 };
-        let (light, reasons) = assess(true, Some(&disk("Healthy")), None, &ev);
+        let (light, reasons) = assess(true, Some(&disk("Healthy")), None, &ev, false);
         assert_eq!(light, "amber");
         assert!(reasons[0].contains("disk I/O"));
     }

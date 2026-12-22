@@ -71,6 +71,8 @@ export interface DriveHealth {
   smartctl_available: boolean;
   last_scan_status: string | null;
   recent_failed: number;
+  /** Windows' "needs a disk check" flag; copies to the drive wait while it is set. */
+  needs_check: boolean;
 }
 
 export interface FolderProtection {
@@ -647,6 +649,8 @@ export interface ScanProgress {
   location_id: string;
   files: number;
   bytes: number;
+  /** Files the scan expects (last scan's count or the number of candidates); 0 when unknown. */
+  expected_files: number;
   current: string;
   done: boolean;
   error: string | null;

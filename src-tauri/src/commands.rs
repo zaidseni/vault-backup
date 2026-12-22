@@ -1064,6 +1064,7 @@ pub async fn drive_health(state: State<'_, AppState>, location_id: String, smart
         let mount = locations::disk_for(Path::new(&loc.root_path), &disks).map(|d| d.mount_point.clone()).unwrap_or_default();
         let disk = crate::health::disk_at(&phys, &mount).cloned();
         let ev = crate::health::evidence(&conn, &loc.id);
+        let needs_check = loc.online && !mount.is_empty() && crate::health::volume_dirty(&mount) == Some(true);
         drop(conn);
         let (mut smart_info, mut smart_error) = match previous {
             Some(p) if p.disk.as_ref().map(|d| d.serial.clone()) == disk.as_ref().map(|d| d.serial.clone()) => (p.smart, p.smart_error),
@@ -1082,7 +1083,7 @@ pub async fn drive_health(state: State<'_, AppState>, location_id: String, smart
                 },
             }
         }
-        Ok(crate::health::build(loc.online, disk.as_ref(), smart_info, smart_error, ev))
+        Ok(crate::health::build(loc.online, disk.as_ref(), smart_info, smart_error, ev, needs_check))
     })
     .await
     .map_err(err)??;

@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { api, errorText, type FolderProtection, type Rule } from "../api";
 import { formatBytes, formatCount, timeAgo } from "../format";
 import type { Store } from "../store";
-import { DriveName, Empty, Help, PageHead, Progress } from "../components/ui";
+import { DriveName, Empty, Help, PageHead, Progress, ScanBar } from "../components/ui";
 import RecommendationPanel from "../components/Recommendation";
 
 const STALE_DAYS = 30;
@@ -102,7 +102,7 @@ export default function Dashboard({ store }: { store: Store }) {
                       <td className="nowrap">
                         {l.total_bytes ? <span title={`${formatBytes(used)} used of ${formatBytes(l.total_bytes)}`}><Progress value={used} total={l.total_bytes} className="mini-bar" /> <span className="small muted">{formatBytes(l.free_bytes)} free</span></span> : <span className="small muted">{l.online ? "" : `seen ${timeAgo(l.last_seen)}`}</span>}
                       </td>
-                      <td className="small muted right" title="Last scan">{store.scans[l.id] && !store.scans[l.id].done ? <span className="accent">scanning…</span> : timeAgo(l.last_scan)}</td>
+                      <td className="small muted right" title="Last scan">{store.scans[l.id] && !store.scans[l.id].done ? <ScanBar live={store.scans[l.id]} compact className="right" /> : timeAgo(l.last_scan)}</td>
                     </tr>
                   );
                 })}

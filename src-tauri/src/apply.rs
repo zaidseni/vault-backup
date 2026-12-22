@@ -133,6 +133,20 @@ fn apply_inner(
     let seen = db::now();
     let mut last_emit = Instant::now();
 
+    // A drive Windows has flagged for a disk check (pulled without a safe
+    // eject) is not written to: every change to it waits, with the reason
+    // on the change, until chkdsk has cleared the flag. Reads go on.
+    let flagged = locations::disk_for(root, &disks).map(|d| d.mount_point.clone()).filter(|m| !m.is_empty()).is_some_and(|m| crate::health::volume_dirty(&m) == Some(true));
+    if flagged {
+        let actions = db::approved_actions_for(&conn, &vault.id)?;
+        prog.files_total = actions.len() as i64;
+        for a in &actions {
+            prog.skipped += 1;
+            db::set_action_result(&conn, a.id, "approved", Some(&format!("waiting: {} needs a disk check first (Drives & vaults → Drive tools → Scan and repair)", vault.name)))?;
+        }
+        return Ok(());
+    }
+
     // Pass 1: erasures and releases now; copies are checked and queued.
     let mut tasks: Vec<CopyTask<Tagged>> = Vec::new();
     let mut planner_batch_marked = false;

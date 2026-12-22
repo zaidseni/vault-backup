@@ -105,6 +105,10 @@ pub const DEFAULT_EXCLUDES: &[&str] = &[
 ];
 
 const EMIT_EVERY: Duration = Duration::from_millis(400);
+/// Files hashed side by side during a deep scan, and how many go to the
+/// pool at a time between two progress reports.
+const HASH_THREADS: usize = 4;
+const HASH_BATCH: usize = 64;
 
 /// Scans run one at a time: reading several USB drives flat out in parallel
 /// is no faster and has been seen to reset the whole bus.
@@ -261,8 +265,15 @@ where
 
 pub fn hash_file(path: &Path) -> Result<String> {
     let mut file = File::open(path)?;
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    // Big files: memory-mapped and hashed on every core.
+    if len >= 8 << 20 {
+        return crate::engine::hash_path(path);
+    }
     let mut hasher = blake3::Hasher::new();
-    let mut buf = vec![0u8; 1 << 20];
+    // A buffer the size of the file (at most 1 MB): a fresh megabyte per
+    // small file was most of the cost of hashing many of them.
+    let mut buf = vec![0u8; (len as usize).clamp(4096, 1 << 20)];
     loop {
         let n = file.read(&mut buf)?;
         if n == 0 {
@@ -313,90 +324,172 @@ fn scan_inner(
     let root = Path::new(&loc.root_path);
     let started = db::now();
     let (previous_count, _, _) = db::location_stats(&conn, &loc.id)?;
+    prog.expected_files = previous_count;
     let scan_id = db::insert_scan(&conn, &loc.id, &started, deep)?;
-    // Unique per scan, so two scans in the same second cannot be confused
-    // when stale entries are pruned afterwards.
-    let seen = format!("{started}#{scan_id}");
+    // Unique per scan, so two scans in the same second cannot be confused.
+    let seen_stamp = format!("{started}#{scan_id}");
     if !root.is_dir() {
         let msg = format!("Folder not reachable: {}", root.display());
         let _ = db::finish_scan(&conn, scan_id, "failed", 0, 0, Some(&msg));
         anyhow::bail!(msg);
     }
     let ex = Excluder::new(&[])?;
+
+    // 1. The record as it stands, in memory: a rescan then costs one walk
+    //    and only the rows that changed, instead of a query and a write per
+    //    file (and, for deep scans, a disk flush per hashed file).
+    let index = db::files_index(&conn, &loc.id)?;
+    let mut seen: HashSet<String> = HashSet::with_capacity(index.len());
+    let mut changed: Vec<Walked> = Vec::new(); // new, or a different size/date
+    let mut unhashed: Vec<Walked> = Vec::new(); // unchanged, deep scan, no checksum yet
     let mut last_emit = Instant::now();
-    let mut in_batch = 0usize;
-    conn.execute_batch("BEGIN")?;
     let walk = walk_files(root, &ex, cancel, |w| {
-        let mut hash: Option<String> = None;
-        if deep {
-            hash = match db::get_file(&conn, &loc.id, &w.rel)? {
-                Some((size, mtime, Some(h))) if size == w.size && mtime == w.mtime => Some(h),
-                _ => {
-                    // Hashing a large file takes a while: do not hold the
-                    // catalog's write lock meanwhile.
-                    conn.execute_batch("COMMIT")?;
-                    let h = hash_file(&w.path).ok();
-                    conn.execute_batch("BEGIN")?;
-                    in_batch = 0;
-                    h
-                }
-            };
-        }
-        db::upsert_file(&conn, &loc.id, &w.rel, w.size, w.mtime, hash.as_deref(), &seen)?;
         prog.files += 1;
         prog.bytes += w.size;
-        in_batch += 1;
-        if in_batch >= 500 {
-            conn.execute_batch("COMMIT; BEGIN")?;
-            in_batch = 0;
+        let key = w.rel.to_lowercase();
+        match index.get(&key) {
+            Some(f) if f.size == w.size && f.mtime == w.mtime => {
+                if deep && !f.hashed {
+                    unhashed.push(w);
+                }
+            }
+            _ => changed.push(w),
         }
+        seen.insert(key);
         if last_emit.elapsed() > EMIT_EVERY {
-            prog.current = w.rel.clone();
+            prog.current = format!("Looking: {} files", prog.files);
             app.scan(prog);
             last_emit = Instant::now();
         }
         Ok(true)
     });
-    match walk {
-        Ok(skipped) => {
-            conn.execute_batch("COMMIT")?;
-            // A drive that stops answering mid-scan looks like a drive that
-            // lost its files. Never throw the old record away on that basis.
-            let suspicious = (prog.files == 0 && previous_count > 0)
-                || (previous_count >= 100 && prog.files < previous_count / 2);
-            if suspicious {
-                let msg = format!(
-                    "{}: found {} files but the record had {}. The old record was kept; check the drive and scan again.",
-                    loc.name, prog.files, previous_count
-                );
-                db::finish_scan(&conn, scan_id, "incomplete", prog.files, prog.bytes, Some(&msg))?;
-                anyhow::bail!(msg);
+
+    // Writes everything learned so far in one short transaction. `hashes`
+    // holds the checksums computed for `changed` / `unhashed` by position.
+    let write = |changed: &[Walked], changed_hashes: &[Option<String>], unhashed: &[Walked], unhashed_hashes: &[Option<String>]| -> Result<()> {
+        conn.execute_batch("BEGIN")?;
+        let mut n = 0usize;
+        for (i, w) in changed.iter().enumerate() {
+            let h = changed_hashes.get(i).and_then(|h| h.as_deref());
+            db::upsert_file(&conn, &loc.id, &w.rel, w.size, w.mtime, h, &seen_stamp)?;
+            n += 1;
+            if n % 5000 == 0 {
+                conn.execute_batch("COMMIT; BEGIN")?;
             }
-            // Folders that could not be read: what was found is kept, but
-            // nothing is forgotten on the strength of an incomplete walk.
-            if skipped > 0 {
-                let msg = format!(
-                    "{}: {} folder{} or file{} could not be read, so the scan is incomplete. New files were recorded; nothing was removed from the record.",
-                    loc.name,
-                    skipped,
-                    if skipped == 1 { "" } else { "s" },
-                    if skipped == 1 { "" } else { "s" }
-                );
-                db::finish_scan(&conn, scan_id, "incomplete", prog.files, prog.bytes, Some(&msg))?;
-                anyhow::bail!(msg);
-            }
-            db::prune_files(&conn, &loc.id, &seen)?;
-            db::finish_scan(&conn, scan_id, "done", prog.files, prog.bytes, None)?;
-            Ok(())
         }
+        for (i, w) in unhashed.iter().enumerate() {
+            if let Some(h) = unhashed_hashes.get(i).and_then(|h| h.as_deref()) {
+                db::upsert_file(&conn, &loc.id, &w.rel, w.size, w.mtime, Some(h), &seen_stamp)?;
+                n += 1;
+                if n % 5000 == 0 {
+                    conn.execute_batch("COMMIT; BEGIN")?;
+                }
+            }
+        }
+        conn.execute_batch("COMMIT")?;
+        Ok(())
+    };
+
+    let skipped = match walk {
+        Ok(skipped) => skipped,
         Err(e) => {
-            // Keep what was cataloged so far, but do not prune.
-            let _ = conn.execute_batch("COMMIT");
+            // Keep what was learned so far, but do not prune.
+            let _ = write(&changed, &[], &[], &[]);
             let status = if e.is::<Cancelled>() { "cancelled" } else { "failed" };
             let _ = db::finish_scan(&conn, scan_id, status, prog.files, prog.bytes, Some(&e.to_string()));
-            Err(e)
+            return Err(e);
+        }
+    };
+
+    // A drive that stops answering mid-scan looks like a drive that lost
+    // its files. Never throw the old record away on that basis.
+    let suspicious = (prog.files == 0 && previous_count > 0) || (previous_count >= 100 && prog.files < previous_count / 2);
+    if suspicious {
+        write(&changed, &[], &[], &[])?;
+        let msg = format!("{}: found {} files but the record had {}. The old record was kept; check the drive and scan again.", loc.name, prog.files, previous_count);
+        db::finish_scan(&conn, scan_id, "incomplete", prog.files, prog.bytes, Some(&msg))?;
+        anyhow::bail!(msg);
+    }
+
+    // 2. Checksums (deep scans): only files that are new, changed or never
+    //    hashed, read outside any catalog transaction.
+    let mut changed_hashes: Vec<Option<String>> = Vec::new();
+    let mut unhashed_hashes: Vec<Option<String>> = Vec::new();
+    if deep {
+        let total = changed.len() + unhashed.len();
+        let mut done = 0usize;
+        // A few files at a time: flash and SSDs answer several reads at
+        // once, a spinning disk is not hurt by four.
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(HASH_THREADS).build()?;
+        let mut hash_batch = |batch: &[Walked], out: &mut Vec<Option<String>>| -> Result<()> {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(Cancelled.into());
+            }
+            let hashes: Vec<Option<String>> = pool.install(|| {
+                use rayon::prelude::*;
+                batch.par_iter().map(|w| if cancel.load(Ordering::Relaxed) { None } else { hash_file(&w.path).ok() }).collect()
+            });
+            out.extend(hashes);
+            done += batch.len();
+            if last_emit.elapsed() > EMIT_EVERY {
+                prog.current = format!("Checksumming {done} of {total}: {}", batch.last().map(|w| w.rel.as_str()).unwrap_or(""));
+                app.scan(prog);
+                last_emit = Instant::now();
+            }
+            Ok(())
+        };
+        let hashed = (|| -> Result<()> {
+            for batch in changed.chunks(HASH_BATCH) {
+                hash_batch(batch, &mut changed_hashes)?;
+            }
+            for batch in unhashed.chunks(HASH_BATCH) {
+                hash_batch(batch, &mut unhashed_hashes)?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = hashed {
+            // Record what was walked and the checksums done so far; the
+            // next deep scan picks up the rest.
+            let _ = write(&changed, &changed_hashes, &unhashed, &unhashed_hashes);
+            let status = if e.is::<Cancelled>() { "cancelled" } else { "failed" };
+            let _ = db::finish_scan(&conn, scan_id, status, prog.files, prog.bytes, Some(&e.to_string()));
+            return Err(e);
         }
     }
+
+    // 3. Write the differences, forget what is gone (only after a complete
+    //    walk), stamp the rest as seen.
+    prog.current = "Updating the record…".to_string();
+    app.scan(prog);
+    write(&changed, &changed_hashes, &unhashed, &unhashed_hashes)?;
+    if skipped > 0 {
+        // Folders that could not be read: what was found is kept, but
+        // nothing is forgotten on the strength of an incomplete walk.
+        let msg = format!(
+            "{}: {} folder{} or file{} could not be read, so the scan is incomplete. New files were recorded; nothing was removed from the record.",
+            loc.name,
+            skipped,
+            if skipped == 1 { "" } else { "s" },
+            if skipped == 1 { "" } else { "s" }
+        );
+        db::finish_scan(&conn, scan_id, "incomplete", prog.files, prog.bytes, Some(&msg))?;
+        anyhow::bail!(msg);
+    }
+    conn.execute_batch("BEGIN")?;
+    let mut gone = 0usize;
+    for (key, f) in &index {
+        if !seen.contains(key) {
+            db::delete_file(&conn, &loc.id, &f.rel)?;
+            gone += 1;
+            if gone % 5000 == 0 {
+                conn.execute_batch("COMMIT; BEGIN")?;
+            }
+        }
+    }
+    db::touch_files(&conn, &loc.id, &seen_stamp)?;
+    conn.execute_batch("COMMIT")?;
+    db::finish_scan(&conn, scan_id, "done", prog.files, prog.bytes, None)?;
+    Ok(())
 }
 
 /// Hash only the files that could be duplicates (same size within a
@@ -415,27 +508,41 @@ pub fn hash_candidates(db: &Db, app: &impl Sink, op_id: &str, cancel: Arc<Atomic
             crate::locations::resolve(l, &disks);
         }
         let candidates = db::unhashed_candidates(&conn)?;
+        prog.expected_files = candidates.len() as i64;
         let mut last_emit = Instant::now();
-        for (loc_id, rel, size) in candidates {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(Cancelled.into());
+        // Checksums are written in batches, not one commit per file.
+        let mut in_batch = 0usize;
+        conn.execute_batch("BEGIN")?;
+        let run = (|| -> Result<()> {
+            for (loc_id, rel, size) in candidates {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(Cancelled.into());
+                }
+                let Some(loc) = locs.iter().find(|l| l.id == loc_id && l.online) else {
+                    continue;
+                };
+                let path = Path::new(&loc.root_path).join(&rel);
+                if let Ok(h) = hash_file(&path) {
+                    db::set_hash(&conn, &loc_id, &rel, &h)?;
+                    prog.files += 1;
+                    prog.bytes += size;
+                    in_batch += 1;
+                    if in_batch >= 200 {
+                        conn.execute_batch("COMMIT; BEGIN")?;
+                        in_batch = 0;
+                    }
+                }
+                if last_emit.elapsed() > EMIT_EVERY {
+                    prog.current = rel.clone();
+                    app.scan(&prog);
+                    last_emit = Instant::now();
+                }
             }
-            let Some(loc) = locs.iter().find(|l| l.id == loc_id && l.online) else {
-                continue;
-            };
-            let path = Path::new(&loc.root_path).join(&rel);
-            if let Ok(h) = hash_file(&path) {
-                db::set_hash(&conn, &loc_id, &rel, &h)?;
-                prog.files += 1;
-                prog.bytes += size;
-            }
-            if last_emit.elapsed() > EMIT_EVERY {
-                prog.current = rel.clone();
-                app.scan(&prog);
-                last_emit = Instant::now();
-            }
-        }
-        Ok(())
+            Ok(())
+        })();
+        // Keep what was hashed so far, whatever stopped the loop.
+        let _ = conn.execute_batch("COMMIT");
+        run
     })();
     prog.done = true;
     prog.current.clear();
@@ -467,6 +574,51 @@ mod tests {
         assert!(!ex.is_excluded("Photos/2020/img.jpg", "img.jpg"));
         assert!(!ex.is_excluded("isotope.txt", "isotope.txt"));
         assert!(!ex.is_excluded("Photos/Rawr/a.jpg", "a.jpg"));
+    }
+
+
+    /// Where does a scan spend its time? Run by hand:
+    /// `cargo test scan_bench -- --ignored --nocapture` with VB_BENCH_DIR set.
+    #[test]
+    #[ignore]
+    fn scan_bench() {
+        let Some(dir) = std::env::var_os("VB_BENCH_DIR") else { return };
+        let root = PathBuf::from(dir);
+        let cancel = AtomicBool::new(false);
+        let ex = Excluder::new(&[]).unwrap();
+        // 1. walk only
+        let t = Instant::now();
+        let mut n = 0usize;
+        let mut bytes = 0i64;
+        walk_files(&root, &ex, &cancel, |w| { n += 1; bytes += w.size; Ok(true) }).unwrap();
+        eprintln!("walk only: {n} files, {} MB in {:?}", bytes / 1_000_000, t.elapsed());
+        // 2. full shallow scan into a fresh catalog, twice (first = inserts, second = unchanged)
+        let dbdir = std::env::temp_dir().join(format!("vault-backup-bench-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dbdir).unwrap();
+        let db = Db::open(&dbdir).unwrap();
+        let loc = Location { id: "bench".into(), name: "BENCH".into(), kind: "vault".into(), root_path: root.to_string_lossy().to_string(), online: true, ..Default::default() };
+        {
+            let c = db.conn().unwrap();
+            db::insert_location(&c, &loc).unwrap();
+        }
+        struct Quiet;
+        impl Sink for Quiet {
+            fn scan(&self, _p: &ScanProgress) {}
+            fn job(&self, _p: &JobProgress) {}
+            fn apply(&self, _p: &JobProgress) {}
+        }
+        for round in 1..=2 {
+            let t = Instant::now();
+            scan_location(&db, &Quiet, "bench", &loc, false, Arc::new(AtomicBool::new(false)));
+            eprintln!("shallow scan round {round}: {:?}", t.elapsed());
+        }
+        let t = Instant::now();
+        scan_location(&db, &Quiet, "bench", &loc, true, Arc::new(AtomicBool::new(false)));
+        eprintln!("deep scan (first, hashes everything): {:?}", t.elapsed());
+        let t = Instant::now();
+        scan_location(&db, &Quiet, "bench", &loc, true, Arc::new(AtomicBool::new(false)));
+        eprintln!("deep scan (second, nothing changed): {:?}", t.elapsed());
+        let _ = std::fs::remove_dir_all(&dbdir);
     }
 
     #[test]

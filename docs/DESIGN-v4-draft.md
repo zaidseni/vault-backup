@@ -103,6 +103,43 @@ never damages a vault anyway: copies go through a `.vbtmp` file that is
 flushed, verified and only then renamed, and a cut copy comes back as a
 pending change.
 
+Batch of 2026-12-22 (from the first days on the installed 1.0.0):
+
+- **Disk-check flag.** A drive pulled without a safe eject carries Windows'
+  dirty bit; Windows offers to scan it and the app used to carry on
+  regardless. `health::volume_dirty` now reads it: first through the volume
+  itself (works for administrators), then through the storage provider
+  (`Get-Volume`'s OperationalStatus "Scan Needed", which standard users can
+  read; `Win32_Volume` and `fsutil` cannot be used without elevation). The
+  health light turns amber with the reason and a "Check the drive now"
+  shortcut to Drive tools; `apply` writes nothing to a flagged drive and
+  leaves every approved change waiting with the reason on it until chkdsk
+  has cleared the flag. Reads, scans and the Library are unaffected.
+- **Scan progress.** `ScanProgress.expected_files` carries the previous
+  scan's count (or the number of candidates); the drive row, the drive
+  panel, the Overview and Activity show a bar with a percentage, or a
+  moving bar on a first scan, and the current path is clipped instead of
+  stretching its box (`.ellipsis` needs a shrinkable parent: fixed in CSS
+  for grids, flex rows and cards).
+- **Scan speed.** The scanner compared and wrote the catalog one file at a
+  time, and a deep scan committed (and so flushed to disk, with
+  `synchronous=FULL`) before hashing every file: ~10 ms per file whatever
+  its size. Now a scan loads the location's record into memory (one
+  query), walks without touching the catalog, hashes only files that are
+  new, changed or never hashed (four at a time, buffer sized to the file,
+  memory-mapped multi-core BLAKE3 from 8 MB), then writes the differences
+  in one transaction and forgets what is gone by set difference. The
+  catalog runs WAL with `synchronous=NORMAL`. Benchmark, 15 757 files /
+  485 MB on the SSD, debug build: rescan 2.5 s → 0.9 s (the walk itself),
+  first deep scan 184 s → 2.6 s, deep rescan 2.2 s → 1.0 s. What is left
+  is the directory walk; a parallel walker (the `ignore` crate's) is the
+  next lever if USB drives still feel slow.
+- **Long paths.** Checked, not changed: std opens paths past 260
+  characters in their `\\?\` form and the raw copy does so explicitly; a
+  new engine test copies to a 300+ character destination.
+- Scans still run one drive at a time (a flat-out parallel read of several
+  USB drives has reset the hub before); that stays.
+
 M8 left out: the *mirror* mode (erasing from the vault what a device
 dropped goes against the archive purpose, so rules only add and update;
 the column exists for later), per-rule schedules (the Sunday rhythm stays

@@ -4264,6 +4264,7 @@ dependencies = [
  "chrono",
  "globset",
  "notify",
+ "rayon",
  "rusqlite",
  "serde",
  "serde_json",

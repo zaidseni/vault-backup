@@ -72,6 +72,9 @@ pub struct DriveHealth {
     pub smartctl_available: bool,
     pub last_scan_status: Option<String>,
     pub recent_failed: i64,
+    /// Windows' "needs a disk check" flag (the volume's dirty bit, set when
+    /// the drive was pulled without a safe eject). Copies wait while it is on.
+    pub needs_check: bool,
 }
 
 /// How well one standard folder is protected across every drive.
@@ -546,6 +549,9 @@ pub struct ScanProgress {
     pub location_id: String,
     pub files: i64,
     pub bytes: i64,
+    /// How many files the scan expects (the previous scan's count, or the
+    /// number of candidates); 0 when there is nothing to go by.
+    pub expected_files: i64,
     pub current: String,
     pub done: bool,
     pub error: Option<String>,

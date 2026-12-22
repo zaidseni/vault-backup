@@ -3,7 +3,7 @@ import { confirm } from "@tauri-apps/plugin-dialog";
 import { api, errorText, type DiskInfo, type DriveEventRow, type DriveHealth, type Location, type LocationKind, type TrashBatch } from "../api";
 import { formatBytes, formatCount, formatDate, timeAgo } from "../format";
 import type { Store } from "../store";
-import { DriveName, Empty, Help, HealthLight, KindBadge, LIGHT_LABEL, OnlineDot, PageHead, Progress, ROLE_LABEL, roleLabel, whereNow } from "../components/ui";
+import { DriveName, Empty, HealthLight, Help, KindBadge, LIGHT_LABEL, OnlineDot, PageHead, Progress, ROLE_LABEL, roleLabel, ScanBar, whereNow } from "../components/ui";
 import DriveTools from "../components/DriveTools";
 
 const KIND_HELP: Record<LocationKind, string> = {
@@ -270,7 +270,7 @@ function DriveRow({ l, store, open, toggle }: { l: Location; store: Store; open:
         </td>
         <td className="right nowrap">{formatCount(l.file_count)} <span className="small muted">· {formatBytes(l.byte_count)}</span></td>
         <td className="small nowrap">
-          {running ? <span className="accent">scanning… {formatCount(live.files)}</span> : <span className="muted">{timeAgo(l.last_scan)}</span>}
+          {running ? <ScanBar live={live} compact /> : <span className="muted">{timeAgo(l.last_scan)}</span>}
         </td>
         <td><span className={`chev ${open ? "open" : ""}`}>▶</span></td>
       </tr>
@@ -426,7 +426,12 @@ function DrivePanel({ l, store }: { l: Location; store: Store }) {
             <dt>Status</dt><dd>{l.online ? "Connected" : `Not connected · last seen ${timeAgo(l.last_seen)}`}</dd>
             <dt>Registered</dt><dd>{formatDate(l.created_at)}</dd>
           </dl>
-          {running && <div className="small accent" style={{ marginTop: 8 }}>Scanning… {formatCount(live.files)} files, {formatBytes(live.bytes)} <span className="muted ellipsis">{live.current}</span></div>}
+          {running && (
+            <div style={{ marginTop: 8 }}>
+              <ScanBar live={live} />
+              <div className="small muted ellipsis">{live.current}</div>
+            </div>
+          )}
         </div>
         <div>
           <h4>Health</h4>
@@ -436,6 +441,12 @@ function DrivePanel({ l, store }: { l: Location; store: Store }) {
             {health && <span className="small muted">· checked {timeAgo(health.checked_at)}</span>}
           </div>
           {health && health.reasons.length > 0 && <ul className="reasons">{health.reasons.map((r) => <li key={r}>{r}</li>)}</ul>}
+          {health?.needs_check && mount && l.online && (
+            <div className="row" style={{ marginTop: 6 }}>
+              <button className="btn btn-sm btn-primary" onClick={() => setTools(true)}>Check the drive now</button>
+              <span className="small muted">Drive tools → Scan and repair clears the flag; then Re-check.</span>
+            </div>
+          )}
           <dl className="kv" style={{ marginTop: 8 }}>
             {health?.disk && (
               <>

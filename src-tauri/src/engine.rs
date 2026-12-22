@@ -625,6 +625,29 @@ mod tests {
         (AtomicBool::new(false), AtomicBool::new(false))
     }
 
+    /// Deeply nested folders push paths past Windows' classic 260-character
+    /// limit; the engine must copy there all the same (std opens long paths
+    /// in their \\?\ form, the raw copy does so explicitly).
+    #[test]
+    fn copies_to_paths_longer_than_260_characters() {
+        let dir = std::env::temp_dir().join(format!("vault-backup-long-{}", uuid::Uuid::new_v4()));
+        let src = dir.join("src.bin");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&src, vec![7u8; 70_000]).unwrap();
+        let mut deep = dir.join("out");
+        for i in 0..12 {
+            deep = deep.join(format!("a-rather-long-folder-name-number-{i:02}"));
+        }
+        let dst = deep.join("the-file-with-a-long-name-at-the-end.bin");
+        assert!(dst.to_string_lossy().len() > 300, "{}", dst.display());
+        let opts = CopyOptions { verify: true, ..Default::default() };
+        let out = copy_file(&src, &dst, 1_700_000_000, &opts, &AtomicBool::new(false), &AtomicBool::new(false), |_| {}).unwrap();
+        assert!(out.hash.is_some(), "verified");
+        assert_eq!(fs::metadata(&dst).unwrap().len(), 70_000);
+        assert!(!deep.join("the-file-with-a-long-name-at-the-end.bin.vbtmp").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn copy_preserves_mtime_verifies_and_trashes_the_old_file() {
         let dir = tmp_dir("copy");

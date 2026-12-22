@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import type { DriveHealth, Location, LocationKind } from "../api";
-import { percent } from "../format";
+import type { DriveHealth, Location, LocationKind, ScanProgress } from "../api";
+import { formatBytes, formatCount, percent } from "../format";
 
 export const ROLE_LABEL: Record<LocationKind, string> = {
   device: "Device",
@@ -26,6 +26,24 @@ export function KindBadge({ kind, retired = false }: { kind: LocationKind | stri
 export function OnlineDot({ online }: { online: boolean }) {
   return (
     <span className={`dot ${online ? "dot-on" : "dot-off"}`} title={online ? "Plugged in" : "Not connected"} />
+  );
+}
+
+/** Live scan progress: a bar with a percentage against the last scan's count, or a moving bar on a first scan. */
+export function ScanBar({ live, compact = false, className = "" }: { live: ScanProgress; compact?: boolean; className?: string }) {
+  const known = live.expected_files > 0;
+  const pct = known ? Math.min(99, Math.floor((live.files / live.expected_files) * 100)) : 0;
+  const waiting = live.current.startsWith("Waiting");
+  return (
+    <div className={`scan-bar ${className}`} title={live.current}>
+      <div className={`progress ${known || waiting ? "" : "indeterminate"}`}>
+        <div className="progress-bar" style={known ? { width: `${pct}%` } : undefined} />
+      </div>
+      <span className="small nowrap">
+        {waiting ? <span className="muted">queued</span> : known ? <><b>{pct}%</b> · {formatCount(live.files)} files</> : <>{formatCount(live.files)} files</>}
+        {!compact && !waiting && <span className="muted"> · {formatBytes(live.bytes)}</span>}
+      </span>
+    </div>
   );
 }
 

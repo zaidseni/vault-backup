@@ -420,3 +420,17 @@ tr.muted td { opacity: .6; }
 .report-lines { display: flex; flex-direction: column; gap: 8px; margin: 0 0 12px; }
 .report-lines li { gap: 12px; }
 .form-grid code { font-size: 12px; background: var(--bg-3); padding: 0 4px; border-radius: 4px; }
+
+/* ---- scan progress ---- */
+.scan-bar { display: inline-flex; align-items: center; gap: 8px; min-width: 140px; }
+.scan-bar .progress { width: 90px; flex: none; }
+.scan-bar.right { justify-content: flex-end; }
+.progress.indeterminate .progress-bar { width: 35%; animation: scan-slide 1.2s ease-in-out infinite; }
+@keyframes scan-slide { 0% { margin-left: -35%; } 100% { margin-left: 100%; } }
+
+/* ---- long names never stretch their box: clipping needs a shrinkable parent ---- */
+.ellipsis { display: block; min-width: 0; max-width: 100%; }
+span.ellipsis { display: inline-block; vertical-align: bottom; }
+.panel-grid > *, .op-row > *, .row > .grow, .card > *, .pair-text > * { min-width: 0; }
+.row.wrap { flex-wrap: wrap; }
+.mono.ellipsis, dd.mono { overflow-wrap: anywhere; }

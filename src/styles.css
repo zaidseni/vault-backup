@@ -110,6 +110,8 @@ nav { display: flex; flex-direction: column; gap: 2px; }
 .nav-badge { margin-left: auto; background: var(--accent-2); color: var(--on-accent); font-size: 11px; padding: 1px 7px; border-radius: 999px; }
 .sidebar-foot { margin-top: auto; font-size: 12px; padding: 0 8px; }
 .pulse { color: var(--accent); }
+.link-btn { background: none; border: 0; padding: 0; color: var(--accent); cursor: pointer; font: inherit; }
+.link-btn:hover { text-decoration: underline; }
 .pulse::before { content: ""; display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); margin-right: 7px; animation: pulse 1.2s infinite; }
 @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: .3; } }
 

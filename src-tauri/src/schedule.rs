@@ -235,7 +235,7 @@ mod tests {
         for l in &locs {
             db::insert_location(&c, l).unwrap();
         }
-        let a = |kind: &str, target: &str, rel: &str, source: &str, size: i64| NewAction { kind: kind.into(), target_location_id: target.into(), target_rel: rel.into(), source_location_id: source.into(), source_rel: rel.into(), size, reason: String::new() };
+        let a = |kind: &str, target: &str, rel: &str, source: &str, size: i64| NewAction { kind: kind.into(), target_location_id: target.into(), target_rel: rel.into(), source_location_id: source.into(), source_rel: rel.into(), size, reason: String::new(), ..Default::default() };
         db::replace_pending_actions(&c, &[
             a("copy", "vaulta", "Pictures/a.jpg", "stage", 10),
             a("copy", "vaulta", "Pictures/b.jpg", "stage", 20),

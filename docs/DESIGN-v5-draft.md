@@ -582,3 +582,18 @@ milestones:
   and the eject is tried three times. Still to do (M13 / M14): name the
   program that holds the drive, via CM_Request_Device_Eject's veto name,
   instead of sending the user to the taskbar.
+
+Next: the backup rule as a tool (Routines) is drafted in DESIGN-v6-routines.md; its M18 (model, matcher, planner routing, scheduled erasures, preview) was built 2026-12-23.
+
+Updates (2026-12-23, version 1.0.2): the app updates itself from the
+project's GitHub releases. Settings → Updates shows the running version, when
+GitHub was last asked and the result; "Check now" asks again; when a newer
+release exists the sidebar foot says "Update 1.0.x is ready" and Settings
+offers "Install and restart", which downloads the installer, checks it against
+the app's signing key (minisign, public key in tauri.conf.json), runs it
+passively and restarts. The app looks 15 s after start and once a day;
+nothing installs without the click. The release workflow signs the installer
+with the private key kept in `~/.tauri/vault-backup.key` on the owner's
+computer and as two repository secrets, publishes the release on a `v*` tag
+and attaches `latest.json`. The repository was made public for this, so the
+app can fetch without a login.

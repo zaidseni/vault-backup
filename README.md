@@ -17,7 +17,10 @@ Built with [Tauri 2](https://tauri.app) (Rust) and React + TypeScript.
    `%LOCALAPPDATA%\Programs\Vault Backup`, with a Start-menu entry. WebView2 is
    part of Windows 11; on an older Windows the installer fetches it.
 
-Updating is the same installer again over the old version. Uninstall from
+Updating: the app looks for a newer release once a day and when you ask
+under **Settings → Updates**; choose **Install and restart** and it downloads
+the installer, checks its signature and restarts into the new version. The
+same installer run by hand over the old version also works. Uninstall from
 *Settings → Apps*; the uninstaller asks whether to delete the app's data too.
 
 Your data lives in `%APPDATA%\com.zaidseni.vaultbackup` (the catalog
@@ -81,14 +84,29 @@ Bump the version in `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml` and
 `package.json`, commit, then tag and push:
 
 ```powershell
-git tag v1.0.0
-git push origin v1.0.0
+git tag v1.0.2
+git push origin v1.0.2
 ```
 
-The *Release* workflow builds the installer on GitHub and attaches it to a draft
-release; publish the draft from the Releases page once you have tried it. To
-release from your own machine instead, run `npm run tauri build` and
-`gh release create v1.0.0 src-tauri\target\release\bundle\nsis\*.exe`.
+The *Release* workflow builds the installer on GitHub, signs it with the
+app's updater key and publishes the release with `latest.json`. Installed
+apps see it under *Settings → Updates* within a day, or on *Check now*.
+
+The updater key pair lives outside the repository, in `~/.tauri/vault-backup.key`
+(private, with its password in `vault-backup.key.password`) and
+`vault-backup.key.pub` (public, copied into `tauri.conf.json`). The private key
+and password are the repository secrets `TAURI_SIGNING_PRIVATE_KEY` and
+`TAURI_SIGNING_PRIVATE_KEY_PASSWORD`. A local `npm run tauri build` needs the
+same two as environment variables, or the signed updater artifact is not made:
+
+```powershell
+$env:TAURI_SIGNING_PRIVATE_KEY = Get-Content ~/.tauri/vault-backup.key -Raw
+$env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = Get-Content ~/.tauri/vault-backup.key.password -Raw
+npm run tauri build
+```
+
+Losing the private key means installed apps can no longer verify updates;
+a new key then needs one manual install of a build carrying the new public key.
 
 ## Layout
 

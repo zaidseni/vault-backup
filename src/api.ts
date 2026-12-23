@@ -281,6 +281,8 @@ export interface Action {
   created_at: string;
   updated_at: string;
   note: string | null;
+  routine_id?: string | null;
+  due_at?: string | null;
 }
 
 export interface TargetPlan {
@@ -612,6 +614,116 @@ export interface RuleInput {
   status?: RuleStatus;
 }
 
+// ------------------------------------------------------------- routines
+
+/** Where a routine looks (design v6 §3.1). */
+export interface Scope {
+  location_id?: string | null;
+  /** "device" | "vault" | "staging" | "cloud" | "any" when no id. */
+  location_kind?: string | null;
+  /** "any" | "top" | "named" (a folder by name, anywhere) | "path". */
+  folder_kind?: string | null;
+  folder: string;
+  recursive: boolean;
+}
+
+/** Which files (design v6 §3.2); every field is optional. */
+export interface Match {
+  kinds?: string[];
+  extensions?: string[];
+  name_op?: "starts" | "ends" | "contains" | "glob" | null;
+  name?: string;
+  min_bytes?: number | null;
+  max_bytes?: number | null;
+  older_than_days?: number | null;
+  newer_than_days?: number | null;
+  modified_before?: string | null;
+  modified_after?: string | null;
+  copies?: "only_here" | "on_vault" | "two_vaults" | "staged_and_vault" | null;
+  checksum?: "verified" | "none" | null;
+  include_hidden?: boolean;
+  excludes?: string[];
+}
+
+export type RoutineActionKind = "keep" | "skip" | "prefer" | "cloud" | "erase";
+
+export interface RoutineAction {
+  kind: RoutineActionKind;
+  target?: "named" | "assigned" | "free_space" | null;
+  target_location_id?: string | null;
+  after_days?: number | null;
+  every_months?: number | null;
+}
+
+export type TriggerKind = "connected" | "backup_days" | "after_scan" | "at_time" | "low_space" | "manual";
+
+export interface Trigger {
+  kind: TriggerKind;
+  time?: string | null;
+  under_gb?: number | null;
+}
+
+export type RoutineStatus = "suggested" | "active" | "paused" | "dismissed";
+
+export interface Routine {
+  id: string;
+  name: string;
+  enabled: boolean;
+  position: number;
+  scope: Scope;
+  match: Match;
+  action: RoutineAction;
+  trigger: Trigger;
+  ask_first: boolean;
+  status: RoutineStatus;
+  reason: string;
+  last_run: string | null;
+  created_at: string;
+  updated_at: string;
+  scope_name: string;
+  target_name: string | null;
+  sentence: string;
+  shadowed_by: string | null;
+  paused_reason: string | null;
+}
+
+export interface RoutineInput {
+  id?: string | null;
+  name: string;
+  enabled?: boolean;
+  scope: Scope;
+  match?: Match;
+  action: RoutineAction;
+  trigger?: Trigger | null;
+  ask_first?: boolean | null;
+}
+
+export interface RoutineMatch {
+  location_id: string;
+  location_name: string;
+  rel_path: string;
+  size: number;
+  mtime: number;
+  vault_copies: number;
+  due_at: string | null;
+}
+
+export interface RoutinePreview {
+  files: number;
+  bytes: number;
+  no_other_copy: number;
+  sample: RoutineMatch[];
+  sentence: string;
+  warnings: string[];
+}
+
+export interface RoutineTemplate {
+  key: string;
+  name: string;
+  why: string;
+  input: RoutineInput;
+}
+
 export interface DeviceFolder {
   folder: string;
   files: number;
@@ -811,6 +923,15 @@ export const api = {
   saveRule: (rule: RuleInput) => invoke<Rule>("save_rule", { rule }),
   setRuleStatus: (id: string, status: RuleStatus) => invoke<void>("set_rule_status", { id, status }),
   runRule: (id: string) => invoke<RuleRun>("run_rule", { id }),
+
+  listRoutines: () => invoke<Routine[]>("list_routines"),
+  saveRoutine: (routine: RoutineInput) => invoke<Routine>("save_routine", { routine }),
+  deleteRoutine: (id: string) => invoke<void>("delete_routine", { id }),
+  setRoutineStatus: (id: string, status: RoutineStatus) => invoke<void>("set_routine_status", { id, status }),
+  reorderRoutines: (ids: string[]) => invoke<void>("reorder_routines", { ids }),
+  previewRoutine: (routine: RoutineInput, limit = 200) => invoke<RoutinePreview>("preview_routine", { routine, limit }),
+  routineTemplates: () => invoke<RoutineTemplate[]>("routine_templates"),
+  runRoutine: (id: string) => invoke<RuleRun>("run_routine", { id }),
   approveDevice: (deviceId: string, targetId: string) => invoke<RuleRun>("approve_device", { deviceId, targetId }),
   deviceReport: (deviceId: string) => invoke<DeviceReport>("device_report", { deviceId }),
   driveHistory: (locationId: string, limit = 100) => invoke<DriveEventRow[]>("drive_history", { locationId, limit }),

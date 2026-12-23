@@ -1362,3 +1362,131 @@ fn protection_inner(conn: &rusqlite::Connection) -> anyhow::Result<Vec<FolderPro
     out.sort_by_key(|p| order(&p.folder));
     Ok(out)
 }
+
+// ----------------------------------------------------------------- routines
+
+/// Every routine with its sentence, names and pause reason (design v6).
+#[tauri::command]
+pub fn list_routines(state: State<AppState>) -> CmdResult<Vec<Routine>> {
+    let conn = state.db.conn().map_err(err)?;
+    let locs = resolved_locations(&conn).map_err(err)?;
+    crate::routines::list(&conn, &locs).map_err(err)
+}
+
+/// Create or change a routine; the plan follows it at once.
+#[tauri::command]
+pub fn save_routine(app: AppHandle, state: State<AppState>, routine: RoutineInput) -> CmdResult<Routine> {
+    let conn = state.db.conn().map_err(err)?;
+    let locs = resolved_locations(&conn).map_err(err)?;
+    let saved = crate::routines::save(&conn, &locs, &routine).map_err(err)?;
+    drop(conn);
+    ops::rebuild_plan(&app);
+    Ok(saved)
+}
+
+#[tauri::command]
+pub fn delete_routine(app: AppHandle, state: State<AppState>, id: String) -> CmdResult<()> {
+    let conn = state.db.conn().map_err(err)?;
+    crate::routines::delete(&conn, &id).map_err(err)?;
+    drop(conn);
+    ops::rebuild_plan(&app);
+    Ok(())
+}
+
+/// active | paused | dismissed (suggested is set by the app).
+#[tauri::command]
+pub fn set_routine_status(app: AppHandle, state: State<AppState>, id: String, status: String) -> CmdResult<()> {
+    let conn = state.db.conn().map_err(err)?;
+    crate::routines::set_status(&conn, &id, &status).map_err(err)?;
+    drop(conn);
+    ops::rebuild_plan(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn reorder_routines(app: AppHandle, state: State<AppState>, ids: Vec<String>) -> CmdResult<()> {
+    let conn = state.db.conn().map_err(err)?;
+    crate::routines::reorder(&conn, &ids).map_err(err)?;
+    drop(conn);
+    ops::rebuild_plan(&app);
+    Ok(())
+}
+
+/// What a routine would match on the last scans, before it is saved.
+#[tauri::command]
+pub async fn preview_routine(state: State<'_, AppState>, routine: RoutineInput, limit: Option<usize>) -> CmdResult<RoutinePreview> {
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = db.conn().map_err(err)?;
+        let locs = resolved_locations(&conn).map_err(err)?;
+        crate::routines::preview(&conn, &locs, &routine, limit.unwrap_or(200).clamp(1, 2000)).map_err(err)
+    })
+    .await
+    .map_err(err)?
+}
+
+/// Starter routines, pre-filled for the drives registered.
+#[tauri::command]
+pub fn routine_templates(state: State<AppState>) -> CmdResult<Vec<RoutineTemplate>> {
+    let conn = state.db.conn().map_err(err)?;
+    let locs = resolved_locations(&conn).map_err(err)?;
+    Ok(crate::routines::templates(&locs))
+}
+
+/// Run one routine now: approve what the plan holds for it (erasures only
+/// once due) and start applying on every connected drive concerned.
+#[tauri::command]
+pub fn run_routine(app: AppHandle, state: State<AppState>, id: String) -> CmdResult<RuleRun> {
+    let conn = state.db.conn().map_err(err)?;
+    let locs = resolved_locations(&conn).map_err(err)?;
+    let routine = crate::routines::get(&conn, &id).map_err(err)?.ok_or_else(|| "Routine not found".to_string())?;
+    let now = db::now();
+    let n = conn
+        .execute(
+            "UPDATE actions SET status = 'approved', updated_at = ?2 WHERE status = 'pending' AND routine_id = ?1 AND kind <> 'conflict' AND (due_at IS NULL OR due_at <= ?2)",
+            rusqlite::params![id, now],
+        )
+        .map_err(err)?;
+    let mut targets = conn
+        .prepare("SELECT DISTINCT target_location_id FROM actions WHERE routine_id = ?1 AND status = 'approved'")
+        .map_err(err)?;
+    let target_ids: Vec<String> = targets.query_map(rusqlite::params![id], |r| r.get(0)).map_err(err)?.collect::<Result<_, _>>().map_err(err)?;
+    drop(targets);
+    crate::routines::touch_run(&conn, &id).map_err(err)?;
+    drop(conn);
+    let mut started = Vec::new();
+    let mut waiting = Vec::new();
+    let mut op_id = None;
+    for tid in target_ids {
+        let Some(t) = locs.iter().find(|l| l.id == tid) else { continue };
+        if !t.online {
+            waiting.push(t.name.clone());
+            continue;
+        }
+        match ops::start_apply(&app, t.clone()) {
+            Ok(op) => {
+                op_id.get_or_insert(op);
+                started.push(t.name.clone());
+            }
+            Err(e) => waiting.push(format!("{} ({e})", t.name)),
+        }
+    }
+    let message = if n == 0 && started.is_empty() {
+        format!("Nothing is waiting for \u{201c}{}\u{201d} right now.", routine.name)
+    } else {
+        let mut m = format!("{n} change{} approved for \u{201c}{}\u{201d}", if n == 1 { "" } else { "s" }, routine.name);
+        if !started.is_empty() {
+            m.push_str(&format!("; working on {}", started.join(", ")));
+        }
+        if !waiting.is_empty() {
+            m.push_str(&format!("; waiting for {}", waiting.join(", ")));
+        }
+        m.push('.');
+        m
+    };
+    if let Some(summary) = ops::current_plan(&app) {
+        use tauri::Emitter;
+        let _ = app.emit("plan-updated", &summary);
+    }
+    Ok(RuleRun { approved: n as i64, target_location_id: None, target_name: None, op_id, message })
+}

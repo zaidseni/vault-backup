@@ -10,6 +10,7 @@ import Rules from "./pages/Rules";
 import Library from "./pages/Library";
 import Settings from "./pages/Settings";
 import History from "./pages/History";
+import { checkForUpdate, useUpdateState } from "./updates";
 
 /// The sidebar follows the three jobs (Home, Back up, Find), then the
 /// supporting pages. A section may hold several pages, shown as tabs.
@@ -115,6 +116,16 @@ export default function App() {
   }, [toggleSidebar]);
   const [loading, setLoading] = useState(true);
   const [toasts, setToasts] = useState<Toast[]>([]);
+  const update = useUpdateState();
+  useEffect(() => {
+    // A quiet look at GitHub a little after start, then once a day.
+    const first = window.setTimeout(() => void checkForUpdate(), 15_000);
+    const daily = window.setInterval(() => void checkForUpdate(), 24 * 60 * 60 * 1000);
+    return () => {
+      window.clearTimeout(first);
+      window.clearInterval(daily);
+    };
+  }, []);
   const [prompts, setPrompts] = useState<Prompt[]>([]);
   const nextId = useRef(0);
   const promptedVaults = useRef(new Set<string>());
@@ -376,7 +387,9 @@ export default function App() {
           ))}
         </nav>
         <div className="sidebar-foot">
-          {busy > 0 ? <span className="pulse">{busy} operation{busy > 1 ? "s" : ""} running</span> : <span className="muted">Watching for drives</span>}
+          {busy > 0 ? <span className="pulse">{busy} operation{busy > 1 ? "s" : ""} running</span>
+            : update.phase === "available" ? <button className="link-btn" title="Open Settings to install it" onClick={() => setPage("settings")}>Update {update.version} is ready</button>
+            : <span className="muted">Watching for drives</span>}
         </div>
       </aside>
       <main className="content">

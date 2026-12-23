@@ -14,6 +14,7 @@ mod ops;
 mod plan;
 mod power;
 mod roles;
+mod routines;
 mod rules;
 mod scan;
 mod schedule;
@@ -58,6 +59,8 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
@@ -131,6 +134,14 @@ pub fn run() {
             commands::save_rule,
             commands::set_rule_status,
             commands::run_rule,
+            commands::list_routines,
+            commands::save_routine,
+            commands::delete_routine,
+            commands::set_routine_status,
+            commands::reorder_routines,
+            commands::preview_routine,
+            commands::routine_templates,
+            commands::run_routine,
             commands::approve_device,
             commands::device_report,
             commands::drive_history,

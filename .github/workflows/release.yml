@@ -1,6 +1,9 @@
-# Builds the Windows installer and attaches it to a draft GitHub release.
-# Trigger: push a tag like v1.0.0 (or run it by hand from the Actions tab).
-# Publish the draft from the Releases page once you have tried the installer.
+# Builds the Windows installer, signs it with the app's updater key and
+# publishes a GitHub release with latest.json, which the installed app reads
+# (Settings → Updates) to offer the new version.
+# Trigger: push a tag like v1.0.2 (or run it by hand from the Actions tab).
+# Secrets: TAURI_SIGNING_PRIVATE_KEY and TAURI_SIGNING_PRIVATE_KEY_PASSWORD,
+# from ~/.tauri/vault-backup.key on the owner's computer.
 name: Release
 
 on:
@@ -33,13 +36,16 @@ jobs:
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           tagName: ${{ github.ref_name }}
           releaseName: "Vault Backup ${{ github.ref_name }}"
           releaseBody: |
-            Windows installer below (`Vault.Backup_*_x64-setup.exe`).
-            Unsigned: SmartScreen shows "Windows protected your PC" on first run;
-            choose *More info* → *Run anyway*. See the README for the first steps.
-          releaseDraft: true
+            Installed already? Open Settings → Updates and choose Install and restart.
+            First time: run `Vault.Backup_*_x64-setup.exe` below. It is not code-signed,
+            so SmartScreen shows "Windows protected your PC" once; choose More info → Run anyway.
+          releaseDraft: false
           prerelease: false
+          includeUpdaterJson: true
           args: --bundles nsis

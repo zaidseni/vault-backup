@@ -4,7 +4,8 @@ import { api, errorText, CONFLICT_POLICIES, type CatalogInfo, type ConflictPolic
 import { formatBytes, formatCount } from "../format";
 import type { Store } from "../store";
 import { applyAppearance, SCALES, THEMES } from "../theme";
-import { Help } from "../components/ui";
+import { Help, Progress } from "../components/ui";
+import { checkForUpdate, currentVersion, installUpdate, useUpdateState } from "../updates";
 
 export default function Settings({ store }: { store: Store }) {
   const [settings, setSettings] = useState<SettingsData | null>(null);
@@ -12,6 +13,9 @@ export default function Settings({ store }: { store: Store }) {
   const [busy, setBusy] = useState(false);
   const [health, setHealth] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
+  const update = useUpdateState();
+  const [version, setVersion] = useState("");
+  useEffect(() => { void currentVersion().then(setVersion); }, []);
 
   const loadInfo = () => api.catalogInfo().then(setInfo).catch(() => setInfo(null));
 
@@ -218,6 +222,22 @@ export default function Settings({ store }: { store: Store }) {
         </label>
       </div>
       <div className="panel">
+        <div className="row"><h3 style={{ margin: 0 }}>Updates</h3><Help>New versions come from the project's releases on GitHub, signed with the app's own key; a download that does not match the key is refused. The app looks once a day and when you ask. Nothing is installed until you choose to.</Help></div>
+        <div className="maint-row">
+          <div>
+            <div>{version ? `Version ${version}` : "Version"}{update.phase === "available" && <> · <b>{update.version} is ready</b></>}</div>
+            <div className="small muted">{updateLine(update)}</div>
+          </div>
+          <div className="row">
+            {update.phase === "available"
+              ? <button className="btn btn-sm btn-primary" onClick={() => void installUpdate()}>Install and restart</button>
+              : <button className="btn btn-sm" disabled={update.phase === "checking" || update.phase === "downloading" || update.phase === "installing"} onClick={() => void checkForUpdate()}>{update.phase === "checking" ? "Checking…" : "Check now"}</button>}
+          </div>
+        </div>
+        {update.phase === "downloading" && <Progress value={update.downloaded} total={update.total ?? Math.max(update.downloaded, 1)} />}
+        {update.phase === "available" && update.notes && <div className="callout small" style={{ whiteSpace: "pre-wrap" }}>{update.notes}</div>}
+      </div>
+      <div className="panel">
         <div className="row"><h3 style={{ margin: 0 }}>Data</h3><Help>The catalog is the app's record of every file on every drive, plus your approvals, folder assignments and retired-vault records. Nothing in this group touches a file on your drives.</Help></div>
         {info && (
           <dl className="kv">
@@ -292,4 +312,18 @@ export default function Settings({ store }: { store: Store }) {
       </div>
     </div>
   );
+}
+
+/** One line under the version: where the check stands. */
+function updateLine(u: ReturnType<typeof useUpdateState>): string {
+  const when = (iso: string | null) => (iso ? `Checked ${new Date(iso).toLocaleString(undefined, { hour: "2-digit", minute: "2-digit", day: "numeric", month: "short" })}` : "Not checked yet");
+  switch (u.phase) {
+    case "idle": return when(u.checked);
+    case "checking": return "Asking GitHub…";
+    case "none": return `${when(u.checked)} · up to date`;
+    case "available": return `${when(u.checked)}${u.date ? ` · released ${u.date.slice(0, 10)}` : ""}`;
+    case "downloading": return u.total ? `Downloading ${formatBytes(u.downloaded)} of ${formatBytes(u.total)}` : `Downloading ${formatBytes(u.downloaded)}`;
+    case "installing": return "Installing; the app restarts by itself";
+    case "error": return `${when(u.checked)} · ${u.message}`;
+  }
 }

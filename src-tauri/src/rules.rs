@@ -1,7 +1,8 @@
 //! Backup rules (design v4 §8): "folder X of device D goes to vault V".
 //! Proposed from what the catalog shows, accepted or edited by the owner,
-//! used by the planner to pick the vault, and run as approvals of the
-//! planner's own copies: a rule never copies behind the planner's back.
+//! used by the planner to pick the vault (through the routines router, see
+//! `routines::Router::load`), and run as approvals of the planner's own
+//! copies: a rule never copies behind the planner's back.
 
 use crate::models::*;
 use crate::{db, layout, library, ops, roles, AppState};
@@ -250,26 +251,6 @@ pub fn set_status(conn: &Connection, id: &str, status: &str) -> Result<()> {
     Ok(())
 }
 
-/// What the planner needs: per (device, folder) the chosen vault, the
-/// exclusions and whether the owner dismissed the folder.
-pub struct PlanRule {
-    pub vault_id: Option<String>,
-    pub excluder: Option<crate::scan::Excluder>,
-    pub dismissed: bool,
-}
-
-pub fn planner_rules(conn: &Connection) -> Result<HashMap<(String, String), PlanRule>> {
-    let mut st = conn.prepare("SELECT device_location_id, folder, vault_location_id, excludes, status FROM rules WHERE status IN ('active', 'dismissed')")?;
-    let mut out = HashMap::new();
-    for row in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?)))? {
-        let (device, folder, vault, excludes, status) = row?;
-        let patterns: Vec<String> = serde_json::from_str(&excludes).unwrap_or_default();
-        let excluder = if patterns.is_empty() { None } else { crate::scan::Excluder::new(&patterns).ok() };
-        out.insert((device, folder.to_lowercase()), PlanRule { vault_id: vault, excluder, dismissed: status == DISMISSED });
-    }
-    Ok(out)
-}
-
 /// Approve the planner's pending copies from one device to one target (all
 /// folders, or one). Only copies and updates: a rule never approves an erase.
 pub fn approve_device_actions(conn: &Connection, device_id: &str, target_id: &str, folder: Option<&str>) -> Result<usize> {
@@ -385,6 +366,22 @@ pub fn after_device_scan(app: &AppHandle, device: &Location) {
             }
         }
     }
+    // Routines that act without asking: their copies were approved when
+    // the plan was rebuilt; start the drives that hold work for them.
+    if let Ok(mut st) = conn.prepare(
+        "SELECT DISTINCT a.target_location_id, COUNT(*) FROM actions a JOIN routines r ON r.id = a.routine_id
+         WHERE a.status = 'approved' AND r.ask_first = 0 AND a.source_location_id = ?1 GROUP BY a.target_location_id",
+    ) {
+        if let Ok(rows) = st.query_map(rusqlite::params![device.id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))) {
+            for (tid, n) in rows.flatten() {
+                let Some(t) = locs.iter().find(|l| l.id == tid && l.online) else { continue };
+                if started.iter().any(|(l, _)| l.id == t.id) {
+                    continue;
+                }
+                started.push((t.clone(), n as usize));
+            }
+        }
+    }
     for (vault, files) in started {
         let message = match ops::start_apply(app, vault.clone()) {
             Ok(_) => format!("Rule run: copying {files} files from {} to {}.", device.name, vault.name),
@@ -451,14 +448,14 @@ mod tests {
         assert_eq!(saved.folder, "Pictures");
         assert_eq!(saved.vault_location_id.as_deref(), Some("vb"));
         assert_eq!(list_rules(&c, &locs).unwrap().len(), 3, "accepting replaces the proposal");
-        let pr = planner_rules(&c).unwrap();
-        let r = pr.get(&("ph".to_string(), "pictures".to_string())).unwrap();
-        assert_eq!(r.vault_id.as_deref(), Some("vb"));
-        assert!(r.excluder.as_ref().unwrap().is_excluded("Pictures/x.tmp", "x.tmp"));
+        let router = crate::routines::Router::load(&c).unwrap();
+        let facts = |rel: &'static str| crate::routines::FileFacts { location_id: "ph", location_kind: "device", rel, size: 1, mtime: 1, hash: None };
+        assert_eq!(router.keep(&c, &facts("Pictures/x.jpg")).and_then(|k| k.routine.action.target_location_id.clone()).as_deref(), Some("vb"));
+        assert!(router.keep(&c, &facts("Pictures/x.tmp")).is_none(), "the exclusion holds");
         assert!(save_rule(&c, &locs, &RuleInput { id: None, device_location_id: "ph".into(), folder: "Pictures".into(), vault_location_id: None, excludes: vec!["[".into()], auto_run: false, status: None }).is_err(), "bad pattern refused");
 
         set_status(&c, &by("Music").id, DISMISSED).unwrap();
-        assert!(planner_rules(&c).unwrap().get(&("ph".to_string(), "music".to_string())).unwrap().dismissed);
+        assert!(crate::routines::Router::load(&c).unwrap().skips(&c, &facts("Music/s.mp3")), "a dismissed rule is a skip");
         let report = device_report(&c, &locs, "ph").unwrap();
         assert_eq!(report.folders.len(), 3);
         assert_eq!(report.waiting_files, 2, "a.jpg and d.pdf");
@@ -478,7 +475,7 @@ mod tests {
         let sess = db::start_session(&c, "va").unwrap();
         db::finish_session(&c, sess, "done", 3, 0, 1, 0, 0, 0, 99).unwrap();
         db::add_role_change(&c, "va", "staging", "vault").unwrap();
-        db::add_user_actions(&c, &[NewAction { kind: "copy".into(), target_location_id: "va".into(), target_rel: "Pictures/a.jpg".into(), source_location_id: "ph".into(), source_rel: "Pictures/a.jpg".into(), size: 1, reason: String::new() }]).unwrap();
+        db::add_user_actions(&c, &[NewAction { kind: "copy".into(), target_location_id: "va".into(), target_rel: "Pictures/a.jpg".into(), source_location_id: "ph".into(), source_rel: "Pictures/a.jpg".into(), size: 1, reason: String::new(), ..Default::default() }]).unwrap();
         let id: i64 = c.query_row("SELECT id FROM actions", [], |r| r.get(0)).unwrap();
         db::set_action_result(&c, id, "done", None).unwrap();
 

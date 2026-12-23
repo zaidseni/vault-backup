@@ -1,6 +1,6 @@
 [package]
 name = "vault-backup"
-version = "1.0.1"
+version = "1.0.2"
 description = "Manage backups across local drives, vaults and synced cloud folders"
 authors = ["zaidseni"]
 edition = "2024"
@@ -31,6 +31,8 @@ notify = "8"
 tauri-plugin-autostart = "2"
 tauri-plugin-notification = "2"
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_UI_Shell", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_System_Registry", "Win32_Globalization", "Win32_System_Power", "Win32_System_IO", "Win32_System_Ioctl", "Win32_Security"] }
+tauri-plugin-updater = "2"
+tauri-plugin-process = "2"
 
 [profile.release]
 codegen-units = 1

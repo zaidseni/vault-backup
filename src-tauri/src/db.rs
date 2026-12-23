@@ -106,11 +106,29 @@ CREATE TABLE IF NOT EXISTS actions (
     updated_at TEXT NOT NULL,
     seen_stamp TEXT NOT NULL DEFAULT '',
     note TEXT,
+    routine_id TEXT,
+    due_at TEXT,
     UNIQUE(kind, target_location_id, target_rel, source_location_id)
 );
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS routines (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    position INTEGER NOT NULL DEFAULT 0,
+    scope TEXT NOT NULL DEFAULT '{}',
+    match TEXT NOT NULL DEFAULT '{}',
+    action TEXT NOT NULL DEFAULT '{}',
+    trigger TEXT NOT NULL DEFAULT '{}',
+    ask_first INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL DEFAULT 'active',
+    reason TEXT NOT NULL DEFAULT '',
+    last_run TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS folder_vaults (
     folder TEXT PRIMARY KEY,
@@ -329,6 +347,13 @@ fn migrate(c: &Connection) -> Result<()> {
     for col in ["verified", "mismatches"] {
         if !has_column(c, "scans", col)? {
             c.execute_batch(&format!("ALTER TABLE scans ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0"))?;
+        }
+    }
+    // Routines (design v6): which routine planned a change, and when a
+    // scheduled erase falls due.
+    for col in ["routine_id", "due_at"] {
+        if !has_column(c, "actions", col)? {
+            c.execute_batch(&format!("ALTER TABLE actions ADD COLUMN {col} TEXT"))?;
         }
     }
     // Windows paths are case-insensitive; the catalog must agree, or a file
@@ -979,7 +1004,7 @@ pub fn unhashed_candidates(c: &Connection) -> Result<Vec<(String, String, i64)>>
 
 // ------------------------------------------------------------------ actions
 
-const ACTION_COLS: &str = "a.id, a.kind, a.target_location_id, lt.name, a.target_rel, a.source_location_id, ls.name, a.source_rel, a.size, a.reason, a.status, a.created_at, a.updated_at, a.note";
+const ACTION_COLS: &str = "a.id, a.kind, a.target_location_id, lt.name, a.target_rel, a.source_location_id, ls.name, a.source_rel, a.size, a.reason, a.status, a.created_at, a.updated_at, a.note, a.routine_id, a.due_at";
 const ACTION_FROM: &str = "FROM actions a JOIN locations lt ON lt.id = a.target_location_id LEFT JOIN locations ls ON ls.id = a.source_location_id";
 
 fn row_action(r: &Row) -> rusqlite::Result<Action> {
@@ -998,6 +1023,8 @@ fn row_action(r: &Row) -> rusqlite::Result<Action> {
         created_at: r.get(11)?,
         updated_at: r.get(12)?,
         note: r.get(13)?,
+        routine_id: r.get(14)?,
+        due_at: r.get(15)?,
     })
 }
 
@@ -1011,19 +1038,21 @@ pub fn replace_pending_actions(c: &Connection, desired: &[NewAction]) -> Result<
     c.execute_batch("BEGIN")?;
     let result = (|| -> Result<()> {
         let mut st = c.prepare(
-            "INSERT INTO actions(kind, target_location_id, target_rel, source_location_id, source_rel, size, reason, status, created_at, updated_at, seen_stamp)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?8, ?9)
+            "INSERT INTO actions(kind, target_location_id, target_rel, source_location_id, source_rel, size, reason, status, created_at, updated_at, seen_stamp, routine_id, due_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?8, ?9, ?10, ?11)
              ON CONFLICT(kind, target_location_id, target_rel, source_location_id) DO UPDATE SET
                 source_rel = excluded.source_rel,
                 size = excluded.size,
                 reason = excluded.reason,
                 seen_stamp = excluded.seen_stamp,
+                routine_id = excluded.routine_id,
+                due_at = excluded.due_at,
                 status = CASE WHEN actions.status IN ('approved', 'rejected', 'pending') THEN actions.status ELSE 'pending' END,
                 note = CASE WHEN actions.status IN ('approved', 'rejected', 'pending') THEN actions.note ELSE NULL END,
                 updated_at = CASE WHEN actions.status IN ('approved', 'rejected', 'pending') THEN actions.updated_at ELSE excluded.updated_at END",
         )?;
         for a in desired {
-            st.execute(params![a.kind, a.target_location_id, a.target_rel, a.source_location_id, a.source_rel, a.size, a.reason, ts, stamp])?;
+            st.execute(params![a.kind, a.target_location_id, a.target_rel, a.source_location_id, a.source_rel, a.size, a.reason, ts, stamp, a.routine_id, a.due_at])?;
         }
         // A rejection is remembered as long as the file it concerns is in
         // the catalog (the planner leaves rejected files out of its queries);
@@ -1436,6 +1465,35 @@ mod tests {
         upsert_file(&c, "v", "PICTURES/IMG_1.JPG", 3, 3, None, "s").unwrap();
         let n: i64 = c.query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 1, "an upsert in another case updates the same row");
+        drop(c);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn old_actions_table_gains_the_routine_columns() {
+        let dir = std::env::temp_dir().join(format!("vault-backup-db-routines-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            let c = Connection::open(dir.join("vault-backup.sqlite")).unwrap();
+            c.execute_batch(
+                "CREATE TABLE actions (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, target_location_id TEXT NOT NULL, target_rel TEXT NOT NULL,
+                 source_location_id TEXT NOT NULL DEFAULT '', source_rel TEXT NOT NULL DEFAULT '', size INTEGER NOT NULL DEFAULT 0, reason TEXT NOT NULL DEFAULT '',
+                 status TEXT NOT NULL DEFAULT 'pending', created_at TEXT NOT NULL, updated_at TEXT NOT NULL, seen_stamp TEXT NOT NULL DEFAULT '', note TEXT,
+                 UNIQUE(kind, target_location_id, target_rel, source_location_id));
+                 INSERT INTO actions(kind, target_location_id, target_rel, source_location_id, created_at, updated_at) VALUES('copy', 'v', 'a.txt', 's', 't', 't');",
+            )
+            .unwrap();
+        }
+        let db = Db::open(&dir).unwrap();
+        let c = db.conn().unwrap();
+        insert_location(&c, &Location { id: "v".into(), name: "V".into(), kind: "vault".into(), root_path: "X:\\v".into(), created_at: now(), ..Default::default() }).unwrap();
+        let a = &list_actions(&c, None, None, 10).unwrap()[0];
+        assert_eq!((a.routine_id.as_deref(), a.due_at.as_deref()), (None, None), "old rows read back");
+        replace_pending_actions(&c, &[NewAction { kind: "delete".into(), target_location_id: "v".into(), target_rel: "b.txt".into(), source_location_id: "v".into(), source_rel: "b.txt".into(), size: 1, reason: String::new(), routine_id: Some("r".into()), due_at: Some("2030-01-01T00:00:00Z".into()) }]).unwrap();
+        let b = list_actions(&c, None, None, 10).unwrap().into_iter().find(|a| a.target_rel == "b.txt").unwrap();
+        assert_eq!((b.routine_id.as_deref(), b.due_at.as_deref()), (Some("r"), Some("2030-01-01T00:00:00Z")));
+        let n: i64 = c.query_row("SELECT COUNT(*) FROM routines", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0, "the routines table exists");
         drop(c);
         let _ = std::fs::remove_dir_all(&dir);
     }

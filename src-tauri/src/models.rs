@@ -696,9 +696,15 @@ pub struct Action {
     pub created_at: String,
     pub updated_at: String,
     pub note: Option<String>,
+    /// The routine that planned it, if one did.
+    #[serde(default)]
+    pub routine_id: Option<String>,
+    /// For a scheduled erase: not carried out before this time.
+    #[serde(default)]
+    pub due_at: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct NewAction {
     pub kind: String,
     pub target_location_id: String,
@@ -707,6 +713,8 @@ pub struct NewAction {
     pub source_rel: String,
     pub size: i64,
     pub reason: String,
+    pub routine_id: Option<String>,
+    pub due_at: Option<String>,
 }
 
 /// Pending work for one target drive (a vault, the staging drive or the
@@ -969,4 +977,188 @@ pub struct RoleChange {
     pub old_kind: String,
     pub new_kind: String,
     pub changed_at: String,
+}
+
+// ---------------------------------------------------------------- routines
+
+/// Where a routine looks (design v6 §3.1).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Scope {
+    /// One registered drive, or None for every drive of `location_kind`.
+    #[serde(default)]
+    pub location_id: Option<String>,
+    /// "device" | "vault" | "staging" | "cloud" | "any" (when no id).
+    #[serde(default)]
+    pub location_kind: Option<String>,
+    /// "any" | "top" (first folder, standard or not) | "named" (a folder by
+    /// name anywhere in the tree, glob allowed) | "path" (a full path).
+    #[serde(default)]
+    pub folder_kind: Option<String>,
+    #[serde(default)]
+    pub folder: String,
+    /// Everything under the folder (default) or only its direct files.
+    #[serde(default = "default_true")]
+    pub recursive: bool,
+}
+
+/// Which files, all conditions together (design v6 §3.2).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Match {
+    /// Families from `library::FAMILIES`: photos, video, audio, documents, archives, other.
+    #[serde(default)]
+    pub kinds: Vec<String>,
+    /// Extensions without the dot, lower case; any of them.
+    #[serde(default)]
+    pub extensions: Vec<String>,
+    /// "starts" | "ends" | "contains" | "glob", against the file name.
+    #[serde(default)]
+    pub name_op: Option<String>,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub min_bytes: Option<i64>,
+    #[serde(default)]
+    pub max_bytes: Option<i64>,
+    /// Last modified more than / less than this many days ago.
+    #[serde(default)]
+    pub older_than_days: Option<i64>,
+    #[serde(default)]
+    pub newer_than_days: Option<i64>,
+    /// RFC 3339 or YYYY-MM-DD bounds on the modified time.
+    #[serde(default)]
+    pub modified_before: Option<String>,
+    #[serde(default)]
+    pub modified_after: Option<String>,
+    /// "only_here" | "on_vault" | "two_vaults" | "staged_and_vault".
+    #[serde(default)]
+    pub copies: Option<String>,
+    /// "verified" (a copy on a vault with the same checksum) | "none" (no checksum yet).
+    #[serde(default)]
+    pub checksum: Option<String>,
+    #[serde(default)]
+    pub include_hidden: bool,
+    /// Names or globs left out (the old rule's exclusions).
+    #[serde(default)]
+    pub excludes: Vec<String>,
+}
+
+/// What the routine does (design v6 §3.3). Built in M18: keep, skip,
+/// prefer, cloud, erase. Later: mirror, move, release, verify, flag.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct RoutineAction {
+    pub kind: String,
+    /// "named" (target_location_id) | "assigned" | "free_space".
+    #[serde(default)]
+    pub target: Option<String>,
+    #[serde(default)]
+    pub target_location_id: Option<String>,
+    /// Erase: days after a file's last change before it is due.
+    #[serde(default)]
+    pub after_days: Option<i64>,
+    #[serde(default)]
+    pub every_months: Option<i64>,
+}
+
+/// When it runs (design v6 §3.4). M18 stores it; the planner acts on
+/// "connected" and "manual" (via Run now); the rest come with M20.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Trigger {
+    /// "connected" | "backup_days" | "after_scan" | "at_time" | "low_space" | "manual".
+    pub kind: String,
+    #[serde(default)]
+    pub time: Option<String>,
+    #[serde(default)]
+    pub under_gb: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Routine {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub position: i64,
+    pub scope: Scope,
+    #[serde(rename = "match")]
+    pub matcher: Match,
+    pub action: RoutineAction,
+    pub trigger: Trigger,
+    pub ask_first: bool,
+    /// "suggested" | "active" | "paused" | "dismissed"
+    pub status: String,
+    pub reason: String,
+    pub last_run: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    // Derived at request time.
+    #[serde(default)]
+    pub scope_name: String,
+    #[serde(default)]
+    pub target_name: Option<String>,
+    #[serde(default)]
+    pub sentence: String,
+    /// Another routine earlier in the list that takes every file this one matches.
+    #[serde(default)]
+    pub shadowed_by: Option<String>,
+    /// Why the routine cannot run: a drive removed, a target missing.
+    #[serde(default)]
+    pub paused_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoutineInput {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub scope: Scope,
+    #[serde(rename = "match", default)]
+    pub matcher: Match,
+    pub action: RoutineAction,
+    #[serde(default)]
+    pub trigger: Option<Trigger>,
+    #[serde(default)]
+    pub ask_first: Option<bool>,
+}
+
+impl Default for RoutineInput {
+    /// Enabled unless said otherwise, like the serde default.
+    fn default() -> Self {
+        Self { id: None, name: String::new(), enabled: true, scope: Scope::default(), matcher: Match::default(), action: RoutineAction::default(), trigger: None, ask_first: None }
+    }
+}
+
+/// One row of a routine's preview.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RoutineMatch {
+    pub location_id: String,
+    pub location_name: String,
+    pub rel_path: String,
+    pub size: i64,
+    pub mtime: i64,
+    /// Vaults holding a copy of this file (same path and size).
+    pub vault_copies: i64,
+    pub due_at: Option<String>,
+}
+
+/// What a routine matches on the last scans (design v6 §4).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RoutinePreview {
+    pub files: i64,
+    pub bytes: i64,
+    /// Matches with no copy on any vault (what an erase would lose).
+    pub no_other_copy: i64,
+    pub sample: Vec<RoutineMatch>,
+    pub sentence: String,
+    /// Problems with the routine as given.
+    pub warnings: Vec<String>,
+}
+
+/// A starter routine (design v6 §6).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RoutineTemplate {
+    pub key: String,
+    pub name: String,
+    pub why: String,
+    pub input: RoutineInput,
 }

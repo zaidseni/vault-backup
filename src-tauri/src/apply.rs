@@ -158,6 +158,12 @@ fn apply_inner(
         prog.current = a.target_rel.clone();
         let outcome: Result<Option<&'static str>> = match a.kind.as_str() {
             "delete" | "release" => (|| {
+                // A scheduled erase waits for its day.
+                if let Some(due) = a.due_at.as_deref() {
+                    if due > db::now().as_str() {
+                        return Err(Waiting(format!("its due date, {}", &due[..10])).into());
+                    }
+                }
                 // Guard: an erase is only as good as the copy it relies on.
                 // Re-check that copy on disk when its drive is here; when it
                 // is away, its record must be recent.
@@ -320,6 +326,7 @@ mod tests {
             source_rel: rel.into(),
             size,
             reason: String::new(),
+            ..Default::default()
         }
     }
 
@@ -439,7 +446,7 @@ mod tests {
         // The vault copy the release relies on is really there.
         fs::create_dir_all(vault.join("Music")).unwrap();
         fs::write(vault.join("Music/s.mp3"), b"song").unwrap();
-        db::replace_pending_actions(&c, &[NewAction { kind: "release".into(), target_location_id: "stage".into(), target_rel: "Music/s.mp3".into(), source_location_id: "vault".into(), source_rel: "Music/s.mp3".into(), size: 4, reason: String::new() }]).unwrap();
+        db::replace_pending_actions(&c, &[NewAction { kind: "release".into(), target_location_id: "stage".into(), target_rel: "Music/s.mp3".into(), source_location_id: "vault".into(), source_rel: "Music/s.mp3".into(), size: 4, reason: String::new(), ..Default::default() }]).unwrap();
         let ids: Vec<i64> = db::list_actions(&c, Some("pending"), None, 10).unwrap().iter().map(|a| a.id).collect();
         db::set_actions_status(&c, &ids, "approved").unwrap();
         let mut s = mk("stage", "staging", &stage);

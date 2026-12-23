@@ -8,10 +8,13 @@
 //!   the cloud folder go to the staging drive first, unless the source and
 //!   its vault are both connected: then the copy goes straight to the vault
 //!   and the transit drive is left alone (design v4 §8, step 4).
-//! - The vault for a device file follows the hierarchy: the backup rule for
-//!   that device folder, the folder's assigned vault, the vault that already
-//!   holds that folder, then the vault with the most free space (marked as a
-//!   suggestion). Dismissed rules and their exclusions keep files out.
+//! - The vault for a device file follows the hierarchy: the Keep routine (or
+//!   old backup rule) that matches it, the folder's assigned vault, a Prefer
+//!   routine, the vault that already holds that folder, then the vault with
+//!   the most free space (marked as a suggestion). A Skip routine (or a
+//!   dismissed rule) keeps files out.
+//! - Cloud routines add a second copy of matching vault files to the cloud
+//!   folder; Erase routines schedule erasures with a due date (design v6).
 //! - A staged copy whose vault copy is in place is released (moved to the
 //!   staging drive's trash).
 //! - Retired vaults are copied straight to a vault in service.
@@ -21,7 +24,7 @@
 use crate::db::{self, Db};
 use crate::models::*;
 use crate::roles;
-use crate::rules::PlanRule;
+use crate::routines::{FileFacts, Router};
 use anyhow::Result;
 use rusqlite::{params, Connection};
 use std::collections::{HashMap, HashSet};
@@ -39,8 +42,8 @@ struct Ctx<'a> {
     /// Drives whose record is recent enough to justify erasing a copy
     /// elsewhere: connected now, or seen within `FRESH_DAYS`.
     fresh: HashMap<&'a str, bool>,
-    /// Backup rules by (device id, lower-case folder).
-    rules: HashMap<(String, String), PlanRule>,
+    /// Routines and old rules, in the order the planner consults them.
+    router: Router,
     /// The vault holding the most files of each standard folder.
     neighbours: HashMap<String, (String, i64)>,
 }
@@ -86,30 +89,46 @@ impl Ctx<'_> {
         choose_vault(&self.vaults).map(|v| (v, false))
     }
 
-    fn rule_for(&self, src_id: &str, rel: &str) -> Option<&PlanRule> {
-        let folder = rel.split('/').next().unwrap_or("").to_lowercase();
-        self.rules.get(&(src_id.to_string(), folder))
-    }
-
-    /// The hierarchy for a device file: its rule's vault, the folder's
-    /// assigned vault, the vault that already holds the folder, then free
-    /// space. Returns the vault and the note for the reason.
-    fn vault_for_src(&self, src_id: &str, rel: &str) -> Option<(&Location, String)> {
+    /// The hierarchy for a device file: the Keep routine (or old rule) that
+    /// matches it, the folder's assigned vault, a Prefer routine, the vault
+    /// that already holds the folder, then free space. Returns the vault,
+    /// the note for the reason and the routine behind the choice.
+    fn vault_for_src(&self, conn: &Connection, f: &FileFacts) -> Option<(&Location, String, Option<String>)> {
+        let rel = f.rel;
         let folder = rel.split('/').next().unwrap_or("");
-        if let Some(vid) = self.rule_for(src_id, rel).and_then(|r| r.vault_id.as_ref()) {
-            if let Some(v) = self.vaults.iter().find(|v| &v.id == vid) {
-                return Some((v, format!("; the rule for {folder} on {} sends it here", self.name(src_id))));
+        let mut routine: Option<String> = None;
+        if let Some(k) = self.router.keep(conn, f) {
+            routine = Some(k.id().to_string());
+            if let Some(v) = k.routine.action.target_location_id.as_deref().and_then(|vid| self.vaults.iter().find(|v| v.id == vid)) {
+                let note = if k.id().starts_with("rule:") {
+                    format!("; the rule for {folder} on {} sends it here", self.name(f.location_id))
+                } else {
+                    format!("; the routine \u{201c}{}\u{201d} sends it here", k.routine.name)
+                };
+                return Some((v, note, routine));
+            }
+            if k.routine.action.target.as_deref() == Some("free_space") {
+                return choose_vault(&self.vaults).map(|v| (v, format!("; the routine \u{201c}{}\u{201d} picks the vault with the most free space", k.routine.name), routine));
             }
         }
         if let Some((v, true)) = self.vault_for(rel) {
-            return Some((v, format!("; {}", self.assignment_note(rel, true))));
+            return Some((v, format!("; {}", self.assignment_note(rel, true)), routine));
+        }
+        if let Some(p) = self.router.prefer(conn, f) {
+            let picked = match p.routine.action.target_location_id.as_deref() {
+                Some(vid) => self.vaults.iter().find(|v| v.id == vid).copied(),
+                None => choose_vault(&self.vaults),
+            };
+            if let Some(v) = picked {
+                return Some((v, format!("; the routine \u{201c}{}\u{201d} prefers it", p.routine.name), routine.or_else(|| Some(p.id().to_string()))));
+            }
         }
         if let Some((vid, n)) = self.neighbours.get(&crate::library::top_folder(rel)) {
             if let Some(v) = self.vaults.iter().find(|v| &v.id == vid) {
-                return Some((v, format!("; {} already holds {n} file{} of {folder}; assign a vault for {folder} to change", v.name, if *n == 1 { "" } else { "s" })));
+                return Some((v, format!("; {} already holds {n} file{} of {folder}; assign a vault for {folder} to change", v.name, if *n == 1 { "" } else { "s" }), routine));
             }
         }
-        self.vault_for(rel).map(|(v, a)| (v, format!("; {}", self.assignment_note(rel, a))))
+        self.vault_for(rel).map(|(v, a)| (v, format!("; {}", self.assignment_note(rel, a)), routine))
     }
 
     fn assignment_note(&self, rel: &str, assigned: bool) -> String {
@@ -149,9 +168,9 @@ pub fn rebuild_with(db: &Db, locs: Vec<Location>) -> Result<usize> {
     let online: HashMap<&str, bool> = locs.iter().map(|l| (l.id.as_str(), l.online)).collect();
     let fresh: HashMap<&str, bool> = locs.iter().map(|l| (l.id.as_str(), record_is_fresh(l))).collect();
     let assignments = db::folder_vaults(&conn)?;
-    let rules = crate::rules::planner_rules(&conn)?;
+    let router = Router::load(&conn)?;
     let neighbours = crate::rules::folder_holders(&conn)?;
-    let ctx = Ctx { vaults, staging, clouds, assignments, names, online, fresh, rules, neighbours };
+    let ctx = Ctx { vaults, staging, clouds, assignments, names, online, fresh, router, neighbours };
     let mut out: Vec<NewAction> = Vec::new();
     if !ctx.vaults.is_empty() || ctx.staging.is_some() {
         route_sources(&conn, &ctx, &mut out)?;
@@ -163,11 +182,20 @@ pub fn rebuild_with(db: &Db, locs: Vec<Location>) -> Result<usize> {
         vault_same_content(&conn, &ctx, &mut out)?;
         vault_to_cloud(&conn, &ctx, &mut out)?;
     }
+    routine_cloud(&conn, &ctx, &mut out)?;
+    routine_erases(&conn, &ctx, &mut out)?;
     // Deduplicate on the same key the table enforces.
     let mut seen = HashSet::new();
     out.retain(|a| seen.insert((a.kind.clone(), a.target_location_id.clone(), a.target_rel.clone(), a.source_location_id.clone())));
     cap_fairly(&mut out, MAX_ACTIONS);
-    db::replace_pending_actions(&conn, &out)
+    let n = db::replace_pending_actions(&conn, &out)?;
+    // A routine set to act without asking has its changes approved as soon
+    // as they are planned; conflicts still wait for the owner.
+    let ts = db::now();
+    for id in ctx.router.unattended() {
+        conn.execute("UPDATE actions SET status = 'approved', updated_at = ?2 WHERE status = 'pending' AND routine_id = ?1 AND kind <> 'conflict'", params![id, ts])?;
+    }
+    Ok(n)
 }
 
 /// Over the cap, every kind of change keeps a share (taken in turns) instead
@@ -225,6 +253,8 @@ fn action(kind: &str, target: &str, rel: &str, source: &str, size: i64, reason: 
         source_rel: rel.into(),
         size,
         reason,
+        routine_id: None,
+        due_at: None,
     }
 }
 
@@ -256,18 +286,9 @@ fn route_sources(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) -> Resu
         .collect::<rusqlite::Result<_>>()?;
     for (src_id, rel, size, mtime, src_kind, retired) in rows {
         let src_online = ctx.is_online(&src_id);
-        if src_kind == roles::DEVICE {
-            if let Some(r) = ctx.rule_for(&src_id, &rel) {
-                if r.dismissed {
-                    continue; // the owner chose not to back this folder up from this device
-                }
-                if let Some(x) = &r.excluder {
-                    let name = rel.rsplit('/').next().unwrap_or(&rel);
-                    if x.is_excluded(&rel, name) {
-                        continue;
-                    }
-                }
-            }
+        let facts = FileFacts { location_id: &src_id, location_kind: &src_kind, rel: &rel, size, mtime, hash: None };
+        if ctx.router.skips(conn, &facts) {
+            continue; // a Skip routine, or a dismissed rule, keeps it out
         }
         let origin = if retired != 0 {
             format!("retired vault {}", ctx.name(&src_id))
@@ -316,11 +337,12 @@ fn route_sources(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) -> Resu
             }
         };
         // Where would it go on a vault?
-        let vault_target: Option<(&Location, String)> = match holder {
-            Some((vid, _, _)) => ctx.vaults.iter().find(|v| &v.id == vid).map(|v| (*v, String::new())),
-            None if src_kind == roles::DEVICE => ctx.vault_for_src(&src_id, &rel),
-            None => ctx.vault_for(&rel).map(|(v, assigned)| (v, format!("; {}", ctx.assignment_note(&rel, assigned)))),
+        let vault_target: Option<(&Location, String, Option<String>)> = match holder {
+            Some((vid, _, _)) => ctx.vaults.iter().find(|v| &v.id == vid).map(|v| (*v, String::new(), None)),
+            None if src_kind == roles::DEVICE => ctx.vault_for_src(conn, &facts),
+            None => ctx.vault_for(&rel).map(|(v, assigned)| (v, format!("; {}", ctx.assignment_note(&rel, assigned)), None)),
         };
+        let routine_id = vault_target.as_ref().and_then(|t| t.2.clone());
 
         let via_staging = ctx.staging.filter(|_| retired == 0);
         match via_staging {
@@ -331,20 +353,26 @@ fn route_sources(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) -> Resu
                 }
                 // Source and vault both connected: straight to the vault, the
                 // transit drive is left alone (design v4 §8, step 4).
-                if let Some((v, note)) = &vault_target {
+                if let Some((v, note, _)) = &vault_target {
                     if src_online && v.online {
                         let via = if stage.online { "" } else { " (direct: the staging drive is not needed while both are connected)" };
-                        out.push(action(direct_kind, &v.id, &rel, &src_id, size, format!("{}{}{}", direct_reason(""), note, via)));
+                        let mut a = action(direct_kind, &v.id, &rel, &src_id, size, format!("{}{}{}", direct_reason(""), note, via));
+                        a.routine_id = routine_id;
+                        out.push(a);
                         continue;
                     }
                 }
                 let kind = if on_stage.is_some() { "replace" } else { "copy" };
                 let what = if is_update { "newer version" } else { "new file" };
-                out.push(action(kind, &stage.id, &rel, &src_id, size, format!("To the staging drive: {what} from {origin}, not on any vault yet")));
+                let mut a = action(kind, &stage.id, &rel, &src_id, size, format!("To the staging drive: {what} from {origin}, not on any vault yet"));
+                a.routine_id = routine_id;
+                out.push(a);
             }
             None => {
-                if let Some((v, note)) = &vault_target {
-                    out.push(action(direct_kind, &v.id, &rel, &src_id, size, format!("{}{}", direct_reason(""), note)));
+                if let Some((v, note, _)) = &vault_target {
+                    let mut a = action(direct_kind, &v.id, &rel, &src_id, size, format!("{}{}", direct_reason(""), note));
+                    a.routine_id = routine_id;
+                    out.push(a);
                 }
             }
         }
@@ -431,6 +459,7 @@ fn release_staged(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) -> Res
             source_rel: rel,
             size,
             reason: format!("Already on vault {}; the staged copy goes to the staging drive's trash", ctx.name(&vault_id)),
+            ..Default::default()
         });
     }
     Ok(())
@@ -462,6 +491,94 @@ fn vault_to_cloud(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) -> Res
             }
             let kind = if in_cloud.is_some() { "replace" } else { "copy" };
             out.push(action(kind, &cloud.id, &rel, &vault_id, size, format!("Second copy of Documents: from vault {} to the cloud folder", ctx.name(&vault_id))));
+        }
+    }
+    Ok(())
+}
+
+/// Cloud routines: a second copy in the cloud folder of the vault files
+/// they match, kept up to date like `Documents`.
+fn routine_cloud(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) -> Result<()> {
+    if ctx.clouds.is_empty() {
+        return Ok(());
+    }
+    let mut one = conn.prepare("SELECT size, mtime FROM files WHERE location_id = ?1 AND rel_path = ?2")?;
+    let mut rejected = conn.prepare("SELECT 1 FROM actions WHERE status = 'rejected' AND target_location_id = ?1 AND target_rel = ?2 LIMIT 1")?;
+    for c in ctx.router.of_kind("cloud") {
+        for (vault_id, kind, rel, size, mtime) in c.candidates(conn, MAX_ACTIONS)? {
+            if kind != roles::VAULT || !ctx.vaults.iter().any(|v| v.id == vault_id && !v.retired_vault) {
+                continue;
+            }
+            for cloud in &ctx.clouds {
+                if rejected.exists(params![cloud.id, rel])? {
+                    continue;
+                }
+                let in_cloud = one.query_row(params![cloud.id, rel], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))).ok();
+                if up_to_date(in_cloud, size, mtime) {
+                    continue;
+                }
+                if let Some((_, cm)) = in_cloud {
+                    if cm > mtime + MTIME_TOLERANCE {
+                        continue; // the cloud copy is newer
+                    }
+                }
+                let kind = if in_cloud.is_some() { "replace" } else { "copy" };
+                let mut a = action(kind, &cloud.id, &rel, &vault_id, size, format!("Second copy (routine \u{201c}{}\u{201d}): from vault {} to the cloud folder", c.routine.name, ctx.name(&vault_id)));
+                a.routine_id = Some(c.id().to_string());
+                out.push(a);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Erase routines: the matching files on a vault, the staging drive or the
+/// cloud folder go to that drive's trash, on or after their due date. A
+/// copy on another vault, when there is one, is recorded as the keeper and
+/// is never erased by the same routine in the same pass (it goes in the
+/// next, once it stands alone). With the "already on a vault" condition a
+/// file without such a copy is left alone; without it, it goes, standing
+/// for itself.
+fn routine_erases(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) -> Result<()> {
+    let mut rejected = conn.prepare("SELECT 1 FROM actions WHERE status = 'rejected' AND kind = 'delete' AND target_location_id = ?1 AND target_rel = ?2 LIMIT 1")?;
+    for c in ctx.router.of_kind("erase") {
+        let needs_copy = c.routine.matcher.copies.as_deref() == Some("on_vault");
+        let mut keepers: HashSet<(String, String)> = HashSet::new();
+        let mut n = 0usize;
+        for (loc, kind, rel, size, mtime) in c.candidates(conn, crate::routines::ERASE_CAP * 2)? {
+            if !matches!(kind.as_str(), roles::VAULT | roles::STAGING | roles::CLOUD) || rejected.exists(params![loc, rel])? {
+                continue;
+            }
+            if keepers.contains(&(loc.clone(), rel.to_lowercase())) {
+                continue; // this copy justifies an earlier erase
+            }
+            let f = FileFacts { location_id: &loc, location_kind: &kind, rel: &rel, size, mtime, hash: None };
+            let keeper = crate::routines::keeper_for(conn, &f)?.filter(|k| ctx.is_fresh(k));
+            let (source, why) = match keeper {
+                Some(k) => {
+                    keepers.insert((k.clone(), rel.to_lowercase()));
+                    let name = ctx.name(&k).to_string();
+                    (k, format!("; a copy is on {name}"))
+                }
+                None if needs_copy => continue, // the condition asked for a copy; none can be checked
+                None => (loc.clone(), "; no other copy on a vault".to_string()),
+            };
+            let due = c.due_at(mtime);
+            out.push(NewAction {
+                kind: "delete".into(),
+                target_location_id: loc.clone(),
+                target_rel: rel.clone(),
+                source_location_id: source,
+                source_rel: rel.clone(),
+                size,
+                reason: format!("Routine \u{201c}{}\u{201d}{why}{}", c.routine.name, due.as_deref().map(|d| format!("; due {}", &d[..10])).unwrap_or_default()),
+                routine_id: Some(c.id().to_string()),
+                due_at: due,
+            });
+            n += 1;
+            if n >= crate::routines::ERASE_CAP {
+                break;
+            }
         }
     }
     Ok(())
@@ -518,6 +635,7 @@ fn vault_same_path(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) -> Re
                 } else {
                     format!("Older version; {keep_name} has the most recent one")
                 },
+                ..Default::default()
             });
         }
     }
@@ -573,6 +691,7 @@ fn vault_same_content(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) ->
                 source_rel: keep.1.clone(),
                 size: *size,
                 reason: format!("Same content as {keep_name}: {}", keep.1),
+                ..Default::default()
             });
         }
     }
@@ -776,6 +895,84 @@ mod tests {
         assert!(find(&actions, "copy", "cloud", "Documents/c.docx").is_none());
         assert!(actions.iter().all(|a| !a.target_rel.starts_with("Pictures/")));
         assert_eq!(actions.len(), 3);
+        drop(c);
+        drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn routines_skip_keep_prefer_cloud_and_erase() {
+        use crate::routines;
+        let dir = std::env::temp_dir().join(format!("vault-backup-plan4-{}", uuid::Uuid::new_v4()));
+        let db = Db::open(&dir).unwrap();
+        let c = db.conn().unwrap();
+        // Free space would pick vault A; the big vault is B.
+        let mut locs = vec![loc("phone", "device", 0, true), loc("vaulta", "vault", 900, true), loc("vaultb", "vault", 500, true), loc("cloud", "cloud", 0, true)];
+        locs[2].total_bytes = Some(10_000);
+        for l in &locs {
+            db::insert_location(&c, l).unwrap();
+        }
+        let now = chrono::Utc::now().timestamp();
+        let old = now - 200 * 86_400;
+        db::upsert_file(&c, "phone", "Pictures/Screenshots/s.png", 5, now, None, "s").unwrap(); // skipped
+        db::upsert_file(&c, "phone", "Pictures/p.jpg", 10, now, None, "s").unwrap();             // keep -> vault B
+        db::upsert_file(&c, "phone", "Videos/big.mp4", 2_000_000_000, now, None, "s").unwrap();   // prefer -> vault B
+        db::upsert_file(&c, "phone", "Videos/small.mp4", 20, now, None, "s").unwrap();           // free space -> vault A
+        db::upsert_file(&c, "vaulta", "Pictures/Family/f.jpg", 30, old, None, "s").unwrap();     // cloud routine
+        db::upsert_file(&c, "vaulta", "Pictures/Screenshots/old.png", 40, old, None, "s").unwrap(); // erase, copy on B
+        db::upsert_file(&c, "vaultb", "Pictures/Screenshots/old.png", 40, old, None, "s").unwrap();
+        db::upsert_file(&c, "vaulta", "Pictures/Screenshots/lone.png", 41, old, None, "s").unwrap(); // erase needs a copy: left alone
+        let any = |kind: &str| Scope { location_kind: Some(kind.into()), folder_kind: Some("any".into()), recursive: true, ..Default::default() };
+        let mk = |name: &str, scope: Scope, matcher: Match, action: RoutineAction, ask: Option<bool>| RoutineInput { name: name.into(), scope, matcher, action, ask_first: ask, ..Default::default() };
+        routines::save(&c, &locs, &mk("Skip screenshots", Scope { folder_kind: Some("named".into()), folder: "Screenshots".into(), ..any("device") }, Match::default(), RoutineAction { kind: "skip".into(), ..Default::default() }, None)).unwrap();
+        routines::save(&c, &locs, &mk("Pictures to B", Scope { location_id: Some("phone".into()), folder_kind: Some("top".into()), folder: "Pictures".into(), recursive: true, ..Default::default() }, Match::default(), RoutineAction { kind: "keep".into(), target_location_id: Some("vaultb".into()), ..Default::default() }, None)).unwrap();
+        routines::save(&c, &locs, &mk("Big files to B", any("device"), Match { min_bytes: Some(1_000_000_000), ..Default::default() }, RoutineAction { kind: "prefer".into(), target_location_id: Some("vaultb".into()), ..Default::default() }, None)).unwrap();
+        routines::save(&c, &locs, &mk("Family in the cloud", Scope { folder_kind: Some("path".into()), folder: "Pictures/Family".into(), ..any("vault") }, Match::default(), RoutineAction { kind: "cloud".into(), ..Default::default() }, None)).unwrap();
+        let erase = routines::save(&c, &locs, &mk("Old screenshots", Scope { folder_kind: Some("named".into()), folder: "Screenshots".into(), ..any("vault") }, Match { older_than_days: Some(90), copies: Some("on_vault".into()), ..Default::default() }, RoutineAction { kind: "erase".into(), after_days: Some(400), ..Default::default() }, None)).unwrap();
+
+        rebuild_with(&db, locs.clone()).unwrap();
+        let actions = db::list_actions(&c, None, None, 100).unwrap();
+        assert!(actions.iter().all(|a| a.target_rel != "Pictures/Screenshots/s.png"), "skipped {actions:?}");
+        let p = find(&actions, "copy", "vaultb", "Pictures/p.jpg").expect("keep routine names the vault");
+        assert!(p.reason.contains("routine \u{201c}Pictures to B\u{201d} sends it here"), "{}", p.reason);
+        assert_eq!(p.status, "approved", "keep acts without asking");
+        assert!(p.routine_id.is_some());
+        let big = find(&actions, "copy", "vaultb", "Videos/big.mp4").expect("prefer routine wins over free space");
+        assert!(big.reason.contains("prefers it"), "{}", big.reason);
+        let small = find(&actions, "copy", "vaulta", "Videos/small.mp4").expect("free space otherwise");
+        assert_eq!((small.status.as_str(), small.routine_id.as_deref()), ("pending", None));
+        let f = find(&actions, "copy", "cloud", "Pictures/Family/f.jpg").expect("cloud routine");
+        assert!(f.reason.contains("Family in the cloud"), "{}", f.reason);
+        assert_eq!(f.status, "approved");
+        let erases: Vec<&Action> = actions.iter().filter(|a| a.kind == "delete" && a.routine_id.as_deref() == Some(erase.id.as_str())).collect();
+        assert_eq!(erases.len(), 1, "one copy goes, the keeper stays {erases:?}");
+        let e = erases[0];
+        assert_ne!(e.source_location_id, e.target_location_id, "the other vault justifies it");
+        assert_eq!(e.status, "pending", "erase asks first");
+        assert!(e.due_at.as_deref().is_some_and(|d| d > db::now().as_str()), "due 400 days after the change: {:?}", e.due_at);
+        assert!(e.reason.contains("due 20"), "{}", e.reason);
+        assert!(find(&actions, "delete", "vaulta", "Pictures/Screenshots/lone.png").is_none(), "no copy to check: left alone");
+
+        // Without the copy condition every match goes, each on its own, at once.
+        routines::save(&c, &locs, &RoutineInput { id: Some(erase.id.clone()), name: "Old screenshots".into(), scope: Scope { folder_kind: Some("named".into()), folder: "Screenshots".into(), ..any("vault") }, matcher: Match { older_than_days: Some(90), ..Default::default() }, action: RoutineAction { kind: "erase".into(), ..Default::default() }, ask_first: Some(false), ..Default::default() }).unwrap();
+        rebuild_with(&db, locs.clone()).unwrap();
+        let actions = db::list_actions(&c, None, None, 100).unwrap();
+        let erases: Vec<&Action> = actions.iter().filter(|a| a.kind == "delete" && a.routine_id.as_deref() == Some(erase.id.as_str())).collect();
+        // The lone file goes, standing for itself; of the pair one goes per
+        // pass (its keeper is the other copy, which the planner's own
+        // duplicate erase already lists against this one).
+        assert_eq!(erases.len(), 2, "{erases:?}");
+        assert!(erases.iter().all(|a| a.status == "approved" && a.due_at.is_none()));
+        let lone = find(&actions, "delete", "vaulta", "Pictures/Screenshots/lone.png").unwrap();
+        assert_eq!(lone.source_location_id, "vaulta", "stands for itself");
+        assert!(lone.reason.contains("no other copy"));
+        assert!(find(&actions, "delete", "vaultb", "Pictures/Screenshots/old.png").is_some_and(|a| a.routine_id.is_none()), "the planner's identical-copy erase");
+
+        // Pausing the routine withdraws what it planned.
+        routines::set_status(&c, &erase.id, routines::PAUSED).unwrap();
+        rebuild_with(&db, locs.clone()).unwrap();
+        let actions = db::list_actions(&c, None, None, 100).unwrap();
+        assert!(actions.iter().all(|a| a.routine_id.as_deref() != Some(erase.id.as_str())));
         drop(c);
         drop(db);
         std::fs::remove_dir_all(&dir).unwrap();

@@ -571,6 +571,7 @@ pub fn dedup_erase(conn: &Connection, opts: &DedupOptions, locs: &[Location], ke
             source_rel: keep.rel.clone(),
             size: other.size,
             reason,
+            ..Default::default()
         });
     })?;
     if out.is_empty() {

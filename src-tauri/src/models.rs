@@ -75,6 +75,96 @@ pub struct DriveHealth {
     /// Windows' "needs a disk check" flag (the volume's dirty bit, set when
     /// the drive was pulled without a safe eject). Copies wait while it is on.
     pub needs_check: bool,
+    /// Drive care (design v5 §7a): the last full verification, what it
+    /// found, whether another is due, and how long the drive sat unplugged.
+    #[serde(default)]
+    pub last_verify: Option<String>,
+    #[serde(default)]
+    pub verified_files: i64,
+    #[serde(default)]
+    pub mismatches: i64,
+    #[serde(default)]
+    pub verify_due: bool,
+    #[serde(default)]
+    pub shelf_days: Option<i64>,
+}
+
+/// One SMART read, kept so the five failure predictors show as a trend.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SmartReading {
+    pub at: String,
+    pub temperature_c: Option<i64>,
+    pub reallocated: Option<i64>,
+    pub pending: Option<i64>,
+    pub offline_uncorrectable: Option<i64>,
+    pub uncorrectable: Option<i64>,
+    pub command_timeouts: Option<i64>,
+    pub power_on_hours: Option<i64>,
+    pub wear_percent: Option<i64>,
+    pub passed: Option<bool>,
+}
+
+/// One change the app made to a file, as the change log keeps it: what
+/// happened, where, why, and whether it can still be undone (design v5 §7b).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Change {
+    pub id: i64,
+    pub session_id: Option<i64>,
+    pub location_id: String,
+    pub location_name: String,
+    /// "copy" | "replace" | "delete" | "release" | "mismatch"
+    pub kind: String,
+    pub rel_path: String,
+    pub source_location_id: String,
+    pub source_name: Option<String>,
+    pub source_rel: String,
+    pub size: i64,
+    pub reason: String,
+    pub at: String,
+    /// The dated trash folder that holds what this change displaced.
+    pub trash_stamp: Option<String>,
+    pub note: Option<String>,
+    pub undone_at: Option<String>,
+    pub undo_note: Option<String>,
+    /// Worked out at request time: "ready" (the button), "offline"
+    /// (connect the drive), "gone" (trash emptied), "undone", "none".
+    #[serde(default)]
+    pub undo: String,
+    #[serde(default)]
+    pub undo_why: String,
+}
+
+/// What undoing a session would do, before it is done.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UndoPlan {
+    pub session_id: i64,
+    pub location_name: String,
+    pub online: bool,
+    /// Changes that can be undone now, by what undoing does.
+    pub put_back: i64,
+    pub remove: i64,
+    /// Already undone, trash emptied, or the file changed since.
+    pub undone: i64,
+    pub gone: i64,
+    pub gone_why: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UndoReport {
+    pub undone: i64,
+    pub skipped: i64,
+    pub failed: i64,
+    pub errors: Vec<String>,
+}
+
+/// A file whose content no longer matches the checksum on record although
+/// its size and date did not change: silent corruption, found by a verify.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Mismatch {
+    pub rel_path: String,
+    pub found_at: String,
+    pub expected: String,
+    pub actual: String,
 }
 
 /// How well one standard folder is protected across every drive.
@@ -125,6 +215,10 @@ pub struct Location {
     pub hardware_id: Option<String>,
     #[serde(default)]
     pub disk_model: Option<String>,
+    /// "HDD" | "SSD" | "NVMe" | … as Windows reports the physical disk;
+    /// remembered so shelf-time advice works while the drive is away.
+    #[serde(default)]
+    pub disk_media: Option<String>,
     pub total_bytes: Option<i64>,
     pub free_bytes: Option<i64>,
     pub last_seen: Option<String>,
@@ -555,6 +649,11 @@ pub struct ScanProgress {
     pub current: String,
     pub done: bool,
     pub error: Option<String>,
+    /// Verify scans: files read back and compared, and how many differed.
+    #[serde(default)]
+    pub verified: i64,
+    #[serde(default)]
+    pub mismatches: i64,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -674,6 +773,14 @@ pub struct Settings {
     /// Text size in percent (90-130).
     #[serde(default = "default_scale")]
     pub ui_scale: u32,
+    /// Months between full verifications of a vault (every file read back
+    /// against its checksum); 0 = only by hand.
+    #[serde(default = "default_verify_months")]
+    pub verify_months: u32,
+}
+
+fn default_verify_months() -> u32 {
+    6
 }
 
 fn default_theme() -> String {

@@ -35,6 +35,13 @@ pub enum WorkerJob {
         #[serde(default)]
         device_type: Option<String>,
     },
+    /// Start the drive's own self-test (long = whole surface).
+    SelfTest {
+        number: i64,
+        #[serde(default)]
+        device_type: Option<String>,
+        long: bool,
+    },
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -174,6 +181,10 @@ pub fn run_job(job: WorkerJob) -> WorkerResult {
         }
         WorkerJob::Smart { number, device_type } => match crate::health::run_smartctl(number, device_type.as_deref()) {
             Ok(json) => WorkerResult { ok: true, message: json, ..Default::default() },
+            Err(e) => WorkerResult { ok: false, message: e.to_string(), ..Default::default() },
+        },
+        WorkerJob::SelfTest { number, device_type, long } => match crate::health::run_self_test(number, device_type.as_deref(), long) {
+            Ok(text) => WorkerResult { ok: true, message: text, ..Default::default() },
             Err(e) => WorkerResult { ok: false, message: e.to_string(), ..Default::default() },
         },
     }

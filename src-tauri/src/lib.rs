@@ -20,6 +20,7 @@ mod schedule;
 mod sync;
 mod trash;
 mod tray;
+mod undo;
 mod watch;
 mod worker;
 
@@ -146,6 +147,14 @@ pub fn run() {
             commands::reset_catalog,
             commands::catalog_health,
             commands::drive_health,
+            commands::smart_history,
+            commands::list_changes,
+            commands::undo_change,
+            commands::undo_session_plan,
+            commands::undo_session,
+            commands::changes_in_trash,
+            commands::list_mismatches,
+            commands::start_self_test,
             commands::readopt_location,
             commands::protection,
         ])

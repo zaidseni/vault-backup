@@ -429,19 +429,19 @@ pub fn check_layout(state: State<AppState>, location_id: String) -> CmdResult<La
 }
 
 #[tauri::command]
-pub fn start_scan(app: AppHandle, state: State<AppState>, location_id: String, deep: bool) -> CmdResult<String> {
+pub fn start_scan(app: AppHandle, state: State<AppState>, location_id: String, deep: bool, verify: Option<bool>) -> CmdResult<String> {
     let conn = state.db.conn().map_err(err)?;
     let loc = load_location(&conn, &location_id)?;
     drop(conn);
-    ops::start_scan(&app, loc, deep)
+    ops::start_scan_mode(&app, loc, crate::scan::ScanMode::from_flags(deep, verify.unwrap_or(false)))
 }
 
 #[tauri::command]
-pub fn prepare_disconnect(app: AppHandle, state: State<AppState>, location_id: String) -> CmdResult<String> {
+pub fn prepare_disconnect(app: AppHandle, state: State<AppState>, location_id: String, refresh: bool) -> CmdResult<String> {
     let conn = state.db.conn().map_err(err)?;
     let loc = load_location(&conn, &location_id)?;
     drop(conn);
-    ops::start_disconnect(&app, loc)
+    ops::start_disconnect(&app, loc, refresh)
 }
 
 #[tauri::command]
@@ -1063,7 +1063,15 @@ pub async fn drive_health(state: State<'_, AppState>, location_id: String, smart
         let phys = crate::health::physical_disks(false);
         let mount = locations::disk_for(Path::new(&loc.root_path), &disks).map(|d| d.mount_point.clone()).unwrap_or_default();
         let disk = crate::health::disk_at(&phys, &mount).cloned();
-        let ev = crate::health::evidence(&conn, &loc.id);
+        // Remember what the disk is, for the shelf-time advice while it is away.
+        if let Some(d) = disk.as_ref() {
+            if !d.media.is_empty() && d.media != "Unspecified" && loc.disk_media.as_deref() != Some(d.media.as_str()) {
+                let _ = conn.execute("UPDATE locations SET disk_media=?1 WHERE id=?2", rusqlite::params![d.media, loc.id]);
+                loc.disk_media = Some(d.media.clone());
+            }
+        }
+        let verify_months = schedule::settings(&conn).map(|s| s.verify_months).unwrap_or(6);
+        let ev = crate::health::evidence_for(&conn, &loc, verify_months);
         let needs_check = loc.online && !mount.is_empty() && crate::health::volume_dirty(&mount) == Some(true);
         drop(conn);
         let (mut smart_info, mut smart_error) = match previous {
@@ -1075,7 +1083,16 @@ pub async fn drive_health(state: State<'_, AppState>, location_id: String, smart
                 None => smart_error = Some("Windows did not say which physical disk this is".into()),
                 Some(d) => match crate::worker::run_elevated(&crate::worker::WorkerJob::Smart { number: d.number, device_type }) {
                     Ok(r) if r.ok => match crate::health::parse_smart(&r.message) {
-                        Ok(s) => { smart_info = Some(s); smart_error = None; }
+                        Ok(s) => {
+                            // Each read joins the trend, unless the disk was asleep and nothing was read.
+                            if !s.standby {
+                                if let Ok(c) = db.conn() {
+                                    let _ = crate::db::insert_smart_reading(&c, &loc.id, &s);
+                                }
+                            }
+                            smart_info = Some(s);
+                            smart_error = None;
+                        }
                         Err(e) => smart_error = Some(format!("smartctl's answer could not be read: {e}")),
                     },
                     Ok(r) => smart_error = Some(r.message),
@@ -1091,6 +1108,143 @@ pub async fn drive_health(state: State<'_, AppState>, location_id: String, smart
         h.insert(location_id, health.clone());
     }
     Ok(health)
+}
+
+/// The change log: every change the app made, newest first, with whether
+/// each can still be undone (checked on disk for connected drives).
+#[tauri::command]
+pub async fn list_changes(state: State<'_, AppState>, location_id: Option<String>, session_id: Option<i64>, limit: Option<i64>) -> CmdResult<Vec<Change>> {
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || -> CmdResult<Vec<Change>> {
+        let conn = db.conn().map_err(err)?;
+        let mut rows = db::list_changes(&conn, location_id.as_deref(), session_id, limit.unwrap_or(500).clamp(1, 5000)).map_err(err)?;
+        let disks = locations::list_disks();
+        let mut locs = db::list_locations(&conn).map_err(err)?;
+        for l in locs.iter_mut() {
+            locations::resolve(l, &disks);
+        }
+        for ch in rows.iter_mut() {
+            crate::undo::annotate(ch, locs.iter().find(|l| l.id == ch.location_id));
+        }
+        // Verification mismatches are changes the drive made, logged beside the app's.
+        if session_id.is_none() {
+            for l in locs.iter().filter(|l| location_id.as_deref().is_none_or(|id| id == l.id)) {
+                for m in db::list_mismatches(&conn, &l.id).map_err(err)? {
+                    let mut ch = Change { id: -(rows.len() as i64 + 1), location_id: l.id.clone(), location_name: l.name.clone(), kind: "mismatch".into(), rel_path: m.rel_path, at: m.found_at, reason: "Content no longer matches the checksum on record".into(), ..Default::default() };
+                    crate::undo::annotate(&mut ch, Some(l));
+                    rows.push(ch);
+                }
+            }
+            rows.sort_by(|a, b| b.at.cmp(&a.at));
+        }
+        Ok(rows)
+    })
+    .await
+    .map_err(err)?
+}
+
+/// Undo one change on a connected drive.
+#[tauri::command]
+pub async fn undo_change(app: AppHandle, state: State<'_, AppState>, change_id: i64) -> CmdResult<String> {
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || -> CmdResult<String> {
+        let conn = db.conn().map_err(err)?;
+        let mut ch = db::get_change(&conn, change_id).map_err(err)?.ok_or_else(|| "no such change".to_string())?;
+        let (loc, _) = online_root(&conn, &ch.location_id)?;
+        if ops::is_running(&app, &format!("apply:{}", loc.id)) {
+            return Err("Wait for the running changes on this drive to finish first".to_string());
+        }
+        let stamp = format!("{}_undo", chrono::Local::now().format("%Y-%m-%d_%H-%M-%S"));
+        let note = crate::undo::undo_one(&conn, &loc, &mut ch, &stamp).map_err(err)?;
+        drop(conn);
+        ops::rebuild_plan(&app);
+        Ok(note)
+    })
+    .await
+    .map_err(err)?
+}
+
+/// What undoing a whole session would do (shown before the user confirms).
+#[tauri::command]
+pub fn undo_session_plan(state: State<AppState>, session_id: i64) -> CmdResult<UndoPlan> {
+    let conn = state.db.conn().map_err(err)?;
+    let disks = locations::list_disks();
+    let mut locs = db::list_locations(&conn).map_err(err)?;
+    for l in locs.iter_mut() {
+        locations::resolve(l, &disks);
+    }
+    crate::undo::plan_session(&conn, &locs, session_id).map_err(err)
+}
+
+/// Undo every change of a session that still can be, newest first.
+#[tauri::command]
+pub async fn undo_session(app: AppHandle, state: State<'_, AppState>, session_id: i64) -> CmdResult<UndoReport> {
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || -> CmdResult<UndoReport> {
+        let conn = db.conn().map_err(err)?;
+        let s = db::get_session(&conn, session_id).map_err(err)?.ok_or_else(|| "no such session".to_string())?;
+        if ops::is_running(&app, &format!("apply:{}", s.location_id)) {
+            return Err("Wait for the running changes on this drive to finish first".to_string());
+        }
+        let disks = locations::list_disks();
+        let mut locs = db::list_locations(&conn).map_err(err)?;
+        for l in locs.iter_mut() {
+            locations::resolve(l, &disks);
+        }
+        drop(conn);
+        let report = crate::undo::undo_session(&db, &locs, session_id).map_err(err)?;
+        ops::rebuild_plan(&app);
+        Ok(report)
+    })
+    .await
+    .map_err(err)?
+}
+
+/// How many changes emptying a trash batch (or the whole trash) would make final.
+#[tauri::command]
+pub fn changes_in_trash(state: State<AppState>, location_id: String, stamp: Option<String>) -> CmdResult<i64> {
+    let conn = state.db.conn().map_err(err)?;
+    db::count_changes_in_trash(&conn, &location_id, stamp.as_deref()).map_err(err)
+}
+
+/// SMART reads of a drive, oldest first, for the trend sparkline.
+#[tauri::command]
+pub fn smart_history(state: State<AppState>, location_id: String, limit: Option<i64>) -> CmdResult<Vec<SmartReading>> {
+    let conn = state.db.conn().map_err(err)?;
+    crate::db::smart_readings(&conn, &location_id, limit.unwrap_or(120).clamp(2, 2000)).map_err(err)
+}
+
+/// Files of a drive whose content no longer matches the checksum on record.
+#[tauri::command]
+pub fn list_mismatches(state: State<AppState>, location_id: String) -> CmdResult<Vec<Mismatch>> {
+    let conn = state.db.conn().map_err(err)?;
+    crate::db::list_mismatches(&conn, &location_id).map_err(err)
+}
+
+/// Start the drive's own self-test through smartctl (administrator prompt).
+/// Returns the message to show; the result appears in SMART when read later.
+#[tauri::command]
+pub async fn start_self_test(state: State<'_, AppState>, location_id: String, long: bool, device_type: Option<String>) -> CmdResult<String> {
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || -> CmdResult<String> {
+        let conn = db.conn().map_err(err)?;
+        let mut loc = load_location(&conn, &location_id)?;
+        drop(conn);
+        let disks = locations::list_disks();
+        locations::resolve(&mut loc, &disks);
+        if !loc.online {
+            return Err(format!("'{}' is not connected.", loc.name));
+        }
+        let mount = locations::disk_for(Path::new(&loc.root_path), &disks).map(|d| d.mount_point.clone()).unwrap_or_default();
+        let phys = crate::health::physical_disks(false);
+        let Some(disk) = crate::health::disk_at(&phys, &mount) else {
+            return Err("Windows did not say which physical disk this is".into());
+        };
+        let r = crate::worker::run_elevated(&crate::worker::WorkerJob::SelfTest { number: disk.number, device_type, long }).map_err(err)?;
+        if r.ok { Ok(r.message) } else { Err(r.message) }
+    })
+    .await
+    .map_err(err)?
 }
 
 /// A registered drive came back formatted (same physical disk, no marker):

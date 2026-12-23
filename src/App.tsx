@@ -9,7 +9,6 @@ import Pending from "./pages/Pending";
 import Rules from "./pages/Rules";
 import Library from "./pages/Library";
 import Settings from "./pages/Settings";
-import Files from "./pages/Files";
 import History from "./pages/History";
 
 /// The sidebar follows the three jobs (Home, Back up, Find), then the
@@ -24,9 +23,9 @@ interface Section {
 const SECTIONS: Section[] = [
   { id: "home", label: "Home", icon: "◫", pages: ["dashboard"] },
   { id: "backup", label: "Back up", icon: "⇄", pages: ["pending", "rules"], tabs: [{ page: "pending", label: "Changes" }, { page: "rules", label: "Rules" }] },
-  { id: "find", label: "Find", icon: "⌕", pages: ["library", "files"], tabs: [{ page: "library", label: "Library" }, { page: "files", label: "Copy files" }] },
+  { id: "find", label: "Find", icon: "⌕", pages: ["library"] },
   { id: "drives", label: "Drives", icon: "⛁", pages: ["locations"] },
-  { id: "history", label: "History", icon: "◔", pages: ["activity", "sessions"] },
+  { id: "history", label: "History", icon: "◔", pages: ["activity", "sessions", "changes"], tabs: [{ page: "activity", label: "Running now" }, { page: "sessions", label: "Sessions" }, { page: "changes", label: "Change log" }] },
   { id: "settings", label: "Settings", icon: "⚙", pages: ["settings"] },
 ];
 const PAGES: Page[] = SECTIONS.flatMap((s) => s.pages);
@@ -126,7 +125,8 @@ export default function App() {
         (x.kind === "vault-plan" && p.kind === "vault-plan" && x.locationId === p.locationId) ||
         (x.kind === "backup-day" && p.kind === "backup-day") ||
         (x.kind === "conflict" && p.kind === "conflict" && x.q.id === p.q.id) ||
-        (x.kind === "denied" && p.kind === "denied" && x.d.op_id === p.d.op_id),
+        (x.kind === "denied" && p.kind === "denied" && x.d.op_id === p.d.op_id) ||
+        (x.kind === "disconnect" && p.kind === "disconnect" && x.location.id === p.location.id),
       );
       return dupe ? q : [...q, { ...p, id: ++nextId.current } as Prompt];
     });
@@ -209,6 +209,7 @@ export default function App() {
       if (p.done) {
         if (p.error) toast(p.error, p.error.includes("cancelled") ? "info" : "error");
         else if (p.location_id === "candidates") toast(`Hashed ${p.files.toLocaleString()} candidate files`, "success");
+        else if (p.verified > 0) toast(`Verified: ${p.verified.toLocaleString()} files read back, ${p.mismatches.toLocaleString()} mismatch${p.mismatches === 1 ? "" : "es"}`, p.mismatches > 0 ? "error" : "success");
         else toast(`Scan finished: ${p.files.toLocaleString()} files`, "success");
         void refresh();
         window.setTimeout(() => setScans((s) => {
@@ -336,7 +337,7 @@ export default function App() {
     return () => { disposed = true; unlisteners.forEach((u) => u()); };
   }, [refresh, toast, pushPrompt, offerVaultReview]);
 
-  const store: Store = { locations, jobs, scans, runs, applies, fileOps, fileErrors, dismissFileOp, opStates, setPaused, plan, focusVault, setFocusVault, focusDrive, setFocusDrive, focusPath, setFocusPath, health, checkHealth, loading, refresh, refreshPlan, toast, go: setPage };
+  const store: Store = { locations, jobs, scans, runs, applies, fileOps, fileErrors, dismissFileOp, opStates, setPaused, plan, focusVault, setFocusVault, focusDrive, setFocusDrive, focusPath, setFocusPath, health, checkHealth, loading, refresh, refreshPlan, toast, prompt: pushPrompt, go: setPage };
   const busy =
     Object.values(scans).filter((s) => !s.done).length +
     Object.values(runs).filter((r) => !r.done).length +
@@ -381,8 +382,7 @@ export default function App() {
         {page === "pending" && <Pending store={store} />}
         {page === "rules" && <Rules store={store} />}
         {page === "library" && <Library store={store} />}
-        {page === "files" && <Files store={store} />}
-        {(page === "activity" || page === "sessions") && <History store={store} />}
+        {(page === "activity" || page === "sessions" || page === "changes") && <History store={store} page={page} />}
         {page === "settings" && <Settings store={store} />}
       </main>
       <Prompts prompts={prompts} dismiss={dismiss} store={store} />

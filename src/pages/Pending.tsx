@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { api, errorText, type Action, type ActionStatus, type FolderVault, type Recommendation, type Settings as SettingsData, type TargetPlan } from "../api";
 import { actionLabel, actionStatusLabel, formatBytes, formatCount, formatDate, timeAgo } from "../format";
-import { locationById, PauseButton, type Store } from "../store";
+import { askDisconnect, locationById, PauseButton, type Store } from "../store";
 import { Empty, Help, KindBadge, OnlineDot, PageHead, Progress, ScanBar } from "../components/ui";
 
 /// The Back up page is the loop as a sequence: Connect → Scan → Decide →
@@ -44,7 +44,7 @@ function plural(n: number, one: string, many = `${one}s`): string {
 export function changesSentence(t: TargetPlan): string {
   const parts: string[] = [];
   if (t.copies) parts.push(`${plural(t.copies, "file")} to copy (${formatBytes(t.copy_bytes)})`);
-  if (t.replaces) parts.push(`${formatCount(t.replaces)} to update`);
+  if (t.replaces) parts.push(`${formatCount(t.replaces)} to replace`);
   if (t.erases) parts.push(`${formatCount(t.erases)} to erase (to the trash)`);
   if (t.releases) parts.push(`${formatCount(t.releases)} staged ${t.releases === 1 ? "copy" : "copies"} to release`);
   if (t.conflicts) parts.push(`${formatCount(t.conflicts)} where the vault's copy is newer`);
@@ -87,6 +87,8 @@ export default function Pending({ store }: { store: Store }) {
   const waitingOffline = targets.filter((t) => !t.online && t.pending + t.approved > 0);
   const runningOn = (id: string) =>
     (store.scans[id] && !store.scans[id].done) || (store.applies[id] && !store.applies[id].done) || store.opStates.some((s) => s.key === `disconnect:${id}`);
+  /** Eject is refused only while the app writes to the drive or is already ejecting it; a scan is stopped for it. */
+  const ejectBlocked = (id: string) => (store.applies[id] && !store.applies[id].done) || store.opStates.some((s) => s.key === `disconnect:${id}`);
 
   let step: StepId;
   if (copying) step = "copy";
@@ -157,13 +159,9 @@ export default function Pending({ store }: { store: Store }) {
   };
   const scan = (id: string, deep: boolean) => api.startScan(id, deep).catch((e) => store.toast(errorText(e), "error"));
   const stop = (opId: string) => api.cancelOp(opId).catch((e) => store.toast(errorText(e), "error"));
-  const disconnect = async (t: TargetPlan) => {
-    try {
-      await api.prepareDisconnect(t.location_id);
-      store.toast(`Updating the record of ${t.name} before ejecting…`);
-    } catch (e) {
-      store.toast(errorText(e), "error");
-    }
+  const disconnect = (t: TargetPlan) => {
+    const l = locationById(store, t.location_id);
+    if (l) askDisconnect(store, l);
   };
 
   const unassigned = assignments.filter((a) => !a.location_id);
@@ -449,16 +447,17 @@ export default function Pending({ store }: { store: Store }) {
           {section("eject", (
             <>
               {online.filter((t) => t.kind !== "cloud").map((t) => {
-                const running = runningOn(t.location_id);
+                const blocked = ejectBlocked(t.location_id);
+                const scanningIt = store.scans[t.location_id] && !store.scans[t.location_id].done;
                 const undecided = t.pending > 0 || t.approved > 0;
                 return (
                   <div key={t.location_id} className="target-row">
                     <OnlineDot online />
                     <b>{t.name}</b>
                     <KindBadge kind={t.kind} />
-                    <span className="small muted ellipsis">{running ? "busy; eject when it is done" : undecided ? `${plural(t.pending + t.approved, "change")} still waiting; you can eject anyway` : "nothing left to do on it"}</span>
+                    <span className="small muted ellipsis">{blocked ? "busy writing; eject when it is done" : scanningIt ? "being scanned; the scan is stopped if you eject" : undecided ? `${plural(t.pending + t.approved, "change")} still waiting; you can eject anyway` : "nothing left to do on it"}</span>
                     <span className="grow" />
-                    <button className="btn btn-sm" disabled={!!running} title="Refresh its record, then eject it" onClick={() => disconnect(t)}>Safe disconnect</button>
+                    <button className="btn btn-sm" disabled={!!blocked} title="Stop the app's work on it and eject it, with or without refreshing its record" onClick={() => disconnect(t)}>Safe disconnect</button>
                   </div>
                 );
               })}

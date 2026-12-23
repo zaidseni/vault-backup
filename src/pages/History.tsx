@@ -1,8 +1,9 @@
-import { useEffect, useState } from "react";
-import { api, errorText, type JobProgress, type ScanProgress, type Session } from "../api";
-import { formatBytes, formatCount, formatDate } from "../format";
-import { locationById, type Store } from "../store";
-import { Empty, PageHead, Progress } from "../components/ui";
+import { useEffect, useMemo, useState } from "react";
+import { confirm } from "@tauri-apps/plugin-dialog";
+import { api, errorText, type Change, type JobProgress, type ScanProgress, type Session } from "../api";
+import { actionLabel, formatBytes, formatCount, formatDate } from "../format";
+import { locationById, type Page, type Store } from "../store";
+import { Empty, Help, PageHead, Progress } from "../components/ui";
 
 interface Row {
   key: string;
@@ -14,16 +15,28 @@ interface Row {
   pausable: boolean;
 }
 
-/** History: what runs now, on top, then every backup session. */
-export default function History({ store }: { store: Store }) {
-  const [sessions, setSessions] = useState<Session[] | null>(null);
-  const refreshKey = store.plan?.done ?? 0;
-  useEffect(() => {
-    api.listSessions(200).then(setSessions).catch((e) => { store.toast(errorText(e), "error"); setSessions([]); });
-    // `store` changes every app render; refetch only when a session ends.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [refreshKey]);
+/** History: what runs now, every backup session, and the change log with undo. */
+export default function History({ store, page }: { store: Store; page: Page }) {
+  return (
+    <div className="page">
+      <PageHead
+        title="History"
+        help={
+          <>
+            <p><b>Running now</b> is everything the app is doing at this moment. Pausing a copy holds it at the next block; stopping leaves no half-written file behind.</p>
+            <p><b>Sessions</b> is every time approved changes were applied on a drive, with an Undo for the whole session.</p>
+            <p><b>Change log</b> is every change the app made to a file, one row each, with its undo: every change can be undone until the trash that holds what it displaced is emptied.</p>
+          </>
+        }
+      />
+      {page === "activity" && <RunningNow store={store} />}
+      {page === "sessions" && <Sessions store={store} />}
+      {page === "changes" && <ChangeLog store={store} />}
+    </div>
+  );
+}
 
+function RunningNow({ store }: { store: Store }) {
   const states = store.opStates;
   const rows: Row[] = [];
   for (const [id, s] of Object.entries(store.scans) as [string, ScanProgress][]) {
@@ -47,7 +60,6 @@ export default function History({ store }: { store: Store }) {
   }
   const pausedKeys = new Set(states.filter((s) => s.paused).map((s) => s.key));
   const waitingKeys = new Set(states.filter((s) => s.waiting).map((s) => s.key));
-
   const act = async (f: () => Promise<unknown>) => {
     try {
       await f();
@@ -55,87 +67,233 @@ export default function History({ store }: { store: Store }) {
       store.toast(errorText(e), "error");
     }
   };
-
   return (
-    <div className="page">
-      <PageHead
-        title="History"
-        help={
-          <>
-            <p><b>Running now</b> is everything the app is doing at this moment. Pausing a copy holds it at the next block; stopping leaves no half-written file behind.</p>
-            <p><b>Sessions</b> is every time approved changes were applied on a drive: what was copied, updated, erased or released, and what had to wait for a drive that was not connected.</p>
-          </>
-        }
-      />
-
-      <section>
-        <div className="section-head"><h2>Running now</h2></div>
-        {rows.length === 0 ? (
-          <div className="small muted">Nothing is running.</div>
-        ) : (
-          <div className="ops-bar">
-            {rows.map((r) => (
-              <div key={r.key} className="op-row">
-                <div>
-                  <div className="row-between small">
-                    <span className="accent">{r.title}{pausedKeys.has(r.key) ? " · paused" : ""}{waitingKeys.has(r.key) ? " · waiting for your answer" : ""}</span>
-                    <span className="muted">{r.detail}</span>
-                  </div>
-                  {r.total > 0 && <Progress value={r.value} total={r.total} />}
-                  {r.current && <div className="small muted ellipsis">{r.current}</div>}
+    <section>
+      <div className="section-head"><h2>Running now</h2></div>
+      {rows.length === 0 ? (
+        <div className="small muted">Nothing is running.</div>
+      ) : (
+        <div className="ops-bar">
+          {rows.map((r) => (
+            <div key={r.key} className="op-row">
+              <div>
+                <div className="row-between small">
+                  <span className="accent">{r.title}{pausedKeys.has(r.key) ? " · paused" : ""}{waitingKeys.has(r.key) ? " · waiting for your answer" : ""}</span>
+                  <span className="muted">{r.detail}</span>
                 </div>
-                <div className="row">
-                  {r.pausable && <button className="btn btn-sm" onClick={() => void store.setPaused(r.key, !pausedKeys.has(r.key))}>{pausedKeys.has(r.key) ? "Resume" : "Pause"}</button>}
-                  <button className="btn btn-sm btn-danger" onClick={() => act(() => api.cancelOp(r.key))}>Stop</button>
-                </div>
+                {r.total > 0 && <Progress value={r.value} total={r.total} />}
+                {r.current && <div className="small muted ellipsis">{r.current}</div>}
               </div>
-            ))}
-          </div>
-        )}
-      </section>
+              <div className="row">
+                {r.pausable && <button className="btn btn-sm" onClick={() => void store.setPaused(r.key, !pausedKeys.has(r.key))}>{pausedKeys.has(r.key) ? "Resume" : "Pause"}</button>}
+                <button className="btn btn-sm btn-danger" onClick={() => act(() => api.cancelOp(r.key))}>Stop</button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}
 
-      <section>
-        <div className="section-head"><h2>Sessions</h2></div>
-        {sessions && sessions.length === 0 && (
-          <Empty title="No sessions yet">A session is recorded each time you apply approved changes on a vault, the staging drive or the cloud folder.</Empty>
-        )}
-        {sessions && sessions.length > 0 && (
-          <table className="table">
-            <thead>
-              <tr>
-                <th>Drive</th>
-                <th>Started</th>
-                <th>Finished</th>
-                <th>Result</th>
-                <th className="right">Copied</th>
-                <th className="right">Updated</th>
-                <th className="right">Erased</th>
-                <th className="right">Released</th>
-                <th className="right">Waiting</th>
-                <th className="right">Failed</th>
-                <th className="right">Size</th>
+/** "will put back 2 files, remove 312; 7 cannot be undone (trash emptied)" */
+function undoSentence(p: { put_back: number; remove: number; gone: number; undone: number; gone_why: string[] }): string {
+  const parts: string[] = [];
+  if (p.put_back) parts.push(`put back ${formatCount(p.put_back)} file${p.put_back === 1 ? "" : "s"}`);
+  if (p.remove) parts.push(`remove ${formatCount(p.remove)} copied file${p.remove === 1 ? "" : "s"} (to the trash)`);
+  let s = parts.length ? `Undo will ${parts.join(" and ")}.` : "Nothing in this session can be undone now.";
+  if (p.gone) s += ` ${formatCount(p.gone)} cannot be undone${p.gone_why.length ? ` (${p.gone_why.join("; ")})` : ""}.`;
+  if (p.undone) s += ` ${formatCount(p.undone)} already undone.`;
+  return s;
+}
+
+function Sessions({ store }: { store: Store }) {
+  const [sessions, setSessions] = useState<Session[] | null>(null);
+  const [busy, setBusy] = useState<number | null>(null);
+  const refreshKey = store.plan?.done ?? 0;
+  useEffect(() => {
+    api.listSessions(200).then(setSessions).catch((e) => { store.toast(errorText(e), "error"); setSessions([]); });
+    // `store` changes every app render; refetch only when a session ends.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [refreshKey]);
+
+  const undo = async (s: Session) => {
+    setBusy(s.id);
+    try {
+      const plan = await api.undoSessionPlan(s.id);
+      if (!plan.online) {
+        store.toast(`Connect ${plan.location_name} to undo this session.`, "info");
+        return;
+      }
+      if (plan.put_back + plan.remove === 0) {
+        store.toast(undoSentence(plan), "info");
+        return;
+      }
+      const ok = await confirm(`${undoSentence(plan)}\n\nUndo this session on ${plan.location_name}? Each undo is itself logged and can be undone in turn.`, { title: "Undo session", kind: "warning", okLabel: "Undo", cancelLabel: "Keep" });
+      if (!ok) return;
+      const r = await api.undoSession(s.id);
+      store.toast(`${formatCount(r.undone)} change${r.undone === 1 ? "" : "s"} undone${r.skipped ? `, ${formatCount(r.skipped)} could not be` : ""}${r.failed ? `, ${formatCount(r.failed)} failed` : ""}`, r.failed ? "error" : "success");
+      if (r.errors.length) store.toast(r.errors.slice(0, 3).join("\n"), "error");
+    } catch (e) {
+      store.toast(errorText(e), "error");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const undoable = (s: Session) => s.copied + s.replaced + s.erased + s.released > 0;
+  return (
+    <section>
+      <div className="section-head"><h2>Sessions</h2></div>
+      {sessions && sessions.length === 0 && (
+        <Empty title="No sessions yet">A session is recorded each time you apply approved changes on a vault, the staging drive or the cloud folder.</Empty>
+      )}
+      {sessions && sessions.length > 0 && (
+        <table className="table">
+          <thead>
+            <tr>
+              <th>Drive</th>
+              <th>Started</th>
+              <th>Finished</th>
+              <th>Result</th>
+              <th className="right">Copied</th>
+              <th className="right">Replaced</th>
+              <th className="right">Erased</th>
+              <th className="right">Released</th>
+              <th className="right">Waiting</th>
+              <th className="right">Failed</th>
+              <th className="right">Size</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody>
+            {sessions.map((s) => (
+              <tr key={s.id}>
+                <td className="strong">{s.location_name}</td>
+                <td className="small">{formatDate(s.started_at)}</td>
+                <td className="small">{formatDate(s.finished_at)}</td>
+                <td className="small"><span className={`status status-${s.status}`}>{s.status.replace(/_/g, " ")}</span></td>
+                <td className="right">{formatCount(s.copied)}</td>
+                <td className="right">{formatCount(s.replaced)}</td>
+                <td className="right">{formatCount(s.erased)}</td>
+                <td className="right">{formatCount(s.released)}</td>
+                <td className="right">{formatCount(s.waiting)}</td>
+                <td className="right">{formatCount(s.failed)}</td>
+                <td className="right">{formatBytes(s.bytes)}</td>
+                <td className="right">
+                  <div className="row" style={{ justifyContent: "flex-end" }}>
+                    <button className="btn btn-sm btn-ghost" title="Every change of this session, one per row" onClick={() => { sessionFilter.set(s.id); store.go("changes"); }}>Changes</button>
+                    {undoable(s) && s.status !== "running" && <button className="btn btn-sm" disabled={busy === s.id} title="Put back what this session replaced or erased and remove what it copied, newest first, as far as the trash still allows" onClick={() => undo(s)}>{busy === s.id ? "Undoing…" : "Undo…"}</button>}
+                  </div>
+                </td>
               </tr>
-            </thead>
-            <tbody>
-              {sessions.map((s) => (
-                <tr key={s.id}>
-                  <td className="strong">{s.location_name}</td>
-                  <td className="small">{formatDate(s.started_at)}</td>
-                  <td className="small">{formatDate(s.finished_at)}</td>
-                  <td className="small"><span className={`status status-${s.status}`}>{s.status.replace(/_/g, " ")}</span></td>
-                  <td className="right">{formatCount(s.copied)}</td>
-                  <td className="right">{formatCount(s.replaced)}</td>
-                  <td className="right">{formatCount(s.erased)}</td>
-                  <td className="right">{formatCount(s.released)}</td>
-                  <td className="right">{formatCount(s.waiting)}</td>
-                  <td className="right">{formatCount(s.failed)}</td>
-                  <td className="right">{formatBytes(s.bytes)}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        )}
-      </section>
-    </div>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </section>
+  );
+}
+
+/** The session the Change log opens filtered on, handed over from Sessions. */
+const sessionFilter = {
+  value: null as number | null,
+  set(id: number | null) { this.value = id; },
+  take(): number | null { const v = this.value; this.value = null; return v; },
+};
+
+const UNDO_LABEL: Record<string, string> = { ready: "Undo", offline: "Connect to undo", gone: "Gone", undone: "Undone", none: "" };
+
+function ChangeLog({ store }: { store: Store }) {
+  const [changes, setChanges] = useState<Change[] | null>(null);
+  const [drive, setDrive] = useState<string>("");
+  const [kind, setKind] = useState<string>("");
+  const [session, setSession] = useState<number | null>(() => sessionFilter.take());
+  const [onlyUndoable, setOnlyUndoable] = useState(false);
+  const [busy, setBusy] = useState<number | null>(null);
+  const [reload, setReload] = useState(0);
+  const refreshKey = store.plan?.done ?? 0;
+  useEffect(() => {
+    api.listChanges(drive || null, session, 1000).then(setChanges).catch((e) => { store.toast(errorText(e), "error"); setChanges([]); });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [drive, session, refreshKey, reload]);
+
+  const shown = useMemo(() => (changes ?? []).filter((c) => (!kind || c.kind === kind) && (!onlyUndoable || c.undo === "ready")), [changes, kind, onlyUndoable]);
+  const undo = async (c: Change) => {
+    setBusy(c.id);
+    try {
+      const note = await api.undoChange(c.id);
+      store.toast(note, "success");
+      setReload((n) => n + 1);
+    } catch (e) {
+      store.toast(errorText(e), "error");
+    } finally {
+      setBusy(null);
+    }
+  };
+  const drives = store.locations.filter((l) => l.kind !== "device");
+  return (
+    <section>
+      <div className="section-head">
+        <h2>Change log</h2>
+        <div className="row small">
+          <select value={drive} onChange={(e) => setDrive(e.target.value)}>
+            <option value="">All drives</option>
+            {drives.map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}
+          </select>
+          <select value={kind} onChange={(e) => setKind(e.target.value)}>
+            <option value="">All changes</option>
+            <option value="copy">Copies</option>
+            <option value="replace">Replacements</option>
+            <option value="delete">Erasures</option>
+            <option value="release">Releases</option>
+            <option value="mismatch">Changed on the drive</option>
+          </select>
+          <label className="check"><input type="checkbox" checked={onlyUndoable} onChange={(e) => setOnlyUndoable(e.target.checked)} /> Still undoable</label>
+          {session != null && <button className="btn btn-sm btn-ghost" onClick={() => setSession(null)}>Session {session} × </button>}
+          <Help>Every change the app made to a file, newest first. Undo puts back what a replace or erase displaced (from the drive's trash) or moves a copied file to the trash. An undo is itself a change in the log. "Gone" means the trash that held the file was emptied; "Changed on the drive" rows are verification mismatches, which the drive made and only another copy can undo.</Help>
+        </div>
+      </div>
+      {changes && changes.length === 0 && (
+        <Empty title="No changes yet">Each copy, replacement, erasure or release the app carries out is logged here from now on, with its undo.</Empty>
+      )}
+      {changes && changes.length > 0 && shown.length === 0 && <div className="small muted">Nothing matches these filters.</div>}
+      {shown.length > 0 && (
+        <table className="table compact changes">
+          <thead>
+            <tr>
+              <th>When</th>
+              <th>Drive</th>
+              <th>What</th>
+              <th>File</th>
+              <th>From</th>
+              <th>Why</th>
+              <th className="right">Size</th>
+              <th>Undo</th>
+            </tr>
+          </thead>
+          <tbody>
+            {shown.map((c) => (
+              <tr key={c.id} className={c.undone_at ? "muted" : ""}>
+                <td className="small nowrap">{formatDate(c.at)}</td>
+                <td className="strong">{c.location_name}</td>
+                <td className="small nowrap">{actionLabel(c.kind)}</td>
+                <td className="mono small ellipsis" title={c.rel_path}>{c.rel_path}</td>
+                <td className="small">{c.kind === "delete" || c.kind === "release" ? (c.source_name ? `copy kept on ${c.source_name}` : "") : c.source_name ?? ""}</td>
+                <td className="small muted" title={c.note ?? ""}>{c.reason || c.note || ""}</td>
+                <td className="right small">{c.size ? formatBytes(c.size) : ""}</td>
+                <td className="nowrap">
+                  {c.undo === "ready" ? (
+                    <button className="btn btn-sm" disabled={busy === c.id} title={c.undo_why} onClick={() => undo(c)}>{busy === c.id ? "Undoing…" : "Undo"}</button>
+                  ) : (
+                    <span className={`small ${c.undo === "gone" ? "muted" : c.undo === "offline" ? "warn" : "muted"}`} title={c.undo_why}>{c.undo === "offline" ? c.undo_why : UNDO_LABEL[c.undo] ?? ""}{c.undo === "undone" && c.undone_at ? ` ${formatDate(c.undone_at)}` : ""}{c.undo === "none" && c.kind === "mismatch" ? "restore from another copy" : ""}</span>
+                  )}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </section>
   );
 }

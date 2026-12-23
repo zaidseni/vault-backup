@@ -13,11 +13,57 @@ names replaced in every text and in the tray. **M11 built 2026-12-23**: the
 Back up page is the five-step rail (Connect → Scan → Decide → Copy → Eject)
 lit from the app's own state, each step also a section below it, the
 current one open; Decide is one sentence per drive ("312 files to copy
-(4.1 GB), 2 to update, 7 to erase") with Approve all / Reject all / Review,
+(4.1 GB), 2 to replace, 7 to erase") with Approve all / Reject all / Review,
 backed by new per-kind counts in the plan summary; Rules tab carries the
 backup days (gone from Settings); Rebuild plan sits in Drive tools; the
-tray item reads "Back up". The search-first Find (M12) and the Drives
-bands (M13) are not built. Neither M10 nor M11 has been viewed live yet.
+tray item reads "Back up". **M12 built 2026-12-23**: Find opens on a
+search box across every drive with drive chips (solid connected, dashed
+not) to narrow, results with folder, size, date, where and protection,
+checkboxes and a "Copy to…" that opens the two-pane copier as a sheet,
+prefilled; Browse, Space and Duplicates are the other tabs; the copier is
+also "Copy files…" on Find and in each connected drive's panel, and the
+Copy files tab is gone. **M13 built 2026-12-23**: each drive's panel is
+three bands: State (light and reasons, disk-check callout, connected or
+last seen, space, last scan, SMART facts; Scan now and Safe disconnect
+only), Record (identity facts, trash with restore and empty, history on
+the drive), Tools folded (health re-check, SMART, deep scan, folders,
+copier, disk tools with rebuild plan, nickname and role, remove).
+Settings is four groups: Backing up, Drives, App, Data (plus Reset).
+Changes read copy / replace / erase / release everywhere; the tray gained
+"What's running". M14 built 2026-12-23: every SMART read joins a
+`smart_readings` table and the State band draws the five Backblaze
+counters plus temperature as sparklines (amber when one rose); a third scan
+mode, Verify, reads every unchanged file back and compares it with its
+stored checksum, keeps the differing ones in a `mismatches` table (the
+stored checksum stays: it is the content to restore to), reports "N read
+back, M mismatches" in the scan toast, the drive history and a red reason,
+and lists them in a callout with "restore from another copy"; Settings →
+Drives has "Verify each vault every 3/6/12 months or never" (default 6),
+an overdue vault shows amber with Verify now and gets the verify instead
+of its deep scan when connected; Tools has Verify now, Extended self-test
+and Short self-test (smartctl -t through the elevated worker; the message
+quotes the drive's expected duration; the result shows on the next Read
+SMART); shelf time is now 60 days for SSD/NVMe and 180 for HDD (health
+reason and Home note, "plug it in and let it verify"), the disk's media
+type is remembered on the location for that, an SSD vault under 20% free
+is amber, and the scanner's hashing pool is sized by media (2 threads HDD,
+6 SSD/NVMe, 4 unknown). M15 built 2026-12-23: an append-only `changes`
+table written by the apply engine (one row per copy, replace, erase or
+release, with the session, the source, the reason and the trash stamp that
+holds what it displaced); History gained a third tab, Change log, with
+filters by drive, kind, session and "still undoable", and an undo state
+per row worked out on disk (Undo / Connect X to undo / Gone / Undone);
+Undo of a copy moves the new file to the trash, of a replace swaps the
+old file back, of an erase or release restores from the trash, and each
+undo is logged as a change of its own, undoable in turn; Sessions gained
+"Changes" and "Undo…", which shows the dry sentence ("Undo will put back 2
+files and remove 312 copied files; 7 cannot be undone (trash emptied)")
+before doing it newest first; the Settings line reads "Changes can be
+undone for N days"; Empty trash says how many changes it makes final;
+verification mismatches appear in the log as "Changed on the drive" with
+"restore from another copy". Not logged yet: renames and moves made with
+the Copy to… tool, and changes made by mirror rules. None of M10 to M15
+has been viewed live yet.
 
 ## 0. What prompted it
 
@@ -396,7 +442,8 @@ milestones:
 - **Scanner parallelism by drive type.** The deep scan hashes with a fixed
   four threads; a USB hard drive wants one or two (seeking kills it), an
   SSD or NVMe wants more. Size the pool from the bus and media type the
-  health module already reads.
+  health module already reads. Done in M14 from the remembered media type
+  (2 / 6 / 4 threads); the bus type is not used yet.
 - **Duplicate proposals that look wrong.** A real checksum match between
   two 358-byte release-note files (YTSProxies.com.txt vs YIFYStatus.com.txt
   in two different film folders) was proposed as an erasure. Correct, but
@@ -405,3 +452,12 @@ milestones:
   erasing a file in a folder whose other files do not match.
 - **1.0.1 installer** with the fast scanner (M9) once the user is done
   testing 1.0.0.
+- **Safe disconnect, fixed 2026-12-23.** It used to skip its own scan when
+  one was already running and eject at once, while that (cancelled) scan
+  still held a large file open for its checksum; Windows refused. Now the
+  button asks "Refresh, then eject" or "Eject now" (the refresh is the
+  quick scan, usually seconds on the new scanner), a running scan is
+  stopped and waited for, large-file hashing checks for cancel every 8 MB,
+  and the eject is tried three times. Still to do (M13 / M14): name the
+  program that holds the drive, via CM_Request_Device_Eject's veto name,
+  instead of sending the user to the taskbar.

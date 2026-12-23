@@ -4,7 +4,11 @@ import { formatBytes, formatCount, formatDate, timeAgo } from "../format";
 import type { Store } from "../store";
 import { Empty, HealthLight, PageHead, whereNow } from "../components/ui";
 
-const STALE_DAYS = 30;
+/** Days unplugged before a reminder: an SSD's unpowered retention is rated in months, a hard drive's in years. */
+function shelfLimit(media: string | null): number {
+  const m = (media ?? "").toUpperCase();
+  return m.includes("SSD") || m.includes("NVME") ? 60 : 180;
+}
 
 /** The five words Home can say; the order is the priority when several apply. */
 type State = "attention" | "busy" | "decide" | "connect" | "safe";
@@ -120,8 +124,11 @@ export default function Dashboard({ store }: { store: Store }) {
   }
   for (const l of drives) {
     const age = l.last_seen ? (now - new Date(l.last_seen).getTime()) / 86_400_000 : 0;
-    if (!l.online && l.kind !== "device" && age > STALE_DAYS) {
-      notes.push({ key: `s-${l.id}`, text: `${l.name} has not been connected for ${Math.round(age)} days. Plug it in now and then so its record stays fresh and the drive gets read.` });
+    if (!l.online && l.kind !== "device" && age > shelfLimit(l.disk_media)) {
+      notes.push({ key: `s-${l.id}`, text: `${l.name} has not been connected for ${Math.round(age)} days. ${shelfLimit(l.disk_media) === 60 ? "An unpowered SSD keeps its data for months, not years: plug it in and let it verify." : "Plug it in now and then and let it verify, so its data is read and checked."}` });
+    }
+    if (l.online && l.kind === "vault" && store.health[l.id]?.verify_due && !(store.scans[l.id] && !store.scans[l.id].done)) {
+      notes.push({ key: `v-${l.id}`, text: `${l.name} is due for a full verification: every file read back against its checksum.`, go: () => { store.setFocusDrive(l.id); store.go("locations"); } });
     }
     if (l.online && l.kind !== "cloud" && !l.last_scan && !(store.scans[l.id] && !store.scans[l.id].done)) {
       notes.push({ key: `n-${l.id}`, text: `${l.name} has never been scanned.`, go: () => { store.setFocusDrive(l.id); store.go("locations"); } });

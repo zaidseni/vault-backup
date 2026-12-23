@@ -38,6 +38,47 @@ CREATE TABLE IF NOT EXISTS scans (
     status TEXT NOT NULL,
     error TEXT
 );
+CREATE TABLE IF NOT EXISTS smart_readings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    location_id TEXT NOT NULL,
+    at TEXT NOT NULL,
+    temperature_c INTEGER,
+    reallocated INTEGER,
+    pending INTEGER,
+    offline_uncorrectable INTEGER,
+    uncorrectable INTEGER,
+    command_timeouts INTEGER,
+    power_on_hours INTEGER,
+    wear_percent INTEGER,
+    passed INTEGER
+);
+CREATE TABLE IF NOT EXISTS changes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id INTEGER,
+    location_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    rel_path TEXT NOT NULL COLLATE NOCASE,
+    source_location_id TEXT NOT NULL DEFAULT '',
+    source_rel TEXT NOT NULL DEFAULT '',
+    size INTEGER NOT NULL DEFAULT 0,
+    reason TEXT NOT NULL DEFAULT '',
+    at TEXT NOT NULL,
+    trash_stamp TEXT,
+    note TEXT,
+    undone_at TEXT,
+    undo_note TEXT
+);
+CREATE INDEX IF NOT EXISTS changes_session ON changes(session_id);
+CREATE INDEX IF NOT EXISTS changes_location ON changes(location_id, id);
+CREATE TABLE IF NOT EXISTS mismatches (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    location_id TEXT NOT NULL,
+    rel_path TEXT NOT NULL COLLATE NOCASE,
+    found_at TEXT NOT NULL,
+    expected TEXT NOT NULL,
+    actual TEXT NOT NULL,
+    UNIQUE(location_id, rel_path)
+);
 CREATE TABLE IF NOT EXISTS files (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     location_id TEXT NOT NULL,
@@ -280,9 +321,14 @@ fn migrate(c: &Connection) -> Result<()> {
         // Every location registered so far got a marker written at its root.
         c.execute_batch("ALTER TABLE locations ADD COLUMN has_marker INTEGER NOT NULL DEFAULT 1")?;
     }
-    for col in ["volume_serial", "hardware_id", "disk_model"] {
+    for col in ["volume_serial", "hardware_id", "disk_model", "disk_media"] {
         if !has_column(c, "locations", col)? {
             c.execute_batch(&format!("ALTER TABLE locations ADD COLUMN {col} TEXT"))?;
+        }
+    }
+    for col in ["verified", "mismatches"] {
+        if !has_column(c, "scans", col)? {
+            c.execute_batch(&format!("ALTER TABLE scans ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0"))?;
         }
     }
     // Windows paths are case-insensitive; the catalog must agree, or a file
@@ -325,7 +371,7 @@ pub fn now() -> String {
 // ---------------------------------------------------------------- locations
 
 const LOC_COLS: &str =
-    "id, name, kind, root_path, volume_label, total_bytes, free_bytes, last_seen, created_at, retired_vault, has_marker, volume_serial, hardware_id, disk_model";
+    "id, name, kind, root_path, volume_label, total_bytes, free_bytes, last_seen, created_at, retired_vault, has_marker, volume_serial, hardware_id, disk_model, disk_media";
 
 fn row_location(r: &Row) -> rusqlite::Result<Location> {
     Ok(Location {
@@ -343,6 +389,7 @@ fn row_location(r: &Row) -> rusqlite::Result<Location> {
         volume_serial: r.get(11)?,
         hardware_id: r.get(12)?,
         disk_model: r.get(13)?,
+        disk_media: r.get(14)?,
         ..Default::default()
     })
 }
@@ -371,7 +418,7 @@ pub fn get_location(c: &Connection, id: &str) -> Result<Option<Location>> {
 
 pub fn insert_location(c: &Connection, l: &Location) -> Result<()> {
     c.execute(
-        &format!("INSERT INTO locations({LOC_COLS}) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)"),
+        &format!("INSERT INTO locations({LOC_COLS}) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)"),
         params![
             l.id,
             l.name,
@@ -386,7 +433,8 @@ pub fn insert_location(c: &Connection, l: &Location) -> Result<()> {
             l.has_marker as i64,
             l.volume_serial,
             l.hardware_id,
-            l.disk_model
+            l.disk_model,
+            l.disk_media
         ],
     )?;
     Ok(())
@@ -394,8 +442,8 @@ pub fn insert_location(c: &Connection, l: &Location) -> Result<()> {
 
 pub fn update_location_meta(c: &Connection, l: &Location) -> Result<()> {
     c.execute(
-        "UPDATE locations SET root_path=?1, volume_label=?2, total_bytes=?3, free_bytes=?4, last_seen=?5, volume_serial=COALESCE(?7, volume_serial), hardware_id=COALESCE(?8, hardware_id), disk_model=COALESCE(?9, disk_model) WHERE id=?6",
-        params![l.root_path, l.volume_label, l.total_bytes, l.free_bytes, l.last_seen, l.id, l.volume_serial, l.hardware_id, l.disk_model],
+        "UPDATE locations SET root_path=?1, volume_label=?2, total_bytes=?3, free_bytes=?4, last_seen=?5, volume_serial=COALESCE(?7, volume_serial), hardware_id=COALESCE(?8, hardware_id), disk_model=COALESCE(?9, disk_model), disk_media=COALESCE(?10, disk_media) WHERE id=?6",
+        params![l.root_path, l.volume_label, l.total_bytes, l.free_bytes, l.last_seen, l.id, l.volume_serial, l.hardware_id, l.disk_model, l.disk_media],
     )?;
     Ok(())
 }
@@ -524,6 +572,9 @@ pub fn last_sessions(c: &Connection) -> Result<std::collections::HashMap<String,
 pub fn reset_records(c: &Connection, id: &str) -> Result<()> {
     c.execute("DELETE FROM files WHERE location_id=?1", params![id])?;
     c.execute("DELETE FROM scans WHERE location_id=?1", params![id])?;
+    c.execute("DELETE FROM smart_readings WHERE location_id=?1", params![id])?;
+    c.execute("DELETE FROM mismatches WHERE location_id=?1", params![id])?;
+    // The change log keeps its rows: they say what happened, the drive name becomes "a removed drive".
     c.execute(
         "DELETE FROM actions WHERE (target_location_id=?1 OR source_location_id=?1) AND status IN ('pending','approved')",
         params![id],
@@ -534,6 +585,9 @@ pub fn reset_records(c: &Connection, id: &str) -> Result<()> {
 pub fn delete_location(c: &Connection, id: &str) -> Result<()> {
     c.execute("DELETE FROM files WHERE location_id=?1", params![id])?;
     c.execute("DELETE FROM scans WHERE location_id=?1", params![id])?;
+    c.execute("DELETE FROM smart_readings WHERE location_id=?1", params![id])?;
+    c.execute("DELETE FROM mismatches WHERE location_id=?1", params![id])?;
+    // The change log keeps its rows: they say what happened, the drive name becomes "a removed drive".
     c.execute("DELETE FROM role_history WHERE location_id=?1", params![id])?;
     c.execute("DELETE FROM folder_vaults WHERE location_id=?1", params![id])?;
     c.execute("DELETE FROM rules WHERE device_location_id=?1", params![id])?;
@@ -616,15 +670,18 @@ pub struct IndexedFile {
     pub size: i64,
     pub mtime: i64,
     pub hashed: bool,
+    /// The checksum on record, for a verify to compare against.
+    pub hash: Option<String>,
 }
 
 /// Everything on record for a location, keyed by the lower-cased relative
 /// path (the table compares paths without case, like Windows). One query,
 /// so a rescan can compare in memory instead of asking per file.
 pub fn files_index(c: &Connection, location_id: &str) -> Result<HashMap<String, IndexedFile>> {
-    let mut st = c.prepare("SELECT rel_path, size, mtime, hash IS NOT NULL FROM files WHERE location_id=?1")?;
+    let mut st = c.prepare("SELECT rel_path, size, mtime, hash FROM files WHERE location_id=?1")?;
     let rows = st.query_map(params![location_id], |r| {
-        Ok(IndexedFile { rel: r.get(0)?, size: r.get(1)?, mtime: r.get(2)?, hashed: r.get::<_, i64>(3)? != 0 })
+        let hash: Option<String> = r.get(3)?;
+        Ok(IndexedFile { rel: r.get(0)?, size: r.get(1)?, mtime: r.get(2)?, hashed: hash.is_some(), hash })
     })?;
     let mut map = HashMap::new();
     for row in rows {
@@ -670,6 +727,192 @@ pub fn finish_scan(c: &Connection, id: i64, status: &str, files: i64, bytes: i64
         params![now(), status, files, bytes, error, id],
     )?;
     Ok(())
+}
+
+/// What a verify scan read back and how many files differed.
+pub fn set_scan_verified(c: &Connection, id: i64, verified: i64, mismatches: i64) -> Result<()> {
+    c.execute("UPDATE scans SET verified=?1, mismatches=?2 WHERE id=?3", params![verified, mismatches, id])?;
+    Ok(())
+}
+
+/// The last completed verify of a location: (finished_at, files verified, mismatches then).
+pub fn last_verify(c: &Connection, location_id: &str) -> Result<Option<(String, i64, i64)>> {
+    Ok(c.query_row(
+        "SELECT finished_at, verified, mismatches FROM scans WHERE location_id=?1 AND status='done' AND verified > 0 ORDER BY id DESC LIMIT 1",
+        params![location_id],
+        |r| Ok((r.get::<_, Option<String>>(0)?, r.get(1)?, r.get(2)?)),
+    )
+    .optional()?
+    .and_then(|(at, v, m)| at.map(|a| (a, v, m))))
+}
+
+// ---------------------------------------------------------------- drive care
+
+pub fn insert_smart_reading(c: &Connection, location_id: &str, s: &SmartInfo) -> Result<()> {
+    c.execute(
+        "INSERT INTO smart_readings(location_id, at, temperature_c, reallocated, pending, offline_uncorrectable, uncorrectable, command_timeouts, power_on_hours, wear_percent, passed)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![location_id, now(), s.temperature_c, s.reallocated, s.pending, s.offline_uncorrectable, s.uncorrectable, s.command_timeouts, s.power_on_hours, s.wear_percent, s.passed.map(|p| p as i64)],
+    )?;
+    Ok(())
+}
+
+/// SMART reads of a location, oldest first.
+pub fn smart_readings(c: &Connection, location_id: &str, limit: i64) -> Result<Vec<SmartReading>> {
+    let mut st = c.prepare(
+        "SELECT at, temperature_c, reallocated, pending, offline_uncorrectable, uncorrectable, command_timeouts, power_on_hours, wear_percent, passed
+         FROM (SELECT * FROM smart_readings WHERE location_id=?1 ORDER BY id DESC LIMIT ?2) ORDER BY id ASC",
+    )?;
+    let rows = st.query_map(params![location_id, limit], |r| {
+        Ok(SmartReading {
+            at: r.get(0)?,
+            temperature_c: r.get(1)?,
+            reallocated: r.get(2)?,
+            pending: r.get(3)?,
+            offline_uncorrectable: r.get(4)?,
+            uncorrectable: r.get(5)?,
+            command_timeouts: r.get(6)?,
+            power_on_hours: r.get(7)?,
+            wear_percent: r.get(8)?,
+            passed: r.get::<_, Option<i64>>(9)?.map(|p| p != 0),
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+pub fn upsert_mismatch(c: &Connection, location_id: &str, rel_path: &str, expected: &str, actual: &str) -> Result<()> {
+    c.execute(
+        "INSERT INTO mismatches(location_id, rel_path, found_at, expected, actual) VALUES(?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(location_id, rel_path) DO UPDATE SET found_at=excluded.found_at, expected=excluded.expected, actual=excluded.actual",
+        params![location_id, rel_path, now(), expected, actual],
+    )?;
+    Ok(())
+}
+
+/// A file was rewritten, replaced or removed: it is no longer a mismatch.
+pub fn clear_mismatch(c: &Connection, location_id: &str, rel_path: &str) -> Result<()> {
+    c.execute("DELETE FROM mismatches WHERE location_id=?1 AND rel_path=?2", params![location_id, rel_path])?;
+    Ok(())
+}
+
+pub fn list_mismatches(c: &Connection, location_id: &str) -> Result<Vec<Mismatch>> {
+    let mut st = c.prepare("SELECT rel_path, found_at, expected, actual FROM mismatches WHERE location_id=?1 ORDER BY rel_path")?;
+    let rows = st.query_map(params![location_id], |r| Ok(Mismatch { rel_path: r.get(0)?, found_at: r.get(1)?, expected: r.get(2)?, actual: r.get(3)? }))?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+pub fn count_mismatches(c: &Connection, location_id: &str) -> Result<i64> {
+    Ok(c.query_row("SELECT COUNT(*) FROM mismatches WHERE location_id=?1", params![location_id], |r| r.get(0))?)
+}
+
+// ---------------------------------------------------------------- change log
+
+/// Record a change the app just made (append-only; undo marks, never deletes).
+#[allow(clippy::too_many_arguments)]
+pub fn insert_change(
+    c: &Connection,
+    session_id: Option<i64>,
+    location_id: &str,
+    kind: &str,
+    rel_path: &str,
+    source_location_id: &str,
+    source_rel: &str,
+    size: i64,
+    reason: &str,
+    trash_stamp: Option<&str>,
+    note: Option<&str>,
+) -> Result<i64> {
+    c.execute(
+        "INSERT INTO changes(session_id, location_id, kind, rel_path, source_location_id, source_rel, size, reason, at, trash_stamp, note)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![session_id, location_id, kind, rel_path, source_location_id, source_rel, size, reason, now(), trash_stamp, note],
+    )?;
+    Ok(c.last_insert_rowid())
+}
+
+const CHANGE_COLS: &str = "ch.id, ch.session_id, ch.location_id, COALESCE(lt.name, 'a removed drive'), ch.kind, ch.rel_path, ch.source_location_id, ls.name, ch.source_rel, ch.size, ch.reason, ch.at, ch.trash_stamp, ch.note, ch.undone_at, ch.undo_note";
+const CHANGE_FROM: &str = "FROM changes ch LEFT JOIN locations lt ON lt.id = ch.location_id LEFT JOIN locations ls ON ls.id = ch.source_location_id";
+
+fn row_change(r: &Row) -> rusqlite::Result<Change> {
+    Ok(Change {
+        id: r.get(0)?,
+        session_id: r.get(1)?,
+        location_id: r.get(2)?,
+        location_name: r.get(3)?,
+        kind: r.get(4)?,
+        rel_path: r.get(5)?,
+        source_location_id: r.get(6)?,
+        source_name: r.get(7)?,
+        source_rel: r.get(8)?,
+        size: r.get(9)?,
+        reason: r.get(10)?,
+        at: r.get(11)?,
+        trash_stamp: r.get(12)?,
+        note: r.get(13)?,
+        undone_at: r.get(14)?,
+        undo_note: r.get(15)?,
+        ..Default::default()
+    })
+}
+
+/// The change log, newest first, optionally for one drive or one session.
+pub fn list_changes(c: &Connection, location_id: Option<&str>, session_id: Option<i64>, limit: i64) -> Result<Vec<Change>> {
+    let mut sql = format!("SELECT {CHANGE_COLS} {CHANGE_FROM} WHERE 1=1");
+    let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+    if let Some(l) = location_id {
+        sql.push_str(" AND ch.location_id = ?");
+        args.push(Box::new(l.to_string()));
+    }
+    if let Some(s) = session_id {
+        sql.push_str(" AND ch.session_id = ?");
+        args.push(Box::new(s));
+    }
+    sql.push_str(" ORDER BY ch.id DESC LIMIT ?");
+    args.push(Box::new(limit));
+    let mut st = c.prepare(&sql)?;
+    let rows = st.query_map(rusqlite::params_from_iter(args.iter().map(|a| a.as_ref())), row_change)?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+pub fn get_change(c: &Connection, id: i64) -> Result<Option<Change>> {
+    Ok(c.query_row(&format!("SELECT {CHANGE_COLS} {CHANGE_FROM} WHERE ch.id = ?1"), params![id], row_change).optional()?)
+}
+
+pub fn mark_change_undone(c: &Connection, id: i64, note: &str) -> Result<()> {
+    c.execute("UPDATE changes SET undone_at=?1, undo_note=?2 WHERE id=?3", params![now(), note, id])?;
+    Ok(())
+}
+
+/// Changes not yet undone whose displaced file sits in the given trash
+/// batch (or any batch of the drive): what emptying it would make final.
+pub fn count_changes_in_trash(c: &Connection, location_id: &str, stamp: Option<&str>) -> Result<i64> {
+    Ok(match stamp {
+        Some(s) => c.query_row(
+            "SELECT COUNT(*) FROM changes WHERE location_id=?1 AND trash_stamp=?2 AND undone_at IS NULL AND kind IN ('replace','delete','release')",
+            params![location_id, s],
+            |r| r.get(0),
+        )?,
+        None => c.query_row(
+            "SELECT COUNT(*) FROM changes WHERE location_id=?1 AND trash_stamp IS NOT NULL AND undone_at IS NULL AND kind IN ('replace','delete','release')",
+            params![location_id],
+            |r| r.get(0),
+        )?,
+    })
+}
+
+pub fn get_session(c: &Connection, id: i64) -> Result<Option<Session>> {
+    Ok(c.query_row(
+        "SELECT s.id, s.location_id, COALESCE(l.name, '?'), s.started_at, s.finished_at, s.status, s.copied, s.replaced, s.erased, s.released, s.waiting, s.failed, s.bytes
+         FROM sessions s LEFT JOIN locations l ON l.id = s.location_id WHERE s.id = ?1",
+        params![id],
+        |r| {
+            Ok(Session {
+                id: r.get(0)?, location_id: r.get(1)?, location_name: r.get(2)?, started_at: r.get(3)?, finished_at: r.get(4)?, status: r.get(5)?,
+                copied: r.get(6)?, replaced: r.get(7)?, erased: r.get(8)?, released: r.get(9)?, waiting: r.get(10)?, failed: r.get(11)?, bytes: r.get(12)?,
+            })
+        },
+    )
+    .optional()?)
 }
 
 const FILE_COLS: &str =
@@ -972,7 +1215,7 @@ pub fn drive_history(c: &Connection, location_id: &str, limit: i64) -> Result<Ve
     let mut st = c.prepare(
         "SELECT at, kind, text FROM (
             SELECT started_at AS at, 'scan' AS kind,
-                   (CASE WHEN deep = 1 THEN 'Deep scan' ELSE 'Quick scan' END) || ': ' || status || ', ' || files || ' files' || COALESCE(' (' || error || ')', '') AS text
+                   (CASE WHEN verified > 0 THEN 'Verify' WHEN deep = 1 THEN 'Deep scan' ELSE 'Scan' END) || ': ' || status || ', ' || files || ' files' || (CASE WHEN verified > 0 THEN ', ' || verified || ' read back, ' || mismatches || ' mismatches' ELSE '' END) || COALESCE(' (' || error || ')', '') AS text
               FROM scans WHERE location_id = ?1
             UNION ALL
             SELECT started_at, 'session',

@@ -88,6 +88,10 @@ pub fn is_running(app: &AppHandle, key: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn cancel_op(app: &AppHandle, key: &str) {
+    cancel(app, key)
+}
+
 pub fn cancel(app: &AppHandle, key: &str) {
     if let Some(state) = app.try_state::<AppState>() {
         if let Ok(ops) = state.ops.lock() {
@@ -128,6 +132,10 @@ pub fn current_plan(app: &AppHandle) -> Option<PlanSummary> {
 }
 
 pub fn start_scan(app: &AppHandle, loc: Location, deep: bool) -> Result<String, String> {
+    start_scan_mode(app, loc, scan::ScanMode::from_flags(deep, false))
+}
+
+pub fn start_scan_mode(app: &AppHandle, loc: Location, mode: scan::ScanMode) -> Result<String, String> {
     if !loc.online {
         return Err(format!("'{}' is offline. Plug it in and try again.", loc.name));
     }
@@ -142,7 +150,7 @@ pub fn start_scan(app: &AppHandle, loc: Location, deep: bool) -> Result<String, 
     let key2 = key.clone();
     std::thread::spawn(move || {
         let db = app2.state::<AppState>().db.clone();
-        scan::scan_location(&db, &app2, &key2, &loc, deep, cancel.clone());
+        scan::scan_location_mode(&db, &app2, &key2, &loc, mode, cancel.clone());
         unregister(&app2, &key2);
         rebuild_plan(&app2);
         if loc.kind == crate::roles::DEVICE && !cancel.load(Ordering::Relaxed) {
@@ -188,7 +196,11 @@ pub fn start_hash_candidates(app: &AppHandle) -> Result<String, String> {
 }
 
 /// Refresh a vault's record, rebuild the plan, then ask Windows to eject it.
-pub fn start_disconnect(app: &AppHandle, loc: Location) -> Result<String, String> {
+/// Safe disconnect: stop whatever the app itself still does on the drive,
+/// optionally refresh its record with a quick scan, then eject it. The
+/// eject is tried a few times: the scan's last file handle and the folder
+/// watcher take a moment to close.
+pub fn start_disconnect(app: &AppHandle, loc: Location, refresh: bool) -> Result<String, String> {
     if !loc.online {
         return Err(format!("'{}' is not connected.", loc.name));
     }
@@ -198,24 +210,43 @@ pub fn start_disconnect(app: &AppHandle, loc: Location) -> Result<String, String
     let key2 = key.clone();
     std::thread::spawn(move || {
         let db = app2.state::<AppState>().db.clone();
-        if !is_running(&app2, &format!("scan:{}", loc.id)) {
-            scan::scan_location(&db, &app2, &key2, &loc, false, cancel.clone());
+        // A scan still running on the drive holds a file open; stop it and
+        // wait until it has let go (a cancelled hash gives up within a chunk).
+        let scan_key = format!("scan:{}", loc.id);
+        if is_running(&app2, &scan_key) {
+            cancel_op(&app2, &scan_key);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while is_running(&app2, &scan_key) && !cancel.load(Ordering::Relaxed) && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
         }
-        rebuild_plan(&app2);
+        if refresh && !cancel.load(Ordering::Relaxed) {
+            scan::scan_location(&db, &app2, &key2, &loc, false, cancel.clone());
+            rebuild_plan(&app2);
+        }
         let mount = locations::disk_for(std::path::Path::new(&loc.root_path), &locations::list_disks())
             .map(|d| d.mount_point.clone())
             .unwrap_or_else(|| loc.root_path.clone());
+        let done = if refresh { "Record updated. " } else { "" };
         let (kind, message) = if cancel.load(Ordering::Relaxed) {
             ("eject_failed", "Disconnect cancelled".to_string())
         } else {
             // The folder watcher holds a handle on watched roles; Windows
             // refuses the eject while it is open.
             crate::watch::release(&loc.id);
-            match locations::eject(&mount) {
-                Ok(()) => ("ejected", format!("Record updated. {} can be unplugged.", loc.name)),
+            let mut result = locations::eject(&mount);
+            for _ in 0..2 {
+                if result.is_ok() || cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+                result = locations::eject(&mount);
+            }
+            match result {
+                Ok(()) => ("ejected", format!("{done}{} can be unplugged.", loc.name)),
                 Err(e) => {
                     crate::watch::rewatch(&loc.id);
-                    ("eject_failed", format!("Record updated, but Windows did not eject {mount}: {e}. Use 'Safely remove hardware' in the taskbar."))
+                    ("eject_failed", format!("{done}Windows did not eject {mount}: {e}. Close any Explorer window or program that has a file open on it, then use 'Safely remove hardware' in the taskbar."))
                 }
             }
         };
@@ -274,7 +305,16 @@ pub fn on_attached(app: &AppHandle, loc: &Location) -> Option<LayoutReport> {
         return report;
     }
     if let Some(deep) = crate::roles::auto_scan(&loc.kind) {
-        let _ = start_scan(app, loc.clone(), deep);
+        // A vault whose full verification is overdue gets it now, on the
+        // schedule from Settings, instead of the usual deep scan.
+        let verify = deep
+            && settings.as_ref().is_some_and(|s| s.verify_months > 0)
+            && app
+                .try_state::<AppState>()
+                .and_then(|s| s.db.conn().ok())
+                .map(|c| crate::health::verify_due(&crate::health::evidence_for(&c, &loc, settings.as_ref().map(|s| s.verify_months).unwrap_or(0))))
+                .unwrap_or(false);
+        let _ = start_scan_mode(app, loc.clone(), scan::ScanMode::from_flags(deep, verify));
     }
     report
 }

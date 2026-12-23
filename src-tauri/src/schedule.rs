@@ -62,6 +62,7 @@ pub fn settings(conn: &Connection) -> Result<Settings> {
         keep_awake: flag("keep_awake", true),
         theme: map.get("theme").cloned().filter(|t| matches!(t.as_str(), "system" | "dark" | "light")).unwrap_or_else(|| "system".to_string()),
         ui_scale: num(&map, "ui_scale", 100).clamp(90, 130) as u32,
+        verify_months: num(&map, "verify_months", 6).clamp(0, 36) as u32,
     })
 }
 
@@ -99,6 +100,7 @@ pub fn save_settings(conn: &Connection, s: &Settings) -> Result<()> {
     db::set_setting(conn, "keep_awake", if s.keep_awake { "1" } else { "0" })?;
     db::set_setting(conn, "theme", if matches!(s.theme.as_str(), "dark" | "light") { &s.theme } else { "system" })?;
     db::set_setting(conn, "ui_scale", &s.ui_scale.clamp(90, 130).to_string())?;
+    db::set_setting(conn, "verify_months", &s.verify_months.clamp(0, 36).to_string())?;
     Ok(())
 }
 

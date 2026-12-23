@@ -35,7 +35,7 @@ pub fn apply(db: &Db, app: &impl Sink, vault: &Location, cancel: Arc<AtomicBool>
     };
     let mut counts = Counts::default();
     let session = db.conn().and_then(|c| db::start_session(&c, &vault.id)).ok();
-    let result = apply_inner(db, app, vault, &cancel, &pause, opts, &mut prog, &mut counts);
+    let result = apply_inner(db, app, vault, session, &cancel, &pause, opts, &mut prog, &mut counts);
     prog.done = true;
     prog.current.clear();
     prog.status = match result {
@@ -113,6 +113,7 @@ fn apply_inner(
     db: &Db,
     app: &impl Sink,
     vault: &Location,
+    session: Option<i64>,
     cancel: &AtomicBool,
     pause: &AtomicBool,
     opts: &EngineOptions,
@@ -168,13 +169,15 @@ fn apply_inner(
                 move_to_trash(root, &a.target_rel, &stamp)?;
                 db::delete_file(&conn, &vault.id, &a.target_rel)?;
                 prog.deleted += 1;
-                if a.kind == "release" {
+                let note = if a.kind == "release" {
                     counts.released += 1;
-                    Ok(Some("staged copy released to the staging drive's trash folder"))
+                    "staged copy released to the staging drive's trash folder"
                 } else {
                     counts.erased += 1;
-                    Ok(Some("moved to the drive's trash folder"))
-                }
+                    "moved to the drive's trash folder"
+                };
+                db::insert_change(&conn, session, &vault.id, &a.kind, &a.target_rel, &a.source_location_id, &a.source_rel, a.size, &a.reason, Some(&stamp), Some(note))?;
+                Ok(Some(note))
             })(),
             "copy" | "replace" | "conflict" => match locs.iter().find(|l| l.id == a.source_location_id && l.online) {
                 None => Err(Waiting(a.source_name.clone().unwrap_or_else(|| "the source drive".into())).into()),
@@ -257,6 +260,8 @@ fn apply_inner(
                                 (false, true) => "copied; the old copy went to the drive's trash folder",
                                 (false, false) => "copied",
                             };
+                            let kind = if c.replaced { "replace" } else { "copy" };
+                            db::insert_change(&conn, session, &vault.id, kind, &a.target_rel, &o.tag.source_id, &a.source_rel, o.tag.size, &a.reason, if c.replaced { Some(&stamp) } else { None }, Some(note))?;
                             db::set_action_result(&conn, a.id, "done", Some(note))
                         })
                 }

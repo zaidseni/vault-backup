@@ -1,6 +1,7 @@
 import type { DriveHealth, Job, JobProgress, Location, OpState, PlanSummary, ScanProgress } from "./api";
+import type { PromptInput } from "./components/Prompts";
 
-export type Page = "dashboard" | "locations" | "pending" | "rules" | "library" | "sessions" | "settings" | "files" | "activity";
+export type Page = "dashboard" | "locations" | "pending" | "rules" | "library" | "sessions" | "changes" | "settings" | "activity";
 
 export interface Toast {
   id: number;
@@ -44,7 +45,15 @@ export interface Store {
   loading: boolean;
   refresh: () => Promise<void>;
   toast: (text: string, kind?: Toast["kind"]) => void;
+  /** Queue a question or notice in the prompt dialog. */
+  prompt: (p: PromptInput) => void;
   go: (page: Page) => void;
+}
+
+/** Safe disconnect, from any page: asks whether to refresh the record first. */
+export function askDisconnect(store: Store, l: Location) {
+  const scanning = !!store.scans[l.id] && !store.scans[l.id].done;
+  store.prompt({ kind: "disconnect", location: l, scanning });
 }
 
 export function locationById(store: Store, id: string): Location | undefined {

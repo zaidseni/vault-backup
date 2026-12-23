@@ -1,10 +1,11 @@
 import { useEffect, useState } from "react";
 import { confirm } from "@tauri-apps/plugin-dialog";
-import { api, errorText, type DiskInfo, type DriveEventRow, type DriveHealth, type Location, type LocationKind, type TrashBatch } from "../api";
+import { api, errorText, type DiskInfo, type DriveEventRow, type DriveHealth, type Location, type LocationKind, type Mismatch, type SmartReading, type TrashBatch } from "../api";
 import { formatBytes, formatCount, formatDate, timeAgo } from "../format";
-import type { Store } from "../store";
-import { DriveName, Empty, HealthLight, Help, KindBadge, LIGHT_LABEL, OnlineDot, PageHead, Progress, ROLE_LABEL, roleLabel, ScanBar, whereNow } from "../components/ui";
+import { askDisconnect, type Store } from "../store";
+import { DriveName, Empty, HealthLight, Help, KindBadge, LIGHT_LABEL, OnlineDot, PageHead, Progress, ROLE_LABEL, roleLabel, ScanBar, Sparkline, whereNow } from "../components/ui";
 import DriveTools from "../components/DriveTools";
+import Files from "./Files";
 
 const KIND_HELP: Record<LocationKind, string> = {
   vault: "Final storage: seven folders at its root, scanned on every connection, receives only approved changes.",
@@ -288,8 +289,12 @@ function DrivePanel({ l, store }: { l: Location; store: Store }) {
   const [kind, setKind] = useState<LocationKind>(l.kind);
   const [history, setHistory] = useState<DriveEventRow[] | null>(null);
   const [trash, setTrash] = useState<TrashBatch[] | null>(null);
-  const [tools, setTools] = useState(false);
+  const [copier, setCopier] = useState(false);
   const [reading, setReading] = useState(false);
+  const [trend, setTrend] = useState<SmartReading[] | null>(null);
+  const [mismatches, setMismatches] = useState<Mismatch[] | null>(null);
+  const [testing, setTesting] = useState(false);
+  const [testNote, setTestNote] = useState<string | null>(null);
   const live = store.scans[l.id];
   const running = !!live && !live.done;
   const health: DriveHealth | undefined = store.health[l.id];
@@ -315,7 +320,7 @@ function DrivePanel({ l, store }: { l: Location; store: Store }) {
     }
   };
 
-  const scan = (deep: boolean) => api.startScan(l.id, deep).catch((e) => store.toast(errorText(e), "error"));
+  const scan = (deep: boolean, verify = false) => api.startScan(l.id, deep, verify).catch((e) => store.toast(errorText(e), "error"));
   const cancel = () => api.cancelOp(`scan:${l.id}`).catch((e) => store.toast(errorText(e), "error"));
 
   const remove = async () => {
@@ -329,14 +334,7 @@ function DrivePanel({ l, store }: { l: Location; store: Store }) {
     }
   };
 
-  const disconnect = async () => {
-    try {
-      await api.prepareDisconnect(l.id);
-      store.toast(`Updating the record of ${l.name} before ejecting…`);
-    } catch (e) {
-      store.toast(errorText(e), "error");
-    }
-  };
+  const disconnect = () => askDisconnect(store, l);
 
   const checkFolders = async () => {
     try {
@@ -371,7 +369,9 @@ function DrivePanel({ l, store }: { l: Location; store: Store }) {
   };
   const purgeBatch = async (b: TrashBatch | null) => {
     const what = b ? `the batch of ${formatDate(stampToIso(b.stamp))} (${formatCount(b.files)} files, ${formatBytes(b.bytes)})` : `everything in the trash of ${l.name}`;
-    const ok = await confirm(`Delete ${what} for good? This cannot be undone.`, { title: "Empty trash", kind: "warning", okLabel: "Delete for good", cancelLabel: "Keep" });
+    const final = await api.changesInTrash(l.id, b?.stamp).catch(() => 0);
+    const finalNote = final > 0 ? `\n\nThis makes ${formatCount(final)} change${final === 1 ? "" : "s"} in the change log final: ${final === 1 ? "it" : "they"} can no longer be undone.` : "";
+    const ok = await confirm(`Delete ${what} for good? This cannot be undone.${finalNote}`, { title: "Empty trash", kind: "warning", okLabel: "Delete for good", cancelLabel: "Keep" });
     if (!ok) return;
     try {
       const r = await api.purgeTrash(l.id, b?.base, b?.stamp);
@@ -394,142 +394,230 @@ function DrivePanel({ l, store }: { l: Location; store: Store }) {
     setReading(true);
     await store.checkHealth(l.id, true, deviceType);
     setReading(false);
+    api.smartHistory(l.id).then(setTrend).catch(() => {});
   };
+  const selfTest = async (long: boolean) => {
+    setTesting(true);
+    setTestNote(null);
+    try {
+      setTestNote(await api.startSelfTest(l.id, long, health?.smart?.device_type ?? undefined));
+    } catch (e) {
+      setTestNote(errorText(e));
+    } finally {
+      setTesting(false);
+    }
+  };
+  // The SMART trend and the mismatch list follow the health reading.
+  useEffect(() => {
+    api.smartHistory(l.id).then(setTrend).catch(() => setTrend([]));
+    if ((health?.mismatches ?? 0) > 0) api.listMismatches(l.id).then(setMismatches).catch(() => setMismatches([]));
+    else setMismatches(null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [l.id, health?.checked_at, health?.mismatches]);
 
   const mount = mountOf(l);
   const smart = health?.smart;
   const lightKind = !l.online ? "grey" : health?.light ?? "basic";
+  const used = (l.total_bytes ?? 0) - (l.free_bytes ?? 0);
+  const ejectBlocked = !l.online || !!(store.applies[l.id] && !store.applies[l.id].done) || store.opStates.some((s) => s.key === `disconnect:${l.id}`);
+
+  // Band 2 loads its lists when it is open; band 3 is folded by default.
+  const [recordOpen, setRecordOpen] = useState(true);
+  const [toolsOpen, setToolsOpen] = useState(false);
+  useEffect(() => {
+    if (!recordOpen) return;
+    void loadHistory();
+    if (l.kind !== "device" && l.online) void loadTrash();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [recordOpen, l.online, store.plan?.done]);
 
   return (
-    <div>
-      <div className="panel-grid">
-        <div>
-          <h4>Identity</h4>
-          <div className="row" style={{ marginBottom: 8 }}>
-            <input className="inline" value={name} onChange={(e) => setName(e.target.value)} style={{ maxWidth: 220 }} />
-            <select className="inline" value={kind} onChange={(e) => setKind(e.target.value as LocationKind)}>
-              {ROLE_ORDER.map((k) => <option key={k} value={k}>{ROLE_LABEL[k]}</option>)}
-            </select>
-            {(name.trim() !== l.name || kind !== l.kind) && (
-              <>
-                <button className="btn btn-sm btn-primary" disabled={!name.trim()} onClick={saveEdit}>Save</button>
-                <button className="btn btn-sm btn-ghost" onClick={() => { setName(l.name); setKind(l.kind); }}>Cancel</button>
-              </>
-            )}
+    <div className="bands">
+      {/* ---- 1. State: what is true now, and the two things to do about it */}
+      <section className="band">
+        <div className="band-body">
+          <div className="state-grid">
+            <div>
+              <div className="row">
+                <HealthLight health={health} online={l.online} />
+                <b>{LIGHT_LABEL[lightKind]}</b>
+                {health && <span className="small muted">· checked {timeAgo(health.checked_at)}</span>}
+              </div>
+              {health && health.reasons.length > 0 && <ul className="reasons">{health.reasons.map((r) => <li key={r}>{r}</li>)}</ul>}
+              {health?.needs_check && mount && l.online && (
+                <div className="callout warn" style={{ marginTop: 8 }}>
+                  <b>Windows wants to check this disk</b> (it was unplugged without ejecting). Copies to it wait until that is done.
+                  <div style={{ marginTop: 6 }}><button className="btn btn-sm btn-primary" onClick={() => setToolsOpen(true)}>Scan and repair…</button></div>
+                </div>
+              )}
+              <dl className="kv" style={{ marginTop: 8 }}>
+                <dt>Now</dt><dd>{l.online ? <>Connected as {whereNow(l)}</> : <>Not connected · last seen {timeAgo(l.last_seen)}</>}</dd>
+                {l.total_bytes ? (
+                  <><dt>Space</dt><dd><div className="row" title={`${formatBytes(used)} used of ${formatBytes(l.total_bytes)}`}><Progress value={used} total={l.total_bytes} className="grow" /><span className="small muted nowrap">{formatBytes(l.free_bytes)} free of {formatBytes(l.total_bytes)}</span></div></dd></>
+                ) : null}
+                <dt>Last scan</dt><dd>{running ? <><ScanBar live={live} /><div className="small muted ellipsis">{live.current}</div></> : l.last_scan ? <>{timeAgo(l.last_scan)} · {formatCount(l.file_count)} files · {formatBytes(l.byte_count)}</> : <span className="warn">never scanned</span>}</dd>
+                {l.kind === "vault" && (
+                  <><dt>Verified</dt><dd>
+                    {health?.last_verify
+                      ? <span className={health.mismatches > 0 ? "danger" : ""}>{timeAgo(health.last_verify)} · {formatCount(health.verified_files)} files read back · {formatCount(health.mismatches)} mismatch{health.mismatches === 1 ? "" : "es"}</span>
+                      : <span className={health?.verify_due ? "warn" : "muted"}>never</span>}
+                    {health?.verify_due && !running && l.online && <> <button className="btn btn-sm" title="Read every file back and compare it with its checksum (slow; the surface test that catches silent corruption)" onClick={() => scan(true, true)}>Verify now</button></>}
+                    <Help>A verify reads every file on the drive and compares it with the checksum taken when it was recorded. SMART tests check the drive; this checks that the files are still what they were. Scheduled under Settings → Drives; a vault whose verify is overdue gets one when it is connected.</Help>
+                  </dd></>
+                )}
+                {health?.disk && <><dt>Windows says</dt><dd>{health.disk.windows_health || "—"}{health.disk.operational ? ` · ${health.disk.operational}` : ""} · {health.disk.bus}{health.disk.media && health.disk.media !== "Unspecified" ? ` ${health.disk.media}` : ""}</dd></>}
+              </dl>
+            </div>
+            <div>
+              <dl className="kv">
+                {trend && trend.length >= 2 && (
+                  <><dt>SMART trend</dt><dd>
+                    <div className="sparks">
+                      <Sparkline label="reallocated" values={trend.map((r) => r.reallocated)} />
+                      <Sparkline label="pending" values={trend.map((r) => r.pending)} />
+                      <Sparkline label="uncorrectable" values={trend.map((r) => r.uncorrectable)} />
+                      <Sparkline label="offline uncorr." values={trend.map((r) => r.offline_uncorrectable)} />
+                      <Sparkline label="timeouts" values={trend.map((r) => r.command_timeouts)} />
+                      <Sparkline label="°C" values={trend.map((r) => r.temperature_c)} />
+                    </div>
+                    <div className="small muted">{trend.length} reads since {formatDate(trend[0].at)}. A count that rises is the signal; a steady one is not.</div>
+                  </dd></>
+                )}
+                {smart ? (
+                  <>
+                    <dt>SMART</dt><dd>{smart.standby ? "disk asleep, not read" : smart.passed === null ? "no overall status" : smart.passed ? "passed" : <span className="danger">FAILING</span>}{smart.device_type ? <span className="muted small"> · via {smart.device_type}</span> : ""}</dd>
+                    {smart.temperature_c != null && <><dt>Temperature</dt><dd className={smart.temperature_c > 50 ? "warn" : ""}>{smart.temperature_c} °C{smart.temperature_c > 50 ? " · hot; give it air" : ""}</dd></>}
+                    {smart.power_on_hours != null && <><dt>Powered on</dt><dd>{formatCount(smart.power_on_hours)} h ({Math.round(smart.power_on_hours / 24)} days)</dd></>}
+                    {(smart.reallocated != null || smart.pending != null) && <><dt>Sectors</dt><dd>{smart.reallocated ?? 0} reallocated · {smart.pending ?? 0} pending · {smart.offline_uncorrectable ?? 0} offline uncorrectable</dd></>}
+                    {smart.uncorrectable != null && <><dt>Uncorrectable</dt><dd>{smart.uncorrectable}</dd></>}
+                    {smart.command_timeouts != null && <><dt>Timeouts</dt><dd>{smart.command_timeouts}</dd></>}
+                    {smart.wear_percent != null && <><dt>Wear</dt><dd>{smart.wear_percent}% of rated endurance used</dd></>}
+                    {smart.self_test && <><dt>Last self-test</dt><dd>{smart.self_test}</dd></>}
+                  </>
+                ) : (
+                  <><dt>SMART</dt><dd className="muted">{health?.smart_error ? <span className="warn">{health.smart_error}</span> : health && !health.smartctl_available ? "smartctl is not installed; only Windows' flag and the app's own evidence are used." : l.online ? "not read yet (Tools → Read SMART)" : "read when the drive is connected"}</dd></>
+                )}
+              </dl>
+            </div>
           </div>
-          <dl className="kv">
-            <dt>Folder</dt><dd className="mono">{l.root_path}</dd>
-            <dt>Label</dt><dd>{l.volume_label ? `“${l.volume_label}”` : <span className="muted">none</span>}</dd>
-            <dt>Volume serial</dt><dd className="mono">{l.volume_serial ?? <span className="muted">unknown</span>} <Help>Windows gives a volume a new serial at every format. Together with the marker file it tells this drive from any other on the same letter.</Help></dd>
-            <dt>Disk</dt><dd>{l.disk_model ?? <span className="muted">unknown</span>}{l.hardware_id && <span className="mono small muted"> · {l.hardware_id}</span>}</dd>
-            <dt>Marker</dt><dd>{l.has_marker ? "present at the root" : <span className="warn">none: tracked by path only</span>}</dd>
-            <dt>Status</dt><dd>{l.online ? "Connected" : `Not connected · last seen ${timeAgo(l.last_seen)}`}</dd>
-            <dt>Registered</dt><dd>{formatDate(l.created_at)}</dd>
-          </dl>
-          {running && (
-            <div style={{ marginTop: 8 }}>
-              <ScanBar live={live} />
-              <div className="small muted ellipsis">{live.current}</div>
+          {mismatches && mismatches.length > 0 && (
+            <div className="callout warn">
+              <b>{formatCount(mismatches.length)} file{mismatches.length === 1 ? "" : "s"} no longer match{mismatches.length === 1 ? "es" : ""} the checksum on record.</b> Size and date are unchanged, so the content changed underneath: silent corruption, or a write that did not land. Restore {mismatches.length === 1 ? "it" : "them"} from another copy (Find shows where each file sits), then scan again.
+              <ul className="role-history small" style={{ marginTop: 6 }}>
+                {mismatches.slice(0, 20).map((m) => <li key={m.rel_path} className="mono" title={`found ${formatDate(m.found_at)}`}>{m.rel_path}</li>)}
+                {mismatches.length > 20 && <li>and {formatCount(mismatches.length - 20)} more</li>}
+              </ul>
             </div>
           )}
-        </div>
-        <div>
-          <h4>Health</h4>
-          <div className="row">
-            <HealthLight health={health} online={l.online} />
-            <b>{LIGHT_LABEL[lightKind]}</b>
-            {health && <span className="small muted">· checked {timeAgo(health.checked_at)}</span>}
-          </div>
-          {health && health.reasons.length > 0 && <ul className="reasons">{health.reasons.map((r) => <li key={r}>{r}</li>)}</ul>}
-          {health?.needs_check && mount && l.online && (
-            <div className="row" style={{ marginTop: 6 }}>
-              <button className="btn btn-sm btn-primary" onClick={() => setTools(true)}>Check the drive now</button>
-              <span className="small muted">Drive tools → Scan and repair clears the flag; then Re-check.</span>
-            </div>
-          )}
-          <dl className="kv" style={{ marginTop: 8 }}>
-            {health?.disk && (
-              <>
-                <dt>Windows says</dt><dd>{health.disk.windows_health || "—"}{health.disk.operational ? ` · ${health.disk.operational}` : ""} · {health.disk.bus}{health.disk.media && health.disk.media !== "Unspecified" ? ` ${health.disk.media}` : ""}</dd>
-              </>
+          <div className="row" style={{ flexWrap: "wrap", marginTop: 4 }}>
+            {running ? (
+              <button className="btn btn-sm btn-danger" onClick={cancel}>Stop scan</button>
+            ) : (
+              <button className="btn btn-sm btn-primary" disabled={!l.online} title="Names, sizes and dates; only the changes after the first time" onClick={() => scan(false)}>Scan now</button>
             )}
-            {smart && (
-              <>
-                <dt>SMART</dt><dd>{smart.standby ? "disk asleep, not read" : smart.passed === null ? "no overall status" : smart.passed ? "passed" : <span className="danger">FAILING</span>}{smart.device_type ? <span className="muted small"> · via {smart.device_type}</span> : ""}</dd>
-                {smart.temperature_c != null && <><dt>Temperature</dt><dd>{smart.temperature_c} °C</dd></>}
-                {smart.power_on_hours != null && <><dt>Powered on</dt><dd>{formatCount(smart.power_on_hours)} h ({Math.round(smart.power_on_hours / 24)} days)</dd></>}
-                {(smart.reallocated != null || smart.pending != null) && <><dt>Sectors</dt><dd>{smart.reallocated ?? 0} reallocated · {smart.pending ?? 0} pending · {smart.offline_uncorrectable ?? 0} offline uncorrectable</dd></>}
-                {smart.uncorrectable != null && <><dt>Uncorrectable</dt><dd>{smart.uncorrectable}</dd></>}
-                {smart.command_timeouts != null && <><dt>Timeouts</dt><dd>{smart.command_timeouts}</dd></>}
-                {smart.wear_percent != null && <><dt>Wear</dt><dd>{smart.wear_percent}% of rated endurance used</dd></>}
-                {smart.self_test && <><dt>Last self-test</dt><dd>{smart.self_test}</dd></>}
-              </>
-            )}
-            {health?.smart_error && <><dt>SMART</dt><dd className="warn">{health.smart_error}</dd></>}
-            {health && !health.smartctl_available && <><dt>SMART</dt><dd className="muted">smartctl is not installed; only Windows' flag and the app's own evidence are used.</dd></>}
-          </dl>
-          <div className="row" style={{ marginTop: 10, flexWrap: "wrap" }}>
-            <button className="btn btn-sm" disabled={reading} onClick={() => void store.checkHealth(l.id, false)}>Re-check</button>
-            {health?.smartctl_available && l.online && (
-              <button className="btn btn-sm" disabled={reading} title="Runs smartctl as administrator (one prompt)" onClick={() => readSmart()}>{reading ? "Reading…" : smart ? "Read SMART again" : "Read SMART (admin)"}</button>
-            )}
-            {health?.smartctl_available && l.online && health.smart_error && (
-              <button className="btn btn-sm btn-ghost" disabled={reading} title="Some USB enclosures need the SAT pass-through named explicitly" onClick={() => readSmart("sat")}>Retry as SATA bridge</button>
+            {(l.kind === "vault" || l.kind === "staging") && (
+              <button className="btn btn-sm" disabled={ejectBlocked} title="Stop the app's work on it and eject it, with or without refreshing its record" onClick={disconnect}>Safe disconnect</button>
             )}
           </div>
         </div>
-      </div>
+      </section>
 
-      <div className="panel-actions">
-        {running ? (
-          <button className="btn btn-sm btn-danger" onClick={cancel}>Stop scan</button>
-        ) : (
-          <>
-            <button className="btn btn-sm" disabled={!l.online} title="Record every file's name, size and date" onClick={() => scan(false)}>Quick scan</button>
-            <button className="btn btn-sm" disabled={!l.online} title="Also checksum every file (slow; needed for duplicates and integrity)" onClick={() => scan(true)}>Deep scan</button>
-          </>
-        )}
-        {(l.kind === "vault" || l.kind === "staging") && !running && (
-          <button className="btn btn-sm" disabled={!l.online || !!store.scans[l.id] || !!(store.applies[l.id] && !store.applies[l.id].done)} title="Refresh its record, then eject it" onClick={disconnect}>Safe disconnect</button>
-        )}
-        <button className="btn btn-sm btn-ghost" disabled={!l.online} title="Create any missing standard folder; move strays into Unprocessed" onClick={checkFolders}>Check folders</button>
-        {l.kind !== "device" && (
-          <button className="btn btn-sm btn-ghost" disabled={!l.online} title="Erased and released files wait here until you restore or delete them" onClick={() => (trash ? setTrash(null) : loadTrash())}>{trash ? "Hide trash" : "Trash"}</button>
-        )}
-        <button className="btn btn-sm btn-ghost" onClick={() => (history ? setHistory(null) : loadHistory())}>{history ? "Hide history" : "History"}</button>
-        {mount && l.online && <button className="btn btn-sm btn-ghost" title="Rename, check, convert or format (administrator)" onClick={() => setTools((v) => !v)}>{tools ? "Hide tools" : "Drive tools"}</button>}
-        <span className="grow" />
-        <button className="btn btn-sm btn-ghost danger" onClick={remove}>Remove</button>
-      </div>
-
-      {trash && (
-        <div className="subpanel">
-          <div className="row-between">
-            <b className="small">Trash on this drive</b>
-            {trash.length > 0 && <button className="btn btn-sm btn-ghost danger" onClick={() => purgeBatch(null)}>Empty trash</button>}
-          </div>
-          {trash.length === 0 && <div className="small muted">Empty.</div>}
-          {trash.map((b) => (
-            <div key={`${b.base}/${b.stamp}`} className="row-between small">
-              <span>{formatDate(stampToIso(b.stamp))}{b.base ? ` · in ${b.base}` : ""} · {formatCount(b.files)} files · {formatBytes(b.bytes)}</span>
-              <span className="row">
-                <button className="btn btn-sm" onClick={() => restoreBatch(b)}>Restore</button>
-                <button className="btn btn-sm btn-ghost danger" onClick={() => purgeBatch(b)}>Delete for good</button>
-              </span>
+      {/* ---- 2. Record: what the app holds about this drive */}
+      <section className={`band ${recordOpen ? "open" : ""}`}>
+        <button className="band-head" onClick={() => setRecordOpen((v) => !v)} aria-expanded={recordOpen}>
+          <span className={`chev ${recordOpen ? "open" : ""}`}>▶</span>
+          <b>Record</b>
+          <span className="muted small">{formatCount(l.file_count)} files · {formatBytes(l.byte_count)} · registered {formatDate(l.created_at)}</span>
+        </button>
+        {recordOpen && (
+          <div className="band-body">
+            <dl className="kv">
+              <dt>Folder</dt><dd className="mono">{l.root_path}</dd>
+              <dt>Label</dt><dd>{l.volume_label ? `“${l.volume_label}”` : <span className="muted">none</span>}</dd>
+              <dt>Volume serial</dt><dd className="mono">{l.volume_serial ?? <span className="muted">unknown</span>} <Help>Windows gives a volume a new serial at every format. Together with the marker file it tells this drive from any other on the same letter.</Help></dd>
+              <dt>Disk</dt><dd>{l.disk_model ?? <span className="muted">unknown</span>}{l.hardware_id && <span className="mono small muted"> · {l.hardware_id}</span>}</dd>
+              <dt>Marker</dt><dd>{l.has_marker ? "present at the root" : <span className="warn">none: tracked by path only</span>}</dd>
+            </dl>
+            {l.kind !== "device" && (
+              <div className="subpanel">
+                <div className="row-between">
+                  <b className="small">Trash on this drive <Help>Every file the app replaced or erased here waits in the drive's trash folder until you restore it or delete it for good. This is what makes a change undoable.</Help></b>
+                  {trash && trash.length > 0 && <button className="btn btn-sm btn-ghost danger" onClick={() => purgeBatch(null)}>Empty trash</button>}
+                </div>
+                {!l.online && <div className="small muted">Shown when the drive is connected.</div>}
+                {l.online && trash && trash.length === 0 && <div className="small muted">Empty.</div>}
+                {l.online && trash?.map((b) => (
+                  <div key={`${b.base}/${b.stamp}`} className="row-between small">
+                    <span>{formatDate(stampToIso(b.stamp))}{b.base ? ` · in ${b.base}` : ""} · {formatCount(b.files)} files · {formatBytes(b.bytes)}</span>
+                    <span className="row">
+                      <button className="btn btn-sm" onClick={() => restoreBatch(b)}>Restore</button>
+                      <button className="btn btn-sm btn-ghost danger" onClick={() => purgeBatch(b)}>Delete for good</button>
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+            <div className="subpanel">
+              <b className="small">History on this drive</b>
+              <ul className="role-history small muted">
+                <li>Registered as {roleLabel(l.kind).toLowerCase()} on {formatDate(l.created_at)}.</li>
+                {history?.map((h, i) => <li key={i} title={h.kind}><span className="mono">{formatDate(h.at)}</span> · {h.text}</li>)}
+                {history === null && <li>Loading…</li>}
+              </ul>
             </div>
-          ))}
-        </div>
-      )}
-      {history && (
-        <div className="subpanel">
-          <b className="small">History</b>
-          <ul className="role-history small muted">
-            <li>Registered as {roleLabel(l.kind).toLowerCase()} on {formatDate(l.created_at)}.</li>
-            {history.map((h, i) => <li key={i} title={h.kind}><span className="mono">{formatDate(h.at)}</span> · {h.text}</li>)}
-          </ul>
-        </div>
-      )}
-      {tools && mount && <DriveTools store={store} mount={mount} />}
+          </div>
+        )}
+      </section>
+
+      {/* ---- 3. Tools: everything else, folded */}
+      <section className={`band ${toolsOpen ? "open" : ""}`}>
+        <button className="band-head" onClick={() => setToolsOpen((v) => !v)} aria-expanded={toolsOpen}>
+          <span className={`chev ${toolsOpen ? "open" : ""}`}>▶</span>
+          <b>Tools</b>
+          <span className="muted small">health checks, deep scan, folders, copier, disk tools, rename, role, remove</span>
+        </button>
+        {toolsOpen && (
+          <div className="band-body">
+            <div className="row" style={{ flexWrap: "wrap" }}>
+              <button className="btn btn-sm" disabled={reading} onClick={() => void store.checkHealth(l.id, false)}>Re-check health</button>
+              {health?.smartctl_available && l.online && (
+                <button className="btn btn-sm" disabled={reading} title="Runs smartctl as administrator (one prompt)" onClick={() => readSmart()}>{reading ? "Reading…" : smart ? "Read SMART again" : "Read SMART (admin)"}</button>
+              )}
+              {health?.smartctl_available && l.online && health.smart_error && (
+                <button className="btn btn-sm btn-ghost" disabled={reading} title="Some USB enclosures need the SAT pass-through named explicitly" onClick={() => readSmart("sat")}>Retry as SATA bridge</button>
+              )}
+              <button className="btn btn-sm" disabled={!l.online || running} title="Checksums every file that has none yet; needed for duplicates" onClick={() => scan(true)}>Deep scan</button>
+              {l.kind === "vault" && <button className="btn btn-sm" disabled={!l.online || running} title="Reads every file back and compares it with its checksum: slow, catches silent corruption" onClick={() => scan(true, true)}>Verify now</button>}
+              {health?.smartctl_available && l.online && health.disk && (
+                <>
+                  <button className="btn btn-sm" disabled={testing} title="The drive's own full-surface read, hours long, done by the drive itself while you keep working (administrator prompt). Useful before trusting a drive, and after any amber." onClick={() => selfTest(true)}>{testing ? "Starting…" : "Extended self-test"}</button>
+                  <button className="btn btn-sm btn-ghost" disabled={testing} title="A couple of minutes; checks the electronics and a sample of the surface" onClick={() => selfTest(false)}>Short self-test</button>
+                </>
+              )}
+              <button className="btn btn-sm btn-ghost" disabled={!l.online} title="Create any missing standard folder; move strays into Unprocessed" onClick={checkFolders}>Check folders</button>
+              {l.online && <button className="btn btn-sm btn-ghost" title="Copy or move files to or from this drive, by hand" onClick={() => setCopier(true)}>Copy files…</button>}
+            </div>
+            {testNote && <div className="callout small">{testNote}</div>}
+            <div className="row" style={{ marginTop: 10 }}>
+              <span className="small muted">Nickname and role</span>
+              <input className="inline" value={name} onChange={(e) => setName(e.target.value)} style={{ maxWidth: 220 }} />
+              <select className="inline" value={kind} onChange={(e) => setKind(e.target.value as LocationKind)}>
+                {ROLE_ORDER.map((k) => <option key={k} value={k}>{ROLE_LABEL[k]}</option>)}
+              </select>
+              {(name.trim() !== l.name || kind !== l.kind) && (
+                <>
+                  <button className="btn btn-sm btn-primary" disabled={!name.trim()} onClick={saveEdit}>Save</button>
+                  <button className="btn btn-sm btn-ghost" onClick={() => { setName(l.name); setKind(l.kind); }}>Cancel</button>
+                </>
+              )}
+              <span className="grow" />
+              <button className="btn btn-sm btn-ghost danger" title="Forget this drive; no file on it is touched" onClick={remove}>Remove</button>
+            </div>
+            {mount && l.online && <DriveTools store={store} mount={mount} />}
+          </div>
+        )}
+      </section>
+      {copier && <Files store={store} sources={[l.root_path]} onClose={() => setCopier(false)} />}
     </div>
   );
 }

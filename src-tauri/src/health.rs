@@ -203,6 +203,53 @@ pub fn run_smartctl(number: i64, device_type: Option<&str>) -> Result<String> {
     Ok(text)
 }
 
+/// Start the drive's own self-test (`long` reads the whole surface, hours;
+/// otherwise the short one, minutes). Returns smartctl's text, which names
+/// the duration the drive expects. Needs administrator rights.
+pub fn run_self_test(number: i64, device_type: Option<&str>, long: bool) -> Result<String> {
+    let Some(exe) = smartctl_path() else {
+        bail!("smartctl is not installed");
+    };
+    let mut cmd = Command::new(&exe);
+    cmd.arg("-t").arg(if long { "long" } else { "short" });
+    if let Some(t) = device_type {
+        cmd.arg("-d").arg(t);
+    }
+    cmd.arg(format!("/dev/pd{number}"));
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd.output().map_err(|e| anyhow!("could not start smartctl: {e}"))?;
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let code = out.status.code().unwrap_or(0);
+    if code & 0b11 != 0 {
+        bail!("smartctl could not reach the drive (code {code}): {}", text.lines().last().unwrap_or("").trim());
+    }
+    Ok(self_test_summary(&text, long))
+}
+
+/// "Extended self-test started; the drive expects about 2 h 15 min." from smartctl's chatter.
+pub fn self_test_summary(text: &str, long: bool) -> String {
+    let lower = text.to_lowercase();
+    if lower.contains("aborted") || lower.contains("not supported") || lower.contains("unavailable") {
+        let line = text.lines().find(|l| { let l = l.to_lowercase(); l.contains("aborted") || l.contains("not supported") || l.contains("unavailable") }).unwrap_or("").trim();
+        return format!("The drive did not start the test: {line}");
+    }
+    let minutes: Option<i64> = text
+        .lines()
+        .find(|l| l.to_lowercase().contains("please wait"))
+        .and_then(|l| l.split_whitespace().filter_map(|w| w.parse::<i64>().ok()).next());
+    let kind = if long { "Extended" } else { "Short" };
+    match minutes {
+        Some(m) if m >= 60 => format!("{kind} self-test started. The drive expects about {} h {} min; it keeps working while you use it, and Read SMART shows the result when it is done.", m / 60, m % 60),
+        Some(m) => format!("{kind} self-test started. The drive expects about {m} min; Read SMART shows the result when it is done."),
+        None => format!("{kind} self-test started. Read SMART later for the result."),
+    }
+}
+
 /// Pick what matters out of smartctl's JSON.
 pub fn parse_smart(json: &str) -> Result<SmartInfo> {
     let v: serde_json::Value = serde_json::from_str(json)?;
@@ -355,6 +402,64 @@ pub struct Evidence {
     pub last_scan_status: Option<String>,
     pub last_scan_error: Option<String>,
     pub recent_failed: i64,
+    /// Drive care: the last verify, unresolved mismatches, and what the
+    /// drive is, for the shelf-time and free-space advice.
+    pub last_verify: Option<String>,
+    pub verified_files: i64,
+    pub mismatches: i64,
+    /// Months after which a vault should be verified again (0: never nag).
+    pub verify_months: u32,
+    pub kind: String,
+    pub created_at: Option<String>,
+    pub last_seen: Option<String>,
+    pub media: Option<String>,
+    pub free_fraction: Option<f64>,
+}
+
+/// Days from an RFC 3339 / "YYYY-MM-DD…" stamp to now; None when unreadable.
+fn days_since(stamp: &str) -> Option<i64> {
+    let date = chrono::NaiveDate::parse_from_str(stamp.get(0..10)?, "%Y-%m-%d").ok()?;
+    Some((chrono::Local::now().date_naive() - date).num_days())
+}
+
+/// Shelf time before an unplugged drive deserves a reminder: an SSD's
+/// unpowered retention is rated in months, a hard drive's in years.
+pub fn shelf_limit_days(media: Option<&str>) -> i64 {
+    let m = media.unwrap_or("").to_ascii_uppercase();
+    if m.contains("SSD") || m.contains("NVME") { 60 } else { 180 }
+}
+
+/// Evidence for a location, including what drive care needs.
+pub fn evidence_for(conn: &rusqlite::Connection, loc: &crate::models::Location, verify_months: u32) -> Evidence {
+    let mut ev = evidence(conn, &loc.id);
+    if let Ok(Some((at, files, _))) = crate::db::last_verify(conn, &loc.id) {
+        ev.last_verify = Some(at);
+        ev.verified_files = files;
+    }
+    ev.mismatches = crate::db::count_mismatches(conn, &loc.id).unwrap_or(0);
+    ev.verify_months = verify_months;
+    ev.kind = loc.kind.clone();
+    ev.created_at = Some(loc.created_at.clone());
+    ev.last_seen = loc.last_seen.clone();
+    ev.media = loc.disk_media.clone();
+    ev.free_fraction = match (loc.free_bytes, loc.total_bytes) {
+        (Some(f), Some(t)) if t > 0 => Some(f as f64 / t as f64),
+        _ => None,
+    };
+    ev
+}
+
+/// Whether a vault's full verification is overdue: never done and
+/// registered longer ago than the interval, or done longer ago than that.
+pub fn verify_due(ev: &Evidence) -> bool {
+    if ev.verify_months == 0 || ev.kind != crate::roles::VAULT {
+        return false;
+    }
+    let limit = ev.verify_months as i64 * 30;
+    match ev.last_verify.as_deref().or(ev.created_at.as_deref()).and_then(days_since) {
+        Some(d) => d > limit,
+        None => false,
+    }
 }
 
 pub fn evidence(conn: &rusqlite::Connection, location_id: &str) -> Evidence {
@@ -375,7 +480,7 @@ pub fn evidence(conn: &rusqlite::Connection, location_id: &str) -> Evidence {
             |r| r.get(0),
         )
         .unwrap_or(0);
-    Evidence { last_scan_status: scan.as_ref().map(|s| s.0.clone()), last_scan_error: scan.and_then(|s| s.1), recent_failed }
+    Evidence { last_scan_status: scan.as_ref().map(|s| s.0.clone()), last_scan_error: scan.and_then(|s| s.1), recent_failed, ..Default::default() }
 }
 
 /// Combine Windows' flag, SMART (when read) and the app's own evidence into
@@ -384,10 +489,47 @@ pub fn evidence(conn: &rusqlite::Connection, location_id: &str) -> Evidence {
 pub fn assess(online: bool, disk: Option<&PhysicalDisk>, smart: Option<&SmartInfo>, ev: &Evidence, needs_check: bool) -> (String, Vec<String>) {
     let mut reasons = Vec::new();
     if !online {
+        // Unplugged: only the shelf-time advice, the light stays grey.
+        if let Some(days) = ev.last_seen.as_deref().and_then(days_since) {
+            let limit = shelf_limit_days(ev.media.as_deref());
+            if days > limit {
+                reasons.push(format!(
+                    "Not connected for {days} days. {} Plug it in now and then and let it verify.",
+                    if limit == 60 { "An unpowered SSD keeps its data for months, not years." } else { "A hard drive on the shelf is not checked for errors." }
+                ));
+            }
+        }
+        if ev.mismatches > 0 {
+            reasons.push(format!("{} files did not match their checksum at the last verify", ev.mismatches));
+        }
         return ("grey".into(), reasons);
     }
     let mut red = false;
     let mut amber = false;
+    if ev.mismatches > 0 {
+        red = true;
+        reasons.push(format!(
+            "{} file{} no longer match{} the checksum on record (silent corruption, or a write that failed). Restore {} from another copy.",
+            ev.mismatches,
+            if ev.mismatches == 1 { "" } else { "s" },
+            if ev.mismatches == 1 { "es" } else { "" },
+            if ev.mismatches == 1 { "it" } else { "them" }
+        ));
+    }
+    if verify_due(ev) {
+        amber = true;
+        reasons.push(match ev.last_verify.as_deref().and_then(days_since) {
+            Some(d) => format!("Last verified {d} days ago; a full read every {} months catches silent corruption early (Tools → Verify now).", ev.verify_months),
+            None => format!("Never verified: a full read of every file every {} months catches silent corruption early (Tools → Verify now).", ev.verify_months),
+        });
+    }
+    if let Some(free) = ev.free_fraction {
+        let ssd = ev.media.as_deref().map(|m| { let m = m.to_ascii_uppercase(); m.contains("SSD") || m.contains("NVME") }).unwrap_or(false);
+        if ssd && free < 0.20 && ev.kind == crate::roles::VAULT {
+            amber = true;
+            reasons.push(format!("{:.0}% free: an SSD wants about 20% free to spread its wear.", free * 100.0));
+        }
+    }
     if needs_check {
         amber = true;
         reasons.push("Windows flagged the file system for a check (the drive was unplugged without a safe eject). Copies to it wait until it has been checked.".into());
@@ -412,7 +554,7 @@ pub fn assess(online: bool, disk: Option<&PhysicalDisk>, smart: Option<&SmartInf
         if s.pending.unwrap_or(0) > 0 { red = true; reasons.push(format!("{} sectors waiting to be reallocated", s.pending.unwrap_or(0))); }
         if s.offline_uncorrectable.unwrap_or(0) > 0 { red = true; reasons.push(format!("{} offline uncorrectable sectors", s.offline_uncorrectable.unwrap_or(0))); }
         if s.reallocated.unwrap_or(0) > 0 { amber = true; reasons.push(format!("{} reallocated sectors", s.reallocated.unwrap_or(0))); }
-        if s.temperature_c.unwrap_or(0) >= 50 { amber = true; reasons.push(format!("{} °C", s.temperature_c.unwrap_or(0))); }
+        if s.temperature_c.unwrap_or(0) >= 50 { amber = true; reasons.push(format!("{} °C: give it air, do not stack drives", s.temperature_c.unwrap_or(0))); }
         if s.wear_percent.unwrap_or(0) >= 80 { amber = true; reasons.push(format!("{}% of rated endurance used", s.wear_percent.unwrap_or(0))); }
         if s.command_timeouts.unwrap_or(0) > 0 { amber = true; reasons.push(format!("{} command timeouts (cable or bridge)", s.command_timeouts.unwrap_or(0))); }
     }
@@ -432,6 +574,8 @@ pub fn assess(online: bool, disk: Option<&PhysicalDisk>, smart: Option<&SmartInf
 
 pub fn build(online: bool, disk: Option<&PhysicalDisk>, smart: Option<SmartInfo>, smart_error: Option<String>, ev: Evidence, needs_check: bool) -> DriveHealth {
     let (light, reasons) = assess(online, disk, smart.as_ref(), &ev, needs_check);
+    let verify_due = verify_due(&ev);
+    let shelf_days = if online { None } else { ev.last_seen.as_deref().and_then(days_since) };
     DriveHealth {
         needs_check,
         light,
@@ -443,6 +587,11 @@ pub fn build(online: bool, disk: Option<&PhysicalDisk>, smart: Option<SmartInfo>
         smartctl_available: smartctl_path().is_some(),
         last_scan_status: ev.last_scan_status,
         recent_failed: ev.recent_failed,
+        last_verify: ev.last_verify,
+        verified_files: ev.verified_files,
+        mismatches: ev.mismatches,
+        verify_due,
+        shelf_days,
     }
 }
 
@@ -494,7 +643,7 @@ mod tests {
 
     #[test]
     fn own_evidence_turns_amber() {
-        let ev = Evidence { last_scan_status: Some("failed".into()), last_scan_error: Some("disk I/O".into()), recent_failed: 0 };
+        let ev = Evidence { last_scan_status: Some("failed".into()), last_scan_error: Some("disk I/O".into()), ..Default::default() };
         let (light, reasons) = assess(true, Some(&disk("Healthy")), None, &ev, false);
         assert_eq!(light, "amber");
         assert!(reasons[0].contains("disk I/O"));
@@ -510,6 +659,40 @@ mod tests {
         assert_eq!(s.pending, Some(2));
         assert_eq!(s.reallocated, Some(0));
         assert_eq!(s.device_type.as_deref(), Some("sat"));
+    }
+
+    #[test]
+    fn drive_care_reasons() {
+        // A vault never verified, registered a year ago: amber with the nudge.
+        let ev = Evidence { kind: "vault".into(), verify_months: 6, created_at: Some("2024-01-01T00:00:00Z".into()), ..Default::default() };
+        let (light, reasons) = assess(true, Some(&disk("Healthy")), None, &ev, false);
+        assert_eq!(light, "amber");
+        assert!(reasons[0].contains("Never verified"));
+        // The same vault with the nag switched off: basic.
+        let quiet = Evidence { verify_months: 0, ..ev.clone() };
+        assert_eq!(assess(true, Some(&disk("Healthy")), None, &quiet, false).0, "basic");
+        // Mismatches are red whatever else is true.
+        let bad = Evidence { mismatches: 3, ..Default::default() };
+        let (light, reasons) = assess(true, None, None, &bad, false);
+        assert_eq!(light, "red");
+        assert!(reasons[0].contains("3 files no longer match"));
+        // Unplugged for long: grey, but with the shelf-time reason, sooner for an SSD.
+        let old = Evidence { last_seen: Some("2020-06-01T00:00:00Z".into()), media: Some("SSD".into()), ..Default::default() };
+        let (light, reasons) = assess(false, None, None, &old, false);
+        assert_eq!(light, "grey");
+        assert!(reasons[0].contains("SSD keeps its data for months"));
+        assert_eq!(shelf_limit_days(Some("HDD")), 180);
+        assert_eq!(shelf_limit_days(Some("NVMe")), 60);
+    }
+
+    #[test]
+    fn self_test_messages() {
+        let m = self_test_summary("Sending command: \"Execute SMART Extended self-test routine immediately in off-line mode\".\nDrive command successful.\nTesting has begun.\nPlease wait 135 minutes for test to complete.\n", true);
+        assert!(m.contains("2 h 15 min"), "{m}");
+        let m = self_test_summary("Short self-test\nPlease wait 2 minutes for test to complete.", false);
+        assert!(m.starts_with("Short self-test started. The drive expects about 2 min"), "{m}");
+        let m = self_test_summary("Self-test routine not supported by this device", true);
+        assert!(m.contains("did not start"), "{m}");
     }
 
     #[test]

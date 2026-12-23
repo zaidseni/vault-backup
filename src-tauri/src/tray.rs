@@ -16,8 +16,9 @@ static QUITTING: AtomicBool = AtomicBool::new(false);
 pub fn setup(app: &AppHandle) -> tauri::Result<()> {
     let open = MenuItem::with_id(app, "open", "Open Vault Backup", true, None::<&str>)?;
     let pending = MenuItem::with_id(app, "pending", "Back up", true, None::<&str>)?;
+    let running = MenuItem::with_id(app, "activity", "What's running", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open, &pending, &quit])?;
+    let menu = Menu::with_items(app, &[&open, &pending, &running, &quit])?;
     let mut builder = TrayIconBuilder::with_id("main")
         .menu(&menu)
         .show_menu_on_left_click(false)
@@ -27,6 +28,10 @@ pub fn setup(app: &AppHandle) -> tauri::Result<()> {
             "pending" => {
                 show_main(app);
                 let _ = app.emit("navigate", "pending");
+            }
+            "activity" => {
+                show_main(app);
+                let _ = app.emit("navigate", "activity");
             }
             "quit" => {
                 QUITTING.store(true, Ordering::Relaxed);

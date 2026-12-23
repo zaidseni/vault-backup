@@ -187,6 +187,7 @@ impl Excluder {
     }
 }
 
+#[derive(Debug, Clone)]
 pub struct Walked {
     pub rel: String,
     pub size: i64,
@@ -263,12 +264,20 @@ where
     Ok(skipped)
 }
 
+#[cfg(test)]
 pub fn hash_file(path: &Path) -> Result<String> {
+    hash_file_cancellable(path, &AtomicBool::new(false))
+}
+
+/// `hash_file` that gives up between chunks of a large file when `cancel`
+/// is raised, so a stopped scan lets go of the drive within a second
+/// instead of after the whole film.
+pub fn hash_file_cancellable(path: &Path, cancel: &AtomicBool) -> Result<String> {
     let mut file = File::open(path)?;
     let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-    // Big files: memory-mapped and hashed on every core.
+    // Big files: 8 MB chunks hashed on every core, a cancel check between them.
     if len >= 8 << 20 {
-        return crate::engine::hash_path(path);
+        return crate::engine::hash_path_cancellable(path, cancel, &AtomicBool::new(false));
     }
     let mut hasher = blake3::Hasher::new();
     // A buffer the size of the file (at most 1 MB): a fresh megabyte per
@@ -284,14 +293,52 @@ pub fn hash_file(path: &Path) -> Result<String> {
     Ok(hasher.finalize().to_hex().to_string())
 }
 
+/// How much of a drive a scan reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanMode {
+    /// Names, sizes and dates; only what changed since the last scan.
+    Quick,
+    /// Quick, plus a checksum for every file that has none or changed.
+    Deep,
+    /// Deep, plus every unchanged file read back and compared with its
+    /// stored checksum: the surface test that finds silent corruption.
+    Verify,
+}
+
+impl ScanMode {
+    pub fn from_flags(deep: bool, verify: bool) -> Self {
+        if verify { ScanMode::Verify } else if deep { ScanMode::Deep } else { ScanMode::Quick }
+    }
+    fn deep(self) -> bool {
+        self != ScanMode::Quick
+    }
+}
+
+/// Threads that hash at once, by what the drive is: a spinning disk is
+/// slowed by seeks between parallel reads, flash answers many at once.
+fn hash_threads_for(loc: &Location) -> usize {
+    let media = loc.disk_media.as_deref().unwrap_or("").to_ascii_uppercase();
+    if media.contains("HDD") {
+        2
+    } else if media.contains("SSD") || media.contains("NVME") {
+        6
+    } else {
+        HASH_THREADS
+    }
+}
+
 /// Catalog everything under a location. A deep scan also hashes each file
 /// (reusing a stored hash when size and mtime are unchanged).
-pub fn scan_location(
+pub fn scan_location(db: &Db, app: &impl Sink, op_id: &str, loc: &Location, deep: bool, cancel: Arc<AtomicBool>) {
+    scan_location_mode(db, app, op_id, loc, ScanMode::from_flags(deep, false), cancel)
+}
+
+pub fn scan_location_mode(
     db: &Db,
     app: &impl Sink,
     op_id: &str,
     loc: &Location,
-    deep: bool,
+    mode: ScanMode,
     cancel: Arc<AtomicBool>,
 ) {
     let mut prog = ScanProgress {
@@ -299,7 +346,7 @@ pub fn scan_location(
         location_id: loc.id.clone(),
         ..Default::default()
     };
-    let result = wait_for_slot(app, &mut prog, &cancel).and_then(|_guard| scan_inner(db, app, loc, deep, &cancel, &mut prog));
+    let result = wait_for_slot(app, &mut prog, &cancel).and_then(|_guard| scan_inner(db, app, loc, mode, &cancel, &mut prog));
     prog.done = true;
     prog.current.clear();
     if let Err(e) = result {
@@ -316,10 +363,12 @@ fn scan_inner(
     db: &Db,
     app: &impl Sink,
     loc: &Location,
-    deep: bool,
+    mode: ScanMode,
     cancel: &AtomicBool,
     prog: &mut ScanProgress,
 ) -> Result<()> {
+    let deep = mode.deep();
+    let verify = mode == ScanMode::Verify;
     let conn = db.conn()?;
     let root = Path::new(&loc.root_path);
     let started = db::now();
@@ -342,6 +391,7 @@ fn scan_inner(
     let mut seen: HashSet<String> = HashSet::with_capacity(index.len());
     let mut changed: Vec<Walked> = Vec::new(); // new, or a different size/date
     let mut unhashed: Vec<Walked> = Vec::new(); // unchanged, deep scan, no checksum yet
+    let mut to_verify: Vec<(Walked, String)> = Vec::new(); // unchanged and hashed: read back on a verify
     let mut last_emit = Instant::now();
     let walk = walk_files(root, &ex, cancel, |w| {
         prog.files += 1;
@@ -351,6 +401,10 @@ fn scan_inner(
             Some(f) if f.size == w.size && f.mtime == w.mtime => {
                 if deep && !f.hashed {
                     unhashed.push(w);
+                } else if verify {
+                    if let Some(h) = &f.hash {
+                        to_verify.push((w, h.clone()));
+                    }
                 }
             }
             _ => changed.push(w),
@@ -372,6 +426,8 @@ fn scan_inner(
         for (i, w) in changed.iter().enumerate() {
             let h = changed_hashes.get(i).and_then(|h| h.as_deref());
             db::upsert_file(&conn, &loc.id, &w.rel, w.size, w.mtime, h, &seen_stamp)?;
+            // A rewritten file is whatever it is now, no longer a mismatch.
+            db::clear_mismatch(&conn, &loc.id, &w.rel)?;
             n += 1;
             if n % 5000 == 0 {
                 conn.execute_batch("COMMIT; BEGIN")?;
@@ -416,28 +472,30 @@ fn scan_inner(
     let mut changed_hashes: Vec<Option<String>> = Vec::new();
     let mut unhashed_hashes: Vec<Option<String>> = Vec::new();
     if deep {
-        let total = changed.len() + unhashed.len();
+        let total = changed.len() + unhashed.len() + to_verify.len();
         let mut done = 0usize;
-        // A few files at a time: flash and SSDs answer several reads at
-        // once, a spinning disk is not hurt by four.
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(HASH_THREADS).build()?;
+        // A few files at a time, sized to the drive: flash answers several
+        // reads at once, a spinning disk seeks between them.
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(hash_threads_for(loc)).build()?;
         let mut hash_batch = |batch: &[Walked], out: &mut Vec<Option<String>>| -> Result<()> {
             if cancel.load(Ordering::Relaxed) {
                 return Err(Cancelled.into());
             }
             let hashes: Vec<Option<String>> = pool.install(|| {
                 use rayon::prelude::*;
-                batch.par_iter().map(|w| if cancel.load(Ordering::Relaxed) { None } else { hash_file(&w.path).ok() }).collect()
+                batch.par_iter().map(|w| if cancel.load(Ordering::Relaxed) { None } else { hash_file_cancellable(&w.path, cancel).ok() }).collect()
             });
             out.extend(hashes);
             done += batch.len();
             if last_emit.elapsed() > EMIT_EVERY {
-                prog.current = format!("Checksumming {done} of {total}: {}", batch.last().map(|w| w.rel.as_str()).unwrap_or(""));
+                prog.current = format!("{} {done} of {total}: {}", if verify { "Verifying" } else { "Checksumming" }, batch.last().map(|w| w.rel.as_str()).unwrap_or(""));
                 app.scan(prog);
                 last_emit = Instant::now();
             }
             Ok(())
         };
+        let mut verify_hashes: Vec<Option<String>> = Vec::new();
+        let verify_files: Vec<Walked> = to_verify.iter().map(|(w, _)| w.clone()).collect();
         let hashed = (|| -> Result<()> {
             for batch in changed.chunks(HASH_BATCH) {
                 hash_batch(batch, &mut changed_hashes)?;
@@ -445,8 +503,34 @@ fn scan_inner(
             for batch in unhashed.chunks(HASH_BATCH) {
                 hash_batch(batch, &mut unhashed_hashes)?;
             }
+            for batch in verify_files.chunks(HASH_BATCH) {
+                hash_batch(batch, &mut verify_hashes)?;
+            }
             Ok(())
         })();
+        // Compare what was read back with the record; a file that read fine
+        // and matches clears any earlier mismatch, a differing one is noted
+        // and its stored checksum kept (that is the content to restore to).
+        if verify {
+            conn.execute_batch("BEGIN")?;
+            for (i, (w, expected)) in to_verify.iter().enumerate() {
+                match verify_hashes.get(i).and_then(|h| h.as_deref()) {
+                    Some(actual) if actual == expected => {
+                        prog.verified += 1;
+                        db::clear_mismatch(&conn, &loc.id, &w.rel)?;
+                    }
+                    Some(actual) => {
+                        prog.verified += 1;
+                        prog.mismatches += 1;
+                        db::upsert_mismatch(&conn, &loc.id, &w.rel, expected, actual)?;
+                    }
+                    None => {} // unreadable or cancelled before its turn
+                }
+            }
+            // Files hashed for the first time count as read back too.
+            prog.verified += changed_hashes.iter().flatten().count() as i64 + unhashed_hashes.iter().flatten().count() as i64;
+            conn.execute_batch("COMMIT")?;
+        }
         if let Err(e) = hashed {
             // Record what was walked and the checksums done so far; the
             // next deep scan picks up the rest.
@@ -487,8 +571,13 @@ fn scan_inner(
         }
     }
     db::touch_files(&conn, &loc.id, &seen_stamp)?;
+    // Forgotten files are no longer mismatches either.
+    conn.execute("DELETE FROM mismatches WHERE location_id=?1 AND rel_path NOT IN (SELECT rel_path FROM files WHERE location_id=?1)", rusqlite::params![loc.id])?;
     conn.execute_batch("COMMIT")?;
     db::finish_scan(&conn, scan_id, "done", prog.files, prog.bytes, None)?;
+    if verify {
+        db::set_scan_verified(&conn, scan_id, prog.verified, prog.mismatches)?;
+    }
     Ok(())
 }
 
@@ -522,7 +611,7 @@ pub fn hash_candidates(db: &Db, app: &impl Sink, op_id: &str, cancel: Arc<Atomic
                     continue;
                 };
                 let path = Path::new(&loc.root_path).join(&rel);
-                if let Ok(h) = hash_file(&path) {
+                if let Ok(h) = hash_file_cancellable(&path, &cancel) {
                     db::set_hash(&conn, &loc_id, &rel, &h)?;
                     prog.files += 1;
                     prog.bytes += size;
@@ -658,6 +747,54 @@ mod tests {
 mod safety_tests {
     use super::*;
     use crate::db::Db;
+
+    #[test]
+    fn verify_finds_a_file_changed_underneath() {
+        let dir = std::env::temp_dir().join(format!("vault-backup-verify-{}", uuid::Uuid::new_v4()));
+        let db = Db::open(&dir.join("data")).unwrap();
+        let c = db.conn().unwrap();
+        let root = dir.join("drive");
+        std::fs::create_dir_all(&root).unwrap();
+        for i in 0..3 {
+            std::fs::write(root.join(format!("f{i}.txt")), format!("file {i}")).unwrap();
+        }
+        let loc = Location { id: "v".into(), name: "V".into(), kind: "vault".into(), root_path: root.to_string_lossy().into(), created_at: db::now(), online: true, ..Default::default() };
+        db::insert_location(&c, &loc).unwrap();
+        let go = || Arc::new(AtomicBool::new(false));
+        scan_location_mode(&db, &NoSink, "scan:v", &loc, ScanMode::Deep, go());
+        // Everything hashed; a verify straight after agrees with the record.
+        scan_location_mode(&db, &NoSink, "scan:v", &loc, ScanMode::Verify, go());
+        let (verified, mismatches): (i64, i64) = c.query_row("SELECT verified, mismatches FROM scans ORDER BY id DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!((verified, mismatches), (3, 0));
+
+        // Bit rot: same size, same date, different bytes.
+        let f = root.join("f1.txt");
+        let mtime = std::fs::metadata(&f).unwrap().modified().unwrap();
+        std::fs::write(&f, "file X").unwrap();
+        std::fs::File::options().write(true).open(&f).unwrap().set_modified(mtime).unwrap();
+        scan_location_mode(&db, &NoSink, "scan:v", &loc, ScanMode::Verify, go());
+        let (verified, mismatches): (i64, i64) = c.query_row("SELECT verified, mismatches FROM scans ORDER BY id DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!((verified, mismatches), (3, 1));
+        let listed = db::list_mismatches(&c, "v").unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].rel_path, "f1.txt");
+        assert_eq!(listed[0].expected, blake3::hash(b"file 1").to_hex().to_string());
+        // The record keeps the original checksum: that is what to restore to.
+        let stored: String = c.query_row("SELECT hash FROM files WHERE location_id='v' AND rel_path='f1.txt'", [], |r| r.get(0)).unwrap();
+        assert_eq!(stored, listed[0].expected);
+        // A plain deep scan leaves it alone (unchanged size/date, already hashed).
+        scan_location_mode(&db, &NoSink, "scan:v", &loc, ScanMode::Deep, go());
+        assert_eq!(db::count_mismatches(&c, "v").unwrap(), 1);
+
+        // Restored from another copy (new mtime): the next scan clears it.
+        std::fs::write(&f, "file 1").unwrap();
+        std::fs::File::options().write(true).open(&f).unwrap().set_modified(mtime + Duration::from_secs(90)).unwrap();
+        scan_location_mode(&db, &NoSink, "scan:v", &loc, ScanMode::Quick, go());
+        assert_eq!(db::count_mismatches(&c, "v").unwrap(), 0);
+        drop(c);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn scan_keeps_record_when_drive_answers_with_nothing() {

@@ -21,8 +21,12 @@ interface PaneState {
 
 const empty = (path: string): PaneState => ({ path, listing: null, selected: new Set(), anchor: null, showHidden: false, error: null });
 
-/** Two-pane file browser: copy and move go through the backup engine. */
-export default function Files({ store }: { store: Store }) {
+/**
+ * The copier: a two-pane file browser as a sheet over Find or Drives. Copy
+ * and move go through the backup engine. `sources` pre-selects files in the
+ * left pane (their folder opens there); empty opens both panes on the drives.
+ */
+export default function Files({ store, sources, onClose }: { store: Store; sources: string[]; onClose: () => void }) {
   const [panes, setPanes] = useState<Record<Side, PaneState>>({ left: empty(""), right: empty("") });
   const [active, setActive] = useState<Side>("left");
   const [policy, setPolicy] = useState<ConflictPolicy | "">("");
@@ -45,9 +49,25 @@ export default function Files({ store }: { store: Store }) {
   }, []);
 
   useEffect(() => {
-    void load("left", "");
+    if (sources.length > 0) {
+      const first = sources[0];
+      const i = Math.max(first.lastIndexOf("\\"), first.lastIndexOf("/"));
+      const folder = i > 0 ? first.slice(0, i) : first;
+      void load("left", folder).then(() => {
+        setPanes((p) => ({ ...p, left: { ...p.left, selected: new Set(sources), anchor: sources[0] } }));
+      });
+    } else {
+      void load("left", "");
+    }
     void load("right", "");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [load]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
 
   // Refresh both panes when a copy finishes.
   const doneCount = Object.values(store.fileOps).filter((o) => o.done).length;
@@ -213,18 +233,22 @@ export default function Files({ store }: { store: Store }) {
   const ops = Object.entries(store.fileOps).sort((a, b) => Number(a[1].done) - Number(b[1].done));
 
   return (
-    <div className="page">
+    <div className="sheet-backdrop" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
+    <div className="sheet" role="dialog" aria-label="Copy to">
       <header className="page-head row-between">
         <div>
-          <div className="row"><h1>Files</h1><Help>Browse any drive, select, and copy or move to the other pane. Copies run through the same engine as backups: verified, replaced files go to the trash first, and the catalog follows. Drag from Explorer onto a pane to copy into it; hold Shift while dropping between panes to move.</Help></div>
+          <div className="row"><h1>Copy to…</h1><Help>{sources.length > 0 ? "Your selection is in the left pane. Open the destination folder in the right pane and press Copy → (or Move →)." : "Browse any drive, select, and copy or move to the other pane."} Copies run through the same engine as backups: verified, replaced files go to the trash first, and the catalog follows. Drag from Explorer onto a pane to copy into it; hold Shift while dropping between panes to move.</Help></div>
         </div>
-        <label className="field" style={{ minWidth: 220 }}>
-          <span>When a file is already there</span>
-          <select value={policy} onChange={(e) => setPolicy(e.target.value as ConflictPolicy | "")}>
-            <option value="">Use the setting</option>
-            {CONFLICT_POLICIES.map((p) => <option key={p.value} value={p.value}>{p.label}</option>)}
-          </select>
-        </label>
+        <div className="row">
+          <label className="field" style={{ minWidth: 220 }}>
+            <span>When a file is already there</span>
+            <select value={policy} onChange={(e) => setPolicy(e.target.value as ConflictPolicy | "")}>
+              <option value="">Use the setting</option>
+              {CONFLICT_POLICIES.map((p) => <option key={p.value} value={p.value}>{p.label}</option>)}
+            </select>
+          </label>
+          <button className="btn btn-ghost" title="Close (Esc). A running copy carries on and shows under History." onClick={onClose}>Close</button>
+        </div>
       </header>
 
       <div className="files">
@@ -311,6 +335,7 @@ export default function Files({ store }: { store: Store }) {
           ))}
         </div>
       )}
+    </div>
     </div>
   );
 }

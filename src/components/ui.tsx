@@ -130,6 +130,30 @@ export function HealthLight({ health, online }: { health?: DriveHealth | null; o
   return <span className={`light light-${kind}`} title={title} />;
 }
 
+/** A tiny line chart of a counter over time; the last value beside it. Amber when it rose. */
+export function Sparkline({ values, label, title }: { values: (number | null)[]; label: string; title?: string }) {
+  const pts = values.map((v, i) => [i, v] as const).filter((p): p is readonly [number, number] => p[1] != null);
+  if (pts.length === 0) return null;
+  const w = 72;
+  const h = 18;
+  const max = Math.max(1, ...pts.map((p) => p[1]));
+  const first = pts[0][1];
+  const last = pts[pts.length - 1][1];
+  const rose = last > first;
+  const x = (i: number) => (pts.length === 1 ? w / 2 : (i / (values.length - 1)) * (w - 2) + 1);
+  const y = (v: number) => h - 1 - (v / max) * (h - 2);
+  const d = pts.map((p, k) => `${k === 0 ? "M" : "L"}${x(p[0]).toFixed(1)},${y(p[1]).toFixed(1)}`).join(" ");
+  return (
+    <span className={`spark ${rose ? "warn" : last > 0 ? "" : "muted"}`} title={title ?? `${label}: ${first} → ${last} over ${pts.length} reads`}>
+      <svg width={w} height={h} viewBox={`0 0 ${w} ${h}`} aria-hidden="true">
+        <path d={d} fill="none" stroke="currentColor" strokeWidth="1.5" />
+        <circle cx={x(pts[pts.length - 1][0])} cy={y(last)} r="2" fill="currentColor" />
+      </svg>
+      <span className="spark-label">{label} <b>{last}</b>{rose ? ` ↑ from ${first}` : ""}</span>
+    </span>
+  );
+}
+
 /** The current letter and label of a drive, muted: identity is the nickname. */
 export function whereNow(l: Location): string {
   const letter = /^[A-Za-z]:/.test(l.root_path) ? l.root_path.slice(0, 2) : l.root_path;

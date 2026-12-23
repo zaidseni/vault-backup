@@ -493,3 +493,39 @@ span.ellipsis { display: inline-block; vertical-align: bottom; }
 .target-row > .ellipsis { min-width: 0; }
 .target-row.off { opacity: .7; }
 .chip input[type="checkbox"] { margin: 0; }
+
+/* ---- Find: search first; the copier as a sheet ---- */
+.find { display: flex; flex-direction: column; gap: 14px; }
+.find-input { font-size: 16px; padding: 12px 16px; border-radius: 12px; width: 100%; box-sizing: border-box; }
+.lib-table .sel-col { width: 28px; padding-right: 0; }
+.lib-table tr.sel td { background: rgba(92,200,255,.10); }
+.link-btn.ellipsis { display: inline-block; vertical-align: bottom; }
+.sheet-backdrop { position: fixed; inset: 0; background: rgba(0,0,0,.5); display: flex; align-items: flex-end; justify-content: center; z-index: 35; }
+.sheet { background: var(--bg); border: 1px solid var(--line); border-radius: 16px 16px 0 0; width: min(1240px, 96vw); max-height: 92vh; overflow: auto; padding: 22px 28px 28px; display: flex; flex-direction: column; gap: 16px; box-shadow: 0 -20px 60px var(--shadow); }
+.sheet .files { min-height: 50vh; }
+.sheet .pane-list { max-height: 48vh; }
+
+/* ---- Drives: the panel in three bands ---- */
+.bands { display: flex; flex-direction: column; gap: 10px; }
+.band { border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg-2); }
+.band-head { display: flex; align-items: center; gap: 10px; padding: 10px 14px; width: 100%; background: none; border: 0; color: var(--text); cursor: pointer; text-align: left; min-width: 0; }
+.band-head .small { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.band.open .band-head { border-bottom: 1px solid var(--line); }
+.band-body { padding: 12px 14px 14px; display: flex; flex-direction: column; gap: 10px; }
+.state-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px 28px; }
+.state-grid .kv dd .row { min-width: 160px; }
+
+/* ---- Drive care: SMART trend ---- */
+.sparks { display: flex; flex-wrap: wrap; gap: 8px 18px; margin: 2px 0 4px; }
+.spark { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--ok); }
+.spark.muted { color: var(--muted); }
+.spark.warn { color: var(--warn); }
+.spark-label { color: var(--text); white-space: nowrap; }
+.spark-label b { font-weight: 600; }
+
+/* ---- Change log ---- */
+.table.changes { table-layout: fixed; }
+.table.changes td.ellipsis { max-width: 0; }
+.table.changes th:nth-child(4) { width: 32%; }
+.table.changes tr.muted td { color: var(--muted); }
+.nowrap { white-space: nowrap; }

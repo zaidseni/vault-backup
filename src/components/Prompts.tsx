@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { api, errorText, type ConflictAnswer, type ConflictQuestion, type DeniedFiles, type DeviceReport, type DiskInfo, type Location, type LocationKind, type Recommendation } from "../api";
-import { formatMtime } from "../format";
+import { formatMtime, timeAgo } from "../format";
 import { describeTarget } from "./Recommendation";
 import { formatBytes, formatCount } from "../format";
 import type { Store } from "../store";
@@ -15,7 +15,8 @@ export type Prompt =
   | { id: number; kind: "catalog-corrupt"; text: string }
   | { id: number; kind: "backup-day"; rec: Recommendation }
   | { id: number; kind: "conflict"; q: ConflictQuestion }
-  | { id: number; kind: "denied"; d: DeniedFiles };
+  | { id: number; kind: "denied"; d: DeniedFiles }
+  | { id: number; kind: "disconnect"; location: Location; scanning: boolean };
 
 type DistributiveOmit<T, K extends keyof never> = T extends unknown ? Omit<T, K> : never;
 /** A prompt before it is queued (the queue assigns the id). */
@@ -37,6 +38,7 @@ export default function Prompts({ prompts, dismiss, store }: { prompts: Prompt[]
         {current.kind === "catalog-corrupt" && <CatalogCorrupt p={current} dismiss={dismiss} store={store} />}
         {current.kind === "conflict" && <ConflictPrompt p={current} dismiss={dismiss} store={store} />}
         {current.kind === "denied" && <DeniedPrompt p={current} dismiss={dismiss} store={store} />}
+        {current.kind === "disconnect" && <DisconnectPrompt p={current} dismiss={dismiss} store={store} />}
         {current.kind === "backup-day" && (
           <>
             <h3>Backup day</h3>
@@ -68,6 +70,39 @@ export default function Prompts({ prompts, dismiss, store }: { prompts: Prompt[]
         {prompts.length > 1 && <div className="small muted modal-count">{prompts.length - 1} more waiting</div>}
       </div>
     </div>
+  );
+}
+
+/** Safe disconnect: eject now, or refresh the drive's record first. */
+function DisconnectPrompt({ p, dismiss, store }: { p: Extract<Prompt, { kind: "disconnect" }>; dismiss: (id: number) => void; store: Store }) {
+  const [busy, setBusy] = useState(false);
+  const l = p.location;
+  const go = async (refresh: boolean) => {
+    setBusy(true);
+    try {
+      await api.prepareDisconnect(l.id, refresh);
+      store.toast(refresh ? `Updating the record of ${l.name}, then ejecting…` : `Ejecting ${l.name}…`);
+      dismiss(p.id);
+    } catch (e) {
+      store.toast(errorText(e), "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <>
+      <h3>Disconnect {l.name}</h3>
+      <p className="muted">
+        {p.scanning ? "Its scan is stopped first. " : ""}
+        {l.last_scan ? <>Its record is from {timeAgo(l.last_scan)}. </> : <>It has never been scanned. </>}
+        A quick refresh notes what changed on it since (names, sizes and dates only; usually seconds, longer the first time), so that Find and the protection bars stay right while it is away. Ejecting now keeps the record as it is.
+      </p>
+      <div className="row-end">
+        <button className="btn btn-ghost" disabled={busy} onClick={() => dismiss(p.id)}>Cancel</button>
+        <button className="btn" disabled={busy} onClick={() => go(true)}>Refresh, then eject</button>
+        <button className="btn btn-primary" disabled={busy} onClick={() => go(false)}>Eject now</button>
+      </div>
+    </>
   );
 }
 

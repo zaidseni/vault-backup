@@ -126,53 +126,12 @@ export default function Settings({ store }: { store: Store }) {
   return (
     <div className="page">
       <header className="page-head">
-        <div className="row"><h1>Settings</h1><Help>How the app looks and runs, what it does with copies and trash, and the upkeep of its own records. Changes are saved as you make them.</Help></div>
+        <div className="row"><h1>Settings</h1><Help>Grouped by job: how copies are made, how drives are treated, how the app itself runs, and the upkeep of its own records. Changes are saved as you make them.</Help></div>
       </header>
 
       <div className="panel">
-        <h3 style={{ margin: 0 }}>Appearance</h3>
-        <div className="form-grid">
-          <label className="field">
-            <span>Theme</span>
-            <div className="seg" role="radiogroup" aria-label="Theme">
-              {THEMES.map((t) => (
-                <button key={t.value} type="button" role="radio" aria-checked={settings.theme === t.value} className={settings.theme === t.value ? "on" : ""} disabled={busy} onClick={() => save({ ...settings, theme: t.value })}>{t.label}</button>
-              ))}
-            </div>
-            <span>{THEMES.find((t) => t.value === settings.theme)?.help || " "}</span>
-          </label>
-          <label className="field">
-            <span>Text size</span>
-            <select value={settings.ui_scale} disabled={busy} onChange={(e) => save({ ...settings, ui_scale: Number(e.target.value) })}>
-              {SCALES.map((n) => <option key={n} value={n}>{n}%{n === 100 ? " (default)" : ""}</option>)}
-            </select>
-          </label>
-        </div>
-      </div>
-
-      <div className="panel">
-        <h3 style={{ margin: 0 }}>Background</h3>
-        <label className="field check">
-          <input type="checkbox" disabled={busy} checked={settings.start_with_windows} onChange={(e) => save({ ...settings, start_with_windows: e.target.checked })} />
-          <span>Start with Windows (in the tray, without opening the window)</span>
-        </label>
-        <label className="field check">
-          <input type="checkbox" disabled={busy} checked={settings.close_to_tray} onChange={(e) => save({ ...settings, close_to_tray: e.target.checked })} />
-          <span>Closing the window keeps the app running in the tray (use Quit in the tray menu to stop it)</span>
-        </label>
-        <label className="field check">
-          <input type="checkbox" disabled={busy} checked={settings.notifications} onChange={(e) => save({ ...settings, notifications: e.target.checked })} />
-          <span>Windows notifications on backup days (the days are chosen under Back up → Rules)</span>
-        </label>
-        <label className="field check">
-          <input type="checkbox" disabled={busy} checked={settings.keep_awake} onChange={(e) => save({ ...settings, keep_awake: e.target.checked })} />
-          <span>Keep the computer awake while a backup, scan or job runs (the screen may still turn off)</span>
-        </label>
-        <p className="small muted">The app only watches for drives and scans them while it runs; nothing is copied or erased without your approval.</p>
-      </div>
-
-      <div className="panel">
-        <h3 style={{ margin: 0 }}>Copying</h3>
+        <h3 style={{ margin: 0 }}>Backing up</h3>
+        <p className="small muted">Backup days and rules live under <b>Back up → Rules</b>. Here is how the copies themselves are made.</p>
         <p className="small muted">Copies go through Windows' own copy routine; small files run several at a time, large files one at a time and without filling the system cache. Every copy is size-checked and flushed to the disk before the old file is moved to the trash.</p>
         <label className="field check">
           <input type="checkbox" disabled={busy} checked={settings.verify_copies} onChange={(e) => save({ ...settings, verify_copies: e.target.checked })} />
@@ -196,18 +155,26 @@ export default function Settings({ store }: { store: Store }) {
             <select value={settings.default_conflict} disabled={busy} onChange={(e) => save({ ...settings, default_conflict: e.target.value as ConflictPolicy })}>
               {CONFLICT_POLICIES.map((p) => <option key={p.value} value={p.value}>{p.label}</option>)}
             </select>
-            <span>{CONFLICT_POLICIES.find((p) => p.value === settings.default_conflict)?.help} Back up always show you a conflict instead.</span>
+            <span>{CONFLICT_POLICIES.find((p) => p.value === settings.default_conflict)?.help} Back up always shows you a conflict instead.</span>
           </label>
         </div>
+        <label className="field check">
+          <input type="checkbox" disabled={busy} checked={settings.notifications} onChange={(e) => save({ ...settings, notifications: e.target.checked })} />
+          <span>Windows notifications on backup days (the days are chosen under Back up → Rules)</span>
+        </label>
+        <label className="field check">
+          <input type="checkbox" disabled={busy} checked={settings.keep_awake} onChange={(e) => save({ ...settings, keep_awake: e.target.checked })} />
+          <span>Keep the computer awake while a backup, scan or job runs (the screen may still turn off)</span>
+        </label>
       </div>
-
       <div className="panel">
-        <h3 style={{ margin: 0 }}>Trash and scans</h3>
+        <h3 style={{ margin: 0 }}>Drives</h3>
+        <p className="small muted">Health lights, SMART and the disk tools are on each drive's panel under <b>Drives</b>.</p>
         <div className="form-grid">
           <label className="field">
-            <span>Delete trash batches for good after</span>
+            <span>Changes can be undone for</span>
             <select value={settings.trash_keep_days} disabled={busy} onChange={(e) => save({ ...settings, trash_keep_days: Number(e.target.value) })}>
-              <option value={0}>never (only by hand)</option>
+              <option value={0}>ever (trash emptied only by hand)</option>
               {[7, 14, 30, 60, 90, 180, 365].map((n) => <option key={n} value={n}>{n} days</option>)}
             </select>
             <span>Checked each time a drive is connected. Batches the planner made by erasing duplicates are never purged automatically: they may hold the last copy.</span>
@@ -216,11 +183,47 @@ export default function Settings({ store }: { store: Store }) {
             <input type="checkbox" disabled={busy} checked={settings.pause_auto_scans} onChange={(e) => save({ ...settings, pause_auto_scans: e.target.checked })} />
             <span>Pause automatic scans (drives are not scanned when connected or when their files change; scan by hand from Drives)</span>
           </label>
+          <label className="field">
+            <span>Verify each vault every</span>
+            <select value={settings.verify_months} disabled={busy} onChange={(e) => save({ ...settings, verify_months: Number(e.target.value) })}>
+              <option value={0}>never (only by hand)</option>
+              {[3, 6, 12].map((n) => <option key={n} value={n}>{n} months</option>)}
+            </select>
+            <span>A verify reads every file back and compares it with its checksum: the one test that catches silent corruption, and it exercises every sector. When it is overdue the vault shows amber and the verify runs the next time it is connected.</span>
+          </label>
         </div>
       </div>
-
       <div className="panel">
-        <h3 style={{ margin: 0 }}>Catalog and data</h3>
+        <h3 style={{ margin: 0 }}>App</h3>
+        <div className="form-grid">
+          <label className="field">
+            <span>Theme</span>
+            <div className="seg" role="radiogroup" aria-label="Theme">
+              {THEMES.map((t) => (
+                <button key={t.value} type="button" role="radio" aria-checked={settings.theme === t.value} className={settings.theme === t.value ? "on" : ""} disabled={busy} onClick={() => save({ ...settings, theme: t.value })}>{t.label}</button>
+              ))}
+            </div>
+            <span>{THEMES.find((t) => t.value === settings.theme)?.help || " "}</span>
+          </label>
+          <label className="field">
+            <span>Text size</span>
+            <select value={settings.ui_scale} disabled={busy} onChange={(e) => save({ ...settings, ui_scale: Number(e.target.value) })}>
+              {SCALES.map((n) => <option key={n} value={n}>{n}%{n === 100 ? " (default)" : ""}</option>)}
+            </select>
+          </label>
+        </div>
+        <label className="field check">
+          <input type="checkbox" disabled={busy} checked={settings.start_with_windows} onChange={(e) => save({ ...settings, start_with_windows: e.target.checked })} />
+          <span>Start with Windows (in the tray, without opening the window)</span>
+        </label>
+        <label className="field check">
+          <input type="checkbox" disabled={busy} checked={settings.close_to_tray} onChange={(e) => save({ ...settings, close_to_tray: e.target.checked })} />
+          <span>Closing the window keeps the app running in the tray (use Quit in the tray menu to stop it)</span>
+        </label>
+        <p className="small muted">The app only watches for drives and scans them while it runs; nothing is copied or erased without your approval.</p>
+      </div>
+      <div className="panel">
+        <h3 style={{ margin: 0 }}>Data</h3>
         <p className="small muted">The catalog is the app's record of every file on every drive, plus your approvals, folder assignments and retired-vault records. Nothing below touches a file on your drives.</p>
         {info && (
           <dl className="kv">
@@ -276,7 +279,6 @@ export default function Settings({ store }: { store: Store }) {
         )}
         {note && <div className="callout small">{note}</div>}
       </div>
-
       <div className="panel">
         <h3 style={{ margin: 0 }}>Reset</h3>
         <div className="maint-row">

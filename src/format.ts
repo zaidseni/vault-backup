@@ -92,15 +92,17 @@ export function diffLabel(status: string): string {
 export function actionLabel(kind: string): string {
   switch (kind) {
     case "copy":
-      return "Copy here";
+      return "Copy";
     case "replace":
-      return "Update here";
+      return "Replace";
     case "delete":
       return "Erase (to trash)";
     case "release":
-      return "Release staged copy";
+      return "Release";
     case "conflict":
       return "Vault copy is newer";
+    case "mismatch":
+      return "Changed on the drive";
     default:
       return kind;
   }

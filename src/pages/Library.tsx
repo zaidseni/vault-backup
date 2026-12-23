@@ -2,9 +2,19 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { api, errorText, type DedupOptions, type DedupScope, type DriveSpace, type DupPair, type DupReport, type Family, type FolderView, type LibNode, type LocationKind, type SpaceReport } from "../api";
 import { formatBytes, formatCount, formatMtime } from "../format";
 import { locationById, type Store } from "../store";
-import { Empty, Help, KindBadge, OnlineDot, PageHead, Stat } from "../components/ui";
+import { Empty, HealthLight, Help, KindBadge, OnlineDot, PageHead, Stat } from "../components/ui";
+import Files from "./Files";
 
-type Tab = "browse" | "space" | "dups";
+type Tab = "search" | "browse" | "space" | "dups";
+
+/** Where the copier can read a library path from right now: the first connected drive that holds it. */
+function sourcePath(store: Store, n: LibNode): string | null {
+  for (const h of n.holders) {
+    const l = locationById(store, h.location_id);
+    if (l?.online) return `${l.root_path.replace(/[\\/]+$/, "")}\\${n.path.replace(/\//g, "\\")}`;
+  }
+  return null;
+}
 
 const FAMILY_LABEL: Record<Family, string> = { photos: "Photos", video: "Video", audio: "Audio", documents: "Documents", archives: "Archives", other: "Other" };
 const STANDARD = ["Music", "Documents", "Pictures", "Movies", "Videos", "Others", "Unprocessed"];
@@ -14,11 +24,13 @@ interface DupFilter {
   locationId?: string;
 }
 
-/** Everything the app knows, in one tree: where each file is, how well it is protected, what wastes space. */
+/** Find: a search across every drive first, then the tree, what fills each vault, and duplicates. The copier opens as a sheet. */
 export default function Library({ store }: { store: Store }) {
-  const [tab, setTab] = useState<Tab>("browse");
+  const [tab, setTab] = useState<Tab>("search");
   const [path, setPath] = useState("");
   const [dupFilter, setDupFilter] = useState<DupFilter>({});
+  /** The copier sheet: null closed, else the paths it opens with (empty: browse freely). */
+  const [copy, setCopy] = useState<string[] | null>(null);
 
   // Opened from Home's protection bars.
   useEffect(() => {
@@ -35,20 +47,26 @@ export default function Library({ store }: { store: Store }) {
   return (
     <div className="page">
       <PageHead
-        title="Library"
-        help={<>Every file the app has scanned, merged into one tree whatever drive holds it, including drives that are unplugged right now. <b>Browse</b> shows where each folder lives and how well it is protected; <b>Space</b> shows what fills each vault and what would free room; <b>Duplicates</b> finds the same content twice and asks for the extra copies to be erased through Back up. {formatCount(total)} files on record.</>}
+        title="Find"
+        help={<>Every file the app has scanned, whatever drive holds it, including drives that are unplugged right now. <b>Search</b> looks across all of them at once; <b>Browse</b> is the same files as one tree with where each folder lives and how well it is protected; <b>Space</b> shows what fills each vault and what would free room; <b>Duplicates</b> finds the same content twice and asks for the extra copies to be erased through Back up. <b>Copy to…</b> on a selection opens the copier with it. {formatCount(total)} files on record.</>}
       >
         <div className="segmented">
+          <button className={tab === "search" ? "active" : ""} onClick={() => setTab("search")}>Search</button>
           <button className={tab === "browse" ? "active" : ""} onClick={() => setTab("browse")}>Browse</button>
           <button className={tab === "space" ? "active" : ""} onClick={() => setTab("space")}>Space</button>
           <button className={tab === "dups" ? "active" : ""} onClick={() => setTab("dups")}>Duplicates</button>
         </div>
+        <button className="btn" title="The two-pane copier, on any folder of any drive" onClick={() => setCopy([])}>Copy files…</button>
       </PageHead>
 
+      {copy !== null && <Files store={store} sources={copy} onClose={() => setCopy(null)} />}
+
       {total === 0 ? (
-        <Empty title="The library is empty">Run a scan on a drive under <b>Drives</b> and its files will show up here.</Empty>
+        <Empty title="Nothing on record yet">Run a scan on a drive under <b>Drives</b> and its files will show up here.</Empty>
+      ) : tab === "search" ? (
+        <Search store={store} onOpen={(p) => { setPath(p); setTab("browse"); }} onCopy={(paths) => setCopy(paths)} />
       ) : tab === "browse" ? (
-        <Browse store={store} path={path} setPath={setPath} onDups={(prefix) => { setDupFilter({ prefix }); setTab("dups"); }} />
+        <Browse store={store} path={path} setPath={setPath} onDups={(prefix) => { setDupFilter({ prefix }); setTab("dups"); }} onCopy={(paths) => setCopy(paths)} />
       ) : tab === "space" ? (
         <Space store={store} onDups={(locationId) => { setDupFilter({ locationId }); setTab("dups"); }} onBrowse={(p) => { setPath(p); setTab("browse"); }} />
       ) : (
@@ -58,14 +76,129 @@ export default function Library({ store }: { store: Store }) {
   );
 }
 
-// ------------------------------------------------------------------ browse
+// ------------------------------------------------------------------ search
 
-function Browse({ store, path, setPath, onDups }: { store: Store; path: string; setPath: (p: string) => void; onDups: (prefix: string) => void }) {
-  const [views, setViews] = useState<Record<string, FolderView>>({});
-  const [open, setOpen] = useState<Set<string>>(() => new Set([""]));
+/** The first thing Find shows: one box across every drive, drive chips to narrow, results with where each file is and a Copy to… on the selection. */
+function Search({ store, onOpen, onCopy }: { store: Store; onOpen: (folder: string) => void; onCopy: (paths: string[]) => void }) {
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<LibNode[] | null>(null);
   const [searching, setSearching] = useState(false);
+  const [drives, setDrives] = useState<Set<string>>(new Set());
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const catalogKey = store.locations.map((l) => `${l.id}:${l.file_count}:${l.last_scan ?? ""}`).join("|");
+  const known = store.locations.filter((l) => l.kind !== "ignored");
+
+  useEffect(() => {
+    const q = query.trim();
+    if (!q) {
+      setResults(null);
+      setSelected(new Set());
+      return;
+    }
+    const t = setTimeout(async () => {
+      setSearching(true);
+      try {
+        setResults(await api.librarySearch(q, 1000));
+        setSelected(new Set());
+      } catch (e) {
+        store.toast(errorText(e), "error");
+      } finally {
+        setSearching(false);
+      }
+    }, 250);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [query, catalogKey]);
+
+  const toggleDrive = (id: string) => setDrives((d) => { const n = new Set(d); if (n.has(id)) n.delete(id); else n.add(id); return n; });
+  const shown = (results ?? []).filter((n) => drives.size === 0 || n.holders.some((h) => drives.has(h.location_id)));
+  const toggleRow = (p: string) => setSelected((s) => { const n = new Set(s); if (n.has(p)) n.delete(p); else n.add(p); return n; });
+  const allShown = shown.length > 0 && shown.every((n) => selected.has(n.path));
+  const picked = shown.filter((n) => selected.has(n.path));
+  const readable = picked.map((n) => sourcePath(store, n)).filter((p): p is string => !!p);
+  const unreadable = picked.length - readable.length;
+  const bytes = picked.reduce((a, n) => a + n.bytes, 0);
+
+  return (
+    <div className="find">
+      <input className="find-input" autoFocus value={query} placeholder={`Search ${formatCount(known.reduce((a, l) => a + l.file_count, 0))} files on ${known.length} drive${known.length === 1 ? "" : "s"}, connected or not…`} onChange={(e) => setQuery(e.target.value)} />
+      <div className="chips">
+        <button className={`chip ${drives.size === 0 ? "chip-active" : ""}`} onClick={() => setDrives(new Set())}>Everywhere</button>
+        {known.map((l) => (
+          <button key={l.id} className={`chip ${l.online ? "" : "off"} ${drives.has(l.id) ? "chip-active" : ""}`} title={l.online ? "connected" : "not connected; its files are still listed"} onClick={() => toggleDrive(l.id)}>
+            <HealthLight health={store.health[l.id]} online={l.online} />
+            <b className="ellipsis">{l.name}</b>
+            <span className="muted nowrap small">{formatCount(l.file_count)}</span>
+          </button>
+        ))}
+      </div>
+
+      {results === null ? (
+        <div className="small muted">Type part of a name or folder. Several words narrow it down; a file on an unplugged drive is found too, with the drive shown dashed.</div>
+      ) : (
+        <>
+          <div className="row-between">
+            <span className="small muted">{searching ? "Searching…" : shown.length === 0 ? "No matches." : `${formatCount(shown.length)} match${shown.length === 1 ? "" : "es"}${results.length >= 1000 ? " (first 1,000; narrow the search to see more)" : ""}${drives.size > 0 ? " on the chosen drives" : ""}`}</span>
+            {picked.length > 0 && (
+              <span className="row">
+                <span className="small muted">{formatCount(picked.length)} selected · {formatBytes(bytes)}{unreadable > 0 ? ` · ${unreadable} on drives not connected` : ""}</span>
+                <button className="btn btn-sm btn-primary" disabled={readable.length === 0} title={unreadable > 0 ? "Files that only sit on an unplugged drive are left out" : "Open the copier with these files"} onClick={() => onCopy(readable)}>Copy to…</button>
+              </span>
+            )}
+          </div>
+          {shown.length > 0 && (
+            <table className="table compact lib-table">
+              <thead>
+                <tr>
+                  <th className="sel-col"><input type="checkbox" checked={allShown} onChange={() => setSelected(allShown ? new Set() : new Set(shown.map((n) => n.path)))} title="Select everything shown" /></th>
+                  <th>Name</th>
+                  <th>Folder</th>
+                  <th className="right">Size</th>
+                  <th>Modified</th>
+                  <th>Where</th>
+                  <th>Protected</th>
+                </tr>
+              </thead>
+              <tbody>
+                {shown.map((n) => {
+                  const prot = n.on_vault === 0 ? "no" : n.in_cloud > 0 ? "vault + cloud" : "vault";
+                  const protClass = n.on_vault === 0 ? "warn" : "ok";
+                  const folder = parentOf(n.path);
+                  return (
+                    <tr key={n.path} className={selected.has(n.path) ? "sel" : ""}>
+                      <td className="sel-col"><input type="checkbox" checked={selected.has(n.path)} onChange={() => toggleRow(n.path)} /></td>
+                      <td className="lib-name">
+                        <span>{n.name}</span>
+                        {n.extra_copies > 0 && <span className="x-badge" title={`${n.extra_copies} extra ${n.extra_copies === 1 ? "copy" : "copies"} on the same drive or another vault`}>×{n.extra_copies + 1}</span>}
+                      </td>
+                      <td className="small"><button className="link-btn muted ellipsis" style={{ maxWidth: 320 }} title={folder || "(root)"} onClick={() => onOpen(folder)}>{folder || "(root)"}</button></td>
+                      <td className="right nowrap">{formatBytes(n.bytes)}</td>
+                      <td className="nowrap small muted">{formatMtime(n.mtime)}</td>
+                      <td className="lib-where">
+                        {n.holders.map((h) => {
+                          const l = locationById(store, h.location_id);
+                          const kind: LocationKind | "unknown" = l?.kind ?? "unknown";
+                          return <span key={h.location_id} className={`holder holder-${kind} ${l && !l.online ? "off" : ""}`} title={`${l?.name ?? "removed drive"}${l && !l.online ? " (not connected)" : ""}`}>{l?.name ?? "?"}</span>;
+                        })}
+                      </td>
+                      <td className={`nowrap small ${protClass}`}>{prot}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
+// ------------------------------------------------------------------ browse
+
+function Browse({ store, path, setPath, onDups, onCopy }: { store: Store; path: string; setPath: (p: string) => void; onDups: (prefix: string) => void; onCopy: (paths: string[]) => void }) {
+  const [views, setViews] = useState<Record<string, FolderView>>({});
+  const [open, setOpen] = useState<Set<string>>(() => new Set([""]));
   const [error, setError] = useState<string | null>(null);
   // Reload when the catalog changes (a scan finished, a drive was removed).
   const catalogKey = store.locations.map((l) => `${l.id}:${l.file_count}:${l.last_scan ?? ""}`).join("|");
@@ -105,26 +238,6 @@ function Browse({ store, path, setPath, onDups }: { store: Store; path: string; 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [path]);
 
-  useEffect(() => {
-    const q = query.trim();
-    if (!q) {
-      setResults(null);
-      return;
-    }
-    const t = setTimeout(async () => {
-      setSearching(true);
-      try {
-        setResults(await api.librarySearch(q));
-      } catch (e) {
-        store.toast(errorText(e), "error");
-      } finally {
-        setSearching(false);
-      }
-    }, 250);
-    return () => clearTimeout(t);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [query, catalogKey]);
-
   const view = views[path];
   const toggle = (p: string) => {
     setOpen((o) => {
@@ -138,7 +251,7 @@ function Browse({ store, path, setPath, onDups }: { store: Store; path: string; 
     });
   };
   const crumbs = path.split("/").filter(Boolean);
-  const rows = results ?? view?.children ?? [];
+  const rows = view?.children ?? [];
 
   return (
     <div className="lib">
@@ -156,18 +269,13 @@ function Browse({ store, path, setPath, onDups }: { store: Store; path: string; 
               </span>
             ))}
           </div>
-          <input className="lib-search" value={query} placeholder="Search every drive…" onChange={(e) => setQuery(e.target.value)} />
         </div>
 
         {error && <div className="small warn">{error}</div>}
 
-        {results === null && view && <FolderHead store={store} view={view} onDups={onDups} />}
+        {view && <FolderHead store={store} view={view} onDups={onDups} onCopy={onCopy} />}
 
-        {results !== null && (
-          <div className="small muted">{searching ? "Searching…" : results.length === 0 ? "No matches." : results.length >= 500 ? "First 500 matches; narrow the search to see more." : `${results.length} matches`}</div>
-        )}
-
-        {(results !== null || view) && rows.length > 0 && (
+        {view && rows.length > 0 && (
           <table className="table compact lib-table">
             <thead>
               <tr>
@@ -182,14 +290,14 @@ function Browse({ store, path, setPath, onDups }: { store: Store; path: string; 
             </thead>
             <tbody>
               {rows.map((n) => (
-                <Row key={`${n.is_dir ? "d" : "f"}:${n.path}`} n={n} store={store} full={results !== null} open={() => { setQuery(""); setPath(n.is_dir ? n.path : parentOf(n.path)); }} />
+                <Row key={`${n.is_dir ? "d" : "f"}:${n.path}`} n={n} store={store} open={() => setPath(n.is_dir ? n.path : parentOf(n.path))} />
               ))}
             </tbody>
           </table>
         )}
-        {view?.truncated && results === null && <div className="small muted">Showing the first {formatCount(view.children.length)} entries of this folder.</div>}
-        {results === null && view && view.children.length === 0 && <div className="small muted">Nothing here.</div>}
-        {!view && results === null && !error && <div className="muted">Loading…</div>}
+        {view?.truncated && <div className="small muted">Showing the first {formatCount(view.children.length)} entries of this folder.</div>}
+        {view && view.children.length === 0 && <div className="small muted">Nothing here.</div>}
+        {!view && !error && <div className="muted">Loading…</div>}
       </div>
     </div>
   );
@@ -225,7 +333,7 @@ function TreeNode({ name, path, views, open, toggle, current, select, depth = 0 
 }
 
 /** Totals, protection and families of the folder on screen, plus its actions. */
-function FolderHead({ store, view, onDups }: { store: Store; view: FolderView; onDups: (prefix: string) => void }) {
+function FolderHead({ store, view, onDups, onCopy }: { store: Store; view: FolderView; onDups: (prefix: string) => void; onCopy: (paths: string[]) => void }) {
   const s = view.summary;
   const isTop = view.path !== "" && !view.path.includes("/");
   const standard = isTop && STANDARD.some((f) => f.toLowerCase() === view.path.toLowerCase());
@@ -280,6 +388,9 @@ function FolderHead({ store, view, onDups }: { store: Store; view: FolderView; o
           </label>
         )}
         {view.path !== "" && <button className="btn btn-sm" onClick={() => onDups(view.path)}>Duplicates here</button>}
+        {view.path !== "" && onlineHolders.length > 0 && (
+          <button className="btn btn-sm" title={`Open the copier with this folder as it is on ${onlineHolders[0]!.name}`} onClick={() => onCopy([`${onlineHolders[0]!.root_path.replace(/[\\/]+$/, "")}\\${view.path.replace(/\//g, "\\")}`])}>Copy to…</button>
+        )}
         {onlineHolders.length > 0 && (
           <select className="btn btn-sm" value="" onChange={(e) => { const l = locationById(store, e.target.value); if (l) void api.revealPath(`${l.root_path}\\${view.path.replace(/\//g, "\\")}`).catch((err) => store.toast(errorText(err), "error")); }}>
             <option value="">Open in Explorer…</option>
@@ -291,7 +402,7 @@ function FolderHead({ store, view, onDups }: { store: Store; view: FolderView; o
   );
 }
 
-function Row({ n, store, full, open }: { n: LibNode; store: Store; full: boolean; open: () => void }) {
+function Row({ n, store, open }: { n: LibNode; store: Store; open: () => void }) {
   const prot = n.on_vault === 0 ? "no" : n.in_cloud === n.files ? "vault + cloud" : n.on_vault === n.files ? (n.in_cloud > 0 ? "vault, some in cloud" : "vault") : "partly";
   const protClass = n.on_vault === 0 ? "warn" : n.on_vault === n.files ? "ok" : "";
   const sum = n.hashed === 0 ? "–" : n.hashed === n.files ? "✓" : `${Math.round((100 * n.hashed) / n.files)}%`;
@@ -299,7 +410,7 @@ function Row({ n, store, full, open }: { n: LibNode; store: Store; full: boolean
     <tr className={n.is_dir ? "lib-dir" : ""}>
       <td className="lib-name">
         <button className="link-btn" onClick={open} title={n.is_dir ? "Open folder" : "Show in its folder"}>
-          <span className="muted">{n.is_dir ? "▸ " : ""}</span>{full ? n.path : n.name}
+          <span className="muted">{n.is_dir ? "▸ " : ""}</span>{n.name}
         </button>
         {n.extra_copies > 0 && <span className="x-badge" title={`${n.extra_copies} extra ${n.extra_copies === 1 ? "copy" : "copies"} on the same drive or another vault`}>×{n.extra_copies + 1}</span>}
       </td>

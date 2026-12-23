@@ -73,6 +73,76 @@ export interface DriveHealth {
   recent_failed: number;
   /** Windows' "needs a disk check" flag; copies to the drive wait while it is set. */
   needs_check: boolean;
+  /** Drive care: last full verification, what it found, whether one is due, days unplugged. */
+  last_verify: string | null;
+  verified_files: number;
+  mismatches: number;
+  verify_due: boolean;
+  shelf_days: number | null;
+}
+
+/** One SMART read, for the trend of the five failure predictors. */
+export interface SmartReading {
+  at: string;
+  temperature_c: number | null;
+  reallocated: number | null;
+  pending: number | null;
+  offline_uncorrectable: number | null;
+  uncorrectable: number | null;
+  command_timeouts: number | null;
+  power_on_hours: number | null;
+  wear_percent: number | null;
+  passed: boolean | null;
+}
+
+/** One change the app made, as the change log keeps it. */
+export interface Change {
+  id: number;
+  session_id: number | null;
+  location_id: string;
+  location_name: string;
+  /** "copy" | "replace" | "delete" | "release" | "mismatch" */
+  kind: string;
+  rel_path: string;
+  source_location_id: string;
+  source_name: string | null;
+  source_rel: string;
+  size: number;
+  reason: string;
+  at: string;
+  trash_stamp: string | null;
+  note: string | null;
+  undone_at: string | null;
+  undo_note: string | null;
+  /** "ready" | "offline" | "gone" | "undone" | "none" */
+  undo: string;
+  undo_why: string;
+}
+
+export interface UndoPlan {
+  session_id: number;
+  location_name: string;
+  online: boolean;
+  put_back: number;
+  remove: number;
+  undone: number;
+  gone: number;
+  gone_why: string[];
+}
+
+export interface UndoReport {
+  undone: number;
+  skipped: number;
+  failed: number;
+  errors: string[];
+}
+
+/** A file whose content no longer matches its checksum on record. */
+export interface Mismatch {
+  rel_path: string;
+  found_at: string;
+  expected: string;
+  actual: string;
 }
 
 export interface FolderProtection {
@@ -96,6 +166,8 @@ export interface Location {
   volume_serial: string | null;
   hardware_id: string | null;
   disk_model: string | null;
+  /** "HDD" | "SSD" | "NVMe" | … as Windows last reported it. */
+  disk_media: string | null;
   total_bytes: number | null;
   free_bytes: number | null;
   last_seen: string | null;
@@ -250,6 +322,8 @@ export interface Settings {
   keep_awake: boolean;
   theme: "system" | "dark" | "light";
   ui_scale: number;
+  /** Months between full verifications of a vault; 0 = only by hand. */
+  verify_months: number;
 }
 
 export interface CatalogInfo {
@@ -661,6 +735,9 @@ export interface ScanProgress {
   current: string;
   done: boolean;
   error: string | null;
+  /** Verify scans: files read back against their checksum, and how many differed. */
+  verified: number;
+  mismatches: number;
 }
 
 export interface JobProgress {
@@ -690,8 +767,19 @@ export const api = {
     invoke<Location>("update_location", { id, name, kind }),
   roleHistory: (locationId: string) => invoke<RoleChange[]>("role_history", { locationId }),
   removeLocation: (id: string) => invoke<void>("remove_location", { id }),
-  startScan: (locationId: string, deep: boolean) =>
-    invoke<string>("start_scan", { locationId, deep }),
+  /** `verify` reads every unchanged file back against its checksum (implies deep). */
+  startScan: (locationId: string, deep: boolean, verify = false) =>
+    invoke<string>("start_scan", { locationId, deep, verify }),
+  listChanges: (locationId?: string | null, sessionId?: number | null, limit = 500) =>
+    invoke<Change[]>("list_changes", { locationId: locationId ?? null, sessionId: sessionId ?? null, limit }),
+  undoChange: (changeId: number) => invoke<string>("undo_change", { changeId }),
+  undoSessionPlan: (sessionId: number) => invoke<UndoPlan>("undo_session_plan", { sessionId }),
+  undoSession: (sessionId: number) => invoke<UndoReport>("undo_session", { sessionId }),
+  changesInTrash: (locationId: string, stamp?: string) => invoke<number>("changes_in_trash", { locationId, stamp: stamp ?? null }),
+  smartHistory: (locationId: string, limit = 120) => invoke<SmartReading[]>("smart_history", { locationId, limit }),
+  listMismatches: (locationId: string) => invoke<Mismatch[]>("list_mismatches", { locationId }),
+  startSelfTest: (locationId: string, long: boolean, deviceType?: string) =>
+    invoke<string>("start_self_test", { locationId, long, deviceType: deviceType ?? null }),
   cancelOp: (opId: string) => invoke<void>("cancel_op", { opId }),
   activeOps: () => invoke<string[]>("active_ops"),
   opStates: () => invoke<OpState[]>("op_states"),
@@ -736,7 +824,8 @@ export const api = {
   readoptLocation: (id: string, mountPoint: string) => invoke<Location>("readopt_location", { id, mountPoint }),
   protection: () => invoke<FolderProtection[]>("protection"),
   checkLayout: (locationId: string) => invoke<LayoutReport>("check_layout", { locationId }),
-  prepareDisconnect: (locationId: string) => invoke<string>("prepare_disconnect", { locationId }),
+  /** Stop the app's own work on the drive, refresh its record if asked, then eject it. */
+  prepareDisconnect: (locationId: string, refresh: boolean) => invoke<string>("prepare_disconnect", { locationId, refresh }),
   listActions: (status?: ActionStatus | "", locationId?: string | null, limit = 2000) =>
     invoke<Action[]>("list_actions", { status: status || null, locationId: locationId ?? null, limit }),
   setActionsStatus: (ids: number[], status: "pending" | "approved" | "rejected") =>

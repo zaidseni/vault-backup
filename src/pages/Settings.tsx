@@ -129,13 +129,12 @@ export default function Settings({ store }: { store: Store }) {
         <div className="row"><h1>Settings</h1><Help>Grouped by job: how copies are made, how drives are treated, how the app itself runs, and the upkeep of its own records. Changes are saved as you make them.</Help></div>
       </header>
 
+      <div className="settings-cols">
       <div className="panel">
-        <h3 style={{ margin: 0 }}>Backing up</h3>
-        <p className="small muted">Backup days and rules live under <b>Back up → Rules</b>. Here is how the copies themselves are made.</p>
-        <p className="small muted">Copies go through Windows' own copy routine; small files run several at a time, large files one at a time and without filling the system cache. Every copy is size-checked and flushed to the disk before the old file is moved to the trash.</p>
-        <label className="field check">
+        <div className="row"><h3 style={{ margin: 0 }}>Backing up</h3><Help>How copies are made. Backup days and rules live under <b>Back up → Rules</b>. Copies go through Windows' own copy routine; small files run several at a time, large files one at a time and without filling the system cache. Every copy is size-checked and flushed to the disk before the old file is moved to the trash.</Help></div>
+        <label className="field check" title="Reads both sides again after the copy; catches bad cables and failing drives">
           <input type="checkbox" disabled={busy} checked={settings.verify_copies} onChange={(e) => save({ ...settings, verify_copies: e.target.checked })} />
-          <span>Verify every copy with a checksum (reads both sides again; catches bad cables and failing drives)</span>
+          <span>Verify every copy with a checksum</span>
         </label>
         <div className="form-grid">
           <label className="field">
@@ -155,43 +154,40 @@ export default function Settings({ store }: { store: Store }) {
             <select value={settings.default_conflict} disabled={busy} onChange={(e) => save({ ...settings, default_conflict: e.target.value as ConflictPolicy })}>
               {CONFLICT_POLICIES.map((p) => <option key={p.value} value={p.value}>{p.label}</option>)}
             </select>
-            <span>{CONFLICT_POLICIES.find((p) => p.value === settings.default_conflict)?.help} Back up always shows you a conflict instead.</span>
+            <span title="Back up always shows you a conflict instead">{CONFLICT_POLICIES.find((p) => p.value === settings.default_conflict)?.help}</span>
           </label>
         </div>
-        <label className="field check">
+        <label className="field check" title="The days are chosen under Back up → Rules">
           <input type="checkbox" disabled={busy} checked={settings.notifications} onChange={(e) => save({ ...settings, notifications: e.target.checked })} />
-          <span>Windows notifications on backup days (the days are chosen under Back up → Rules)</span>
+          <span>Windows notifications on backup days</span>
         </label>
-        <label className="field check">
+        <label className="field check" title="While a backup, scan or job runs; the screen may still turn off">
           <input type="checkbox" disabled={busy} checked={settings.keep_awake} onChange={(e) => save({ ...settings, keep_awake: e.target.checked })} />
-          <span>Keep the computer awake while a backup, scan or job runs (the screen may still turn off)</span>
+          <span>Keep the computer awake while something runs</span>
         </label>
       </div>
       <div className="panel">
-        <h3 style={{ margin: 0 }}>Drives</h3>
-        <p className="small muted">Health lights, SMART and the disk tools are on each drive's panel under <b>Drives</b>.</p>
+        <div className="row"><h3 style={{ margin: 0 }}>Drives</h3><Help>Health lights, SMART and the disk tools are on each drive's panel under <b>Drives</b>.</Help></div>
         <div className="form-grid">
-          <label className="field">
+          <label className="field" title="Checked each time a drive is connected. Batches the planner made by erasing duplicates are never purged automatically: they may hold the last copy.">
             <span>Changes can be undone for</span>
             <select value={settings.trash_keep_days} disabled={busy} onChange={(e) => save({ ...settings, trash_keep_days: Number(e.target.value) })}>
               <option value={0}>ever (trash emptied only by hand)</option>
               {[7, 14, 30, 60, 90, 180, 365].map((n) => <option key={n} value={n}>{n} days</option>)}
             </select>
-            <span>Checked each time a drive is connected. Batches the planner made by erasing duplicates are never purged automatically: they may hold the last copy.</span>
           </label>
-          <label className="field check">
-            <input type="checkbox" disabled={busy} checked={settings.pause_auto_scans} onChange={(e) => save({ ...settings, pause_auto_scans: e.target.checked })} />
-            <span>Pause automatic scans (drives are not scanned when connected or when their files change; scan by hand from Drives)</span>
-          </label>
-          <label className="field">
+          <label className="field" title="Reads every file back and compares it with its checksum: the one test that catches silent corruption, and it exercises every sector. Overdue shows amber on the vault; the verify runs the next time it is connected.">
             <span>Verify each vault every</span>
             <select value={settings.verify_months} disabled={busy} onChange={(e) => save({ ...settings, verify_months: Number(e.target.value) })}>
               <option value={0}>never (only by hand)</option>
               {[3, 6, 12].map((n) => <option key={n} value={n}>{n} months</option>)}
             </select>
-            <span>A verify reads every file back and compares it with its checksum: the one test that catches silent corruption, and it exercises every sector. When it is overdue the vault shows amber and the verify runs the next time it is connected.</span>
           </label>
         </div>
+        <label className="field check" title="Drives are then not scanned when connected or when their files change; scan by hand from Drives">
+          <input type="checkbox" disabled={busy} checked={settings.pause_auto_scans} onChange={(e) => save({ ...settings, pause_auto_scans: e.target.checked })} />
+          <span>Pause automatic scans</span>
+        </label>
       </div>
       <div className="panel">
         <h3 style={{ margin: 0 }}>App</h3>
@@ -212,19 +208,17 @@ export default function Settings({ store }: { store: Store }) {
             </select>
           </label>
         </div>
-        <label className="field check">
+        <label className="field check" title="In the tray, without opening the window. The app only watches for drives and scans them while it runs; nothing is copied or erased without your approval.">
           <input type="checkbox" disabled={busy} checked={settings.start_with_windows} onChange={(e) => save({ ...settings, start_with_windows: e.target.checked })} />
-          <span>Start with Windows (in the tray, without opening the window)</span>
+          <span>Start with Windows</span>
         </label>
-        <label className="field check">
+        <label className="field check" title="Use Quit in the tray menu to stop it">
           <input type="checkbox" disabled={busy} checked={settings.close_to_tray} onChange={(e) => save({ ...settings, close_to_tray: e.target.checked })} />
-          <span>Closing the window keeps the app running in the tray (use Quit in the tray menu to stop it)</span>
+          <span>Closing the window keeps the app in the tray</span>
         </label>
-        <p className="small muted">The app only watches for drives and scans them while it runs; nothing is copied or erased without your approval.</p>
       </div>
       <div className="panel">
-        <h3 style={{ margin: 0 }}>Data</h3>
-        <p className="small muted">The catalog is the app's record of every file on every drive, plus your approvals, folder assignments and retired-vault records. Nothing below touches a file on your drives.</p>
+        <div className="row"><h3 style={{ margin: 0 }}>Data</h3><Help>The catalog is the app's record of every file on every drive, plus your approvals, folder assignments and retired-vault records. Nothing in this group touches a file on your drives.</Help></div>
         {info && (
           <dl className="kv">
             <dt>Data folder</dt><dd>{info.data_dir} <button className="btn btn-sm btn-ghost" onClick={() => api.openDataFolder().catch((e) => store.toast(errorText(e), "error"))}>Open</button></dd>
@@ -235,36 +229,35 @@ export default function Settings({ store }: { store: Store }) {
         )}
         <div className="row">
           <button className="btn" disabled={busy} onClick={checkCatalog}>Check integrity</button>
-          <button className="btn" disabled={busy} onClick={backup}>Save a copy of the catalog…</button>
+          <button className="btn" disabled={busy} title="Keep a copy on a vault now and then: if this computer is lost, it brings back the approvals, assignments and retired-vault records that are not on the drives themselves" onClick={backup}>Save a copy…</button>
           {health && <span className="small muted">{health}</span>}
         </div>
-        <p className="small muted">Keep a copy on a vault now and then: if this computer is lost, the copy brings back the approvals, assignments and retired-vault records that are not on the drives themselves.</p>
 
         <div className="maint-row">
           <div>
-            <div>Clear the proposed changes and rebuild the plan</div>
-            <div className="small muted">Drops every proposed (not yet approved) change and works them out again from the catalog. Use it when the changes under Back up look stale.</div>
+            <div>Rebuild the plan</div>
+            <div className="small muted" title="Drops every proposed (not yet approved) change and works them out again from the catalog">When the changes under Back up look stale.</div>
           </div>
           <button className="btn btn-sm" disabled={busy} onClick={() => run("plan")}>Rebuild plan</button>
         </div>
         <div className="maint-row">
           <div>
             <div>Clear finished history</div>
-            <div className="small muted">Removes finished and failed changes, scan entries older than the latest per drive, and sessions and job runs older than 90 days.</div>
+            <div className="small muted" title="Removes finished and failed changes, scan entries older than the latest per drive, and sessions and job runs older than 90 days">Finished changes, old scans, runs over 90 days.</div>
           </div>
           <button className="btn btn-sm" disabled={busy} onClick={() => run("history", "Clear the finished history? Pending and approved changes, and the latest scan of every drive, are kept.")}>Clear history</button>
         </div>
         <div className="maint-row">
           <div>
             <div>Clear temp files</div>
-            <div className="small muted">Job files left behind by the administrator helper{info ? ` (${formatCount(info.worker_temp_files)} file${info.worker_temp_files === 1 ? "" : "s"}, ${formatBytes(info.worker_temp_bytes)})` : ""}.</div>
+            <div className="small muted" title="Job files left behind by the administrator helper">{info ? `${formatCount(info.worker_temp_files)} file${info.worker_temp_files === 1 ? "" : "s"} · ${formatBytes(info.worker_temp_bytes)}` : "…"}</div>
           </div>
           <button className="btn btn-sm" disabled={busy || (info?.worker_temp_files ?? 0) === 0} onClick={() => run("worker_temp")}>Clear temp files</button>
         </div>
         <div className="maint-row">
           <div>
             <div>Compact the catalog</div>
-            <div className="small muted">Reclaims space after history has been cleared or drives removed. Runs only while nothing else is working.</div>
+            <div className="small muted" title="Reclaims space after history has been cleared or drives removed; runs only while nothing else is working">After clearing history or removing drives.</div>
           </div>
           <button className="btn btn-sm" disabled={busy} onClick={() => run("compact")}>Compact</button>
         </div>
@@ -272,7 +265,7 @@ export default function Settings({ store }: { store: Store }) {
           <div className="maint-row">
             <div>
               <div>Remove old damaged catalogs</div>
-              <div className="small muted">{formatCount(info!.quarantined_catalogs)} earlier catalog{info!.quarantined_catalogs === 1 ? "" : "s"} moved aside after a failed integrity check are still in the data folder.</div>
+              <div className="small muted" title="Moved aside after a failed integrity check; still in the data folder">{formatCount(info!.quarantined_catalogs)} in the data folder.</div>
             </div>
             <button className="btn btn-sm" disabled={busy} onClick={() => run("quarantined", "Delete the old damaged catalog files for good? They cannot be opened by the app any more.")}>Remove</button>
           </div>
@@ -284,17 +277,18 @@ export default function Settings({ store }: { store: Store }) {
         <div className="maint-row">
           <div>
             <div>Reset settings to defaults</div>
-            <div className="small muted">Everything on this page goes back to how it was installed. Drives, catalog, approvals and jobs are untouched.</div>
+            <div className="small muted">Drives, catalog, approvals and jobs stay.</div>
           </div>
           <button className="btn btn-sm" disabled={busy} onClick={resetSettings}>Reset settings</button>
         </div>
         <div className="maint-row">
           <div>
             <div>Start the catalog over</div>
-            <div className="small muted">Moves the current catalog aside and starts empty. Drives are re-registered from their marker files when connected and rescanned. Approvals, folder assignments and retired-vault records are lost unless you saved a copy above. No file on any drive is touched.</div>
+            <div className="small muted" title="The current catalog is moved aside. Drives come back from their marker files when connected and are rescanned. Approvals, folder assignments and retired-vault records are lost unless you saved a copy. No file on any drive is touched.">Starts empty; approvals and assignments are lost unless saved.</div>
           </div>
           <button className="btn btn-sm btn-danger" disabled={busy} onClick={resetCatalog}>Reset catalog</button>
         </div>
+      </div>
       </div>
     </div>
   );

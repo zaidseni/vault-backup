@@ -167,7 +167,7 @@ export function DriveName({ l, health, where = true }: { l: Location; health?: D
     <span className="drive-name">
       <HealthLight health={health} online={l.online} />
       <OnlineDot online={l.online} />
-      <b>{l.name}</b>
+      <b className="name" title={l.name}>{l.name}</b>
       <KindBadge kind={l.kind} retired={l.retired_vault} />
       {where && <span className="small muted nowrap">{whereNow(l)}</span>}
     </span>

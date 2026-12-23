@@ -35,6 +35,11 @@ export function formatMtime(secs: number | null | undefined): string {
   return formatDate(new Date(secs * 1000).toISOString());
 }
 
+/** "Sunday 3 January" for a YYYY-MM-DD date. */
+export function dayLabel(iso: string): string {
+  return new Date(`${iso}T12:00:00`).toLocaleDateString(undefined, { weekday: "long", day: "numeric", month: "long" });
+}
+
 export function timeAgo(iso: string | null | undefined): string {
   if (!iso) return "never";
   const then = new Date(iso).getTime();

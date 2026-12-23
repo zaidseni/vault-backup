@@ -1,26 +1,29 @@
 import { useCallback, useEffect, useState } from "react";
-import { api, errorText, type Rule, type RuleInput, type Settings as SettingsData } from "../api";
-import { formatBytes, formatCount, formatDate, timeAgo } from "../format";
+import { api, errorText, type Recommendation, type Rule, type RuleInput, type Settings as SettingsData } from "../api";
+import { dayLabel, formatBytes, formatCount, formatDate, timeAgo } from "../format";
 import { locationById, type Store } from "../store";
 import { Empty, Help, KindBadge, OnlineDot, PageHead } from "../components/ui";
+import { sortBy, Th, useContextMenu, useSort, type MenuItem } from "../components/desk";
 import Jobs from "./Jobs";
 
 const STANDARD = ["Music", "Documents", "Pictures", "Movies", "Videos", "Others", "Unprocessed"];
 
-const SUNDAYS: { n: number; label: string }[] = [
-  { n: 1, label: "1st Sunday" },
-  { n: 2, label: "2nd Sunday" },
-  { n: 3, label: "3rd Sunday" },
-  { n: 4, label: "4th Sunday" },
-  { n: 5, label: "5th Sunday (when the month has one)" },
+const SUNDAYS: { n: number; label: string; title: string }[] = [
+  { n: 1, label: "1st", title: "First Sunday of the month" },
+  { n: 2, label: "2nd", title: "Second Sunday" },
+  { n: 3, label: "3rd", title: "Third Sunday" },
+  { n: 4, label: "4th", title: "Fourth Sunday" },
+  { n: 5, label: "5th", title: "Fifth Sunday, in the months that have one" },
 ];
 
 /** Which Sundays the app reminds you to connect a vault; part of the Rules tab because it defines when the loop runs. */
 function BackupDays({ store }: { store: Store }) {
   const [settings, setSettings] = useState<SettingsData | null>(null);
+  const [rec, setRec] = useState<Recommendation | null>(null);
   const [busy, setBusy] = useState(false);
   useEffect(() => {
     api.getSettings().then(setSettings).catch((e) => store.toast(errorText(e), "error"));
+    api.recommendation().then(setRec).catch(() => setRec(null));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   const toggle = async (n: number) => {
@@ -31,6 +34,7 @@ function BackupDays({ store }: { store: Store }) {
     setBusy(true);
     try {
       setSettings(await api.setSettings(next));
+      api.recommendation().then(setRec).catch(() => {});
     } catch (e) {
       store.toast(errorText(e), "error");
       setSettings(await api.getSettings().catch(() => settings));
@@ -39,20 +43,27 @@ function BackupDays({ store }: { store: Store }) {
     }
   };
   if (!settings) return null;
+  const chosen = settings.recommend_weeks;
   return (
-    <section>
-      <div className="section-head"><div className="row"><h2>Backup days</h2><Help>On these Sundays the app says which vault to connect, together with the device or staging drive that holds its waiting files. If the computer is off that day, the reminder comes the next time the app runs within that week. Windows notifications for it are switched in Settings.</Help></div></div>
-      <div className="chips">
+    <div className="panel">
+      <div className="row-between">
+        <div className="row"><h3 style={{ margin: 0 }}>Backup days</h3><Help>On these Sundays the app says which vault to connect, with the device or staging drive that holds its waiting files. If the computer is off that day, the reminder comes the next time the app runs that week. Windows notifications for it are switched in Settings → Backing up.</Help></div>
+        <span className="small muted">Sundays of the month</span>
+      </div>
+      <div className="days" role="group" aria-label="Backup Sundays">
         {SUNDAYS.map((s) => (
-          <label key={s.n} className={`chip ${settings.recommend_weeks.includes(s.n) ? "chip-active" : ""}`}>
-            <input type="checkbox" disabled={busy} checked={settings.recommend_weeks.includes(s.n)} onChange={() => toggle(s.n)} />
-            <span>{s.label}</span>
-          </label>
+          <button key={s.n} type="button" className={`day ${chosen.includes(s.n) ? "on" : ""}`} disabled={busy} title={s.title} aria-pressed={chosen.includes(s.n)} onClick={() => toggle(s.n)}>
+            <b>{s.label}</b>
+            <span>Sun</span>
+          </button>
         ))}
       </div>
-      {settings.recommend_weeks.length === 0 && <div className="callout warn" style={{ marginTop: 10 }}>No backup day chosen: the app will not remind you. Home still shows what is waiting.</div>}
-      {settings.last_recommended && <p className="small muted" style={{ margin: "8px 0 0" }}>Last reminder: {formatDate(settings.last_recommended)}</p>}
-    </section>
+      <dl className="kv">
+        <dt>Next</dt><dd>{rec?.backup_day ? "today" : rec?.next_backup_day ? dayLabel(rec.next_backup_day) : chosen.length === 0 ? <span className="warn">none chosen</span> : "…"}</dd>
+        <dt>Last reminder</dt><dd>{settings.last_recommended ? formatDate(settings.last_recommended) : <span className="muted">never</span>}</dd>
+      </dl>
+      {chosen.length === 0 && <div className="callout warn">No backup day chosen: no reminders. Home still shows what is waiting.</div>}
+    </div>
   );
 }
 
@@ -139,18 +150,19 @@ export default function Rules({ store }: { store: Store }) {
   const proposed = rules?.filter((r) => r.status === "proposed") ?? [];
   const active = rules?.filter((r) => r.status === "active") ?? [];
   const dismissed = rules?.filter((r) => r.status === "dismissed") ?? [];
+  const sorter = useSort("rules", { col: "device", dir: 1 });
+  const ctx = useContextMenu();
+  const sortedActive = sortBy(active, sorter.sort, { device: (r) => r.device_name, folder: (r) => r.folder, vault: (r) => r.vault_name ?? "", waiting: (r) => r.waiting_files, last: (r) => r.last_copy ?? "" });
 
   return (
     <div className="page">
-      <PageHead
-        title="Backup rules"
-        help={<>A rule says where one folder of one device goes: <i>Pictures on PHONE → Big vault</i>. The app proposes a rule for every folder it finds on a device, following your folder assignments, then the vault that already holds that folder, then free space. Accepted rules steer the planner; <b>Copy now</b> approves the planner's copies for that folder and applies them, straight to the vault when it is connected, to the staging drive while it is away. Rules only add and update files; nothing is ever erased by a rule.</>}
-      >
+      <PageHead title="Backup rules" help={<>A rule says where one folder of one device goes: <i>Pictures on PHONE → Big vault</i>. The app proposes one for every folder it finds on a device: your folder assignment first, then the vault that already holds that folder, then free space. <b>Copy now</b> approves the planner's copies for that folder and applies them, straight to the vault when it is connected, to the staging drive while it is away. Rules only add and update files; nothing is ever erased by a rule.</>}>
         <button className="btn btn-primary" disabled={devices.length === 0 || vaults.length === 0} onClick={() => (draft ? setDraft(null) : newDraft())}>{draft ? "Close" : "+ Rule"}</button>
       </PageHead>
 
-      <BackupDays store={store} />
-
+      <div className="rules-grid">
+      {ctx.menu}
+      <div className="rules-main">
       {draft && (
         <div className="panel">
           <h3 style={{ margin: 0 }}>{draft.id ? "Edit rule" : "New rule"}</h3>
@@ -180,8 +192,8 @@ export default function Rules({ store }: { store: Store }) {
               <Help>Copies and updates only, started right after the device's scan; the result shows as a notice and in the drive's history. Off by default: the app asks each time.</Help>
             </label>
             <label className="span-2">
-              <span>Leave out (one pattern per line, e.g. <code>*.tmp</code> or <code>Screenshots/</code>)</span>
-              <textarea rows={3} value={draft.excludesText} onChange={(e) => setDraft({ ...draft, excludesText: e.target.value })} />
+              <span title="One name or pattern per line">Leave out</span>
+              <textarea rows={3} value={draft.excludesText} placeholder={"*.tmp\nScreenshots/"} onChange={(e) => setDraft({ ...draft, excludesText: e.target.value })} />
             </label>
           </div>
           <div className="row-end">
@@ -194,7 +206,7 @@ export default function Rules({ store }: { store: Store }) {
       {rules === null ? (
         <div className="muted">Loading…</div>
       ) : devices.length === 0 ? (
-        <Empty title="No device registered">Rules appear once a device with a "to Backup" folder has been scanned.</Empty>
+        <Empty title="No device registered">Scan a device with a “to Backup” folder first.</Empty>
       ) : (
         <>
           {proposed.length > 0 && (
@@ -225,21 +237,27 @@ export default function Rules({ store }: { store: Store }) {
             ) : (
               <table className="table compact">
                 <thead>
-                  <tr><th>Device</th><th>Folder</th><th>Vault</th><th className="right">Waiting</th><th>Auto-run</th><th>Last copy</th><th></th></tr>
+                  <tr><Th col="device" s={sorter}>Device</Th><Th col="folder" s={sorter}>Folder</Th><Th col="vault" s={sorter}>Vault</Th><Th col="waiting" s={sorter} className="right">Waiting</Th><th>Auto-run</th><Th col="last" s={sorter}>Last copy</Th><th></th></tr>
                 </thead>
                 <tbody>
-                  {active.map((r) => {
+                  {sortedActive.map((r) => {
                     const device = locationById(store, r.device_location_id);
                     const vault = r.vault_location_id ? locationById(store, r.vault_location_id) : undefined;
                     const staging = store.locations.find((l) => l.kind === "staging" && l.online);
                     const canRun = !!device?.online && (!!vault?.online || !!staging);
                     const label = vault?.online ? "Copy now" : staging ? "Stage now" : "Copy now";
                     const why = !device?.online ? `Connect ${r.device_name}` : !vault?.online && !staging ? `Connect ${r.vault_name ?? "a vault"} or the staging drive` : vault?.online ? `Copy straight to ${r.vault_name}` : `${r.vault_name ?? "The vault"} is away: put the files on ${staging?.name} for now`;
+                    const items: MenuItem[] = [
+                      { label, primary: true, disabled: busy || !canRun || r.waiting_files === 0, title: why, onClick: () => run(r) },
+                      { label: "Edit", disabled: busy, onClick: () => edit(r) },
+                      "-",
+                      { label: "Remove", danger: true, disabled: busy, title: "Leave this folder out of backups (the rule can be restored)", onClick: () => dismiss(r) },
+                    ];
                     return (
-                      <tr key={r.id}>
-                        <td className="nowrap"><OnlineDot online={!!device?.online} /> {r.device_name}</td>
+                      <tr key={r.id} className="pick" onContextMenu={(e) => ctx.open(e, items)} onDoubleClick={() => edit(r)}>
+                        <td className="nowrap"><OnlineDot online={!!device?.online} /> <span className="name" title={r.device_name}>{r.device_name}</span></td>
                         <td className="strong">{r.folder}</td>
-                        <td className="nowrap">{vault ? <><OnlineDot online={vault.online} /> {vault.name}</> : <span className="muted">by assignment / free space</span>}</td>
+                        <td className="nowrap">{vault ? <><OnlineDot online={vault.online} /> <span className="name" title={vault.name}>{vault.name}</span></> : <span className="muted">by assignment / free space</span>}</td>
                         <td className="right nowrap small" title={`${formatCount(r.files)} files on the device, ${formatBytes(r.bytes)}`}>{r.waiting_files > 0 ? <><b>{formatCount(r.waiting_files)}</b> · {formatBytes(r.waiting_bytes)}</> : <span className="muted">all on a vault</span>}</td>
                         <td className="small muted">{r.auto_run ? "yes" : "asks"}{r.excludes.length > 0 && <span title={r.excludes.join("\n")}> · {r.excludes.length} left out</span>}</td>
                         <td className="small muted nowrap">{r.last_copy ? timeAgo(r.last_copy) : "never"}</td>
@@ -280,10 +298,15 @@ export default function Rules({ store }: { store: Store }) {
       <section>
         <button className="group-head" onClick={() => setShowJobs((v) => !v)} aria-expanded={showJobs}>
           <span className={`chev ${showJobs ? "open" : ""}`}>▶</span>
-          <b>Manual jobs</b> <span className="muted">· {store.jobs.length} · copy any folder to any drive, outside the rules</span>
+          <b title="Copy any folder to any drive, outside the rules">Manual jobs</b> <span className="muted">· {store.jobs.length}</span>
         </button>
         {showJobs && <Jobs store={store} embedded />}
       </section>
+      </div>
+      <aside className="aside">
+        <BackupDays store={store} />
+      </aside>
+      </div>
     </div>
   );
 }

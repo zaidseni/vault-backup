@@ -93,12 +93,22 @@ export default function App() {
     localStorage.setItem("vb-sidebar", c ? "open" : "collapsed");
     return !c;
   }), []);
+  // Keyboard layer (Windows UX guide: Ctrl+letter and function keys for the
+  // frequent commands, shown in the tooltips). Pages pick up the F-keys as
+  // window events so the shell needs to know nothing about them.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.ctrlKey && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "b") {
-        e.preventDefault();
-        toggleSidebar();
+      const inField = !!(e.target as HTMLElement)?.closest?.("input, textarea, select, [contenteditable]");
+      if (e.ctrlKey && !e.shiftKey && !e.altKey) {
+        const k = e.key.toLowerCase();
+        if (k === "b") { e.preventDefault(); toggleSidebar(); return; }
+        if (k === "f") { e.preventDefault(); setPage("library"); window.dispatchEvent(new CustomEvent("vb:find")); return; }
+        const n = Number(e.key);
+        if (n >= 1 && n <= SECTIONS.length) { e.preventDefault(); setPage(SECTIONS[n - 1].pages[0]); return; }
+        return;
       }
+      if (e.key === "F5") { e.preventDefault(); window.dispatchEvent(new CustomEvent("vb:rescan")); return; }
+      if (e.key === "F2" && !inField) { e.preventDefault(); window.dispatchEvent(new CustomEvent("vb:rename")); }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -357,7 +367,7 @@ export default function App() {
         </div>
         <nav>
           {SECTIONS.map((n, i) => (
-            <button key={n.id} className={`nav-item ${sectionOf(page).id === n.id ? "active" : ""} ${i === 3 ? "nav-gap" : ""}`} title={collapsed ? n.label : undefined} onClick={() => setPage(n.pages[0])}>
+            <button key={n.id} className={`nav-item ${sectionOf(page).id === n.id ? "active" : ""} ${i === 3 ? "nav-gap" : ""}`} title={`${n.label} (Ctrl+${i + 1})`} onClick={() => setPage(n.pages[0])}>
               <span className="nav-icon">{n.icon}</span>
               <span className="nav-label">{n.label}</span>
               {n.id === "backup" && waiting > 0 && <span className="nav-badge">{waiting > 999 ? "999+" : waiting}</span>}

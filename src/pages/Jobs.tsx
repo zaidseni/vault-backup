@@ -164,30 +164,30 @@ export default function Jobs({ store, embedded = false }: { store: Store; embedd
                 <input type="radio" checked={editing.mode === "add"} onChange={() => setEditing({ ...editing, mode: "add" as JobMode })} />
                 <div>
                   <b>Add & update</b>
-                  <div className="small muted">Copy new and changed files. Never removes anything from the vault.</div>
+                  <div className="small muted">New and changed files; nothing removed.</div>
                 </div>
               </label>
               <label className="radio">
                 <input type="radio" checked={editing.mode === "mirror"} onChange={() => setEditing({ ...editing, mode: "mirror" as JobMode })} />
                 <div>
                   <b>Mirror</b>
-                  <div className="small muted">Vault becomes an exact copy. Files deleted at the source move to a dated trash folder on the vault.</div>
+                  <div className="small muted" title="Files deleted at the source move to a dated trash folder on the vault">Exact copy; removals go to the trash.</div>
                 </div>
               </label>
             </div>
             <label className="check span-2">
               <input type="checkbox" checked={editing.verify} onChange={(e) => setEditing({ ...editing, verify: e.target.checked })} />
-              <span>Verify every copy with a checksum (slower, catches corrupted copies and bad cables)</span>
+              <span title="Slower; catches corrupted copies and bad cables">Verify every copy with a checksum</span>
             </label>
             <label className="span-2">
               <span>When a file is already at the destination</span>
               <select value={editing.on_conflict} onChange={(e) => setEditing({ ...editing, on_conflict: e.target.value as ConflictPolicy })}>
                 {CONFLICT_POLICIES.map((p) => <option key={p.value} value={p.value}>{p.label}</option>)}
               </select>
-              <div className="small muted">{CONFLICT_POLICIES.find((p) => p.value === editing.on_conflict)?.help} A replaced file goes to the destination's trash folder first.</div>
+              <div className="small muted" title="A replaced file goes to the destination's trash folder first">{CONFLICT_POLICIES.find((p) => p.value === editing.on_conflict)?.help}</div>
             </label>
             <label className="span-2">
-              <span>Exclude (one per line, names or patterns like *.iso or Cache/)</span>
+              <span title="One name or pattern per line">Exclude</span>
               <textarea
                 rows={3}
                 value={excludesText}

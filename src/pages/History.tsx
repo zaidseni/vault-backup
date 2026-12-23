@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useState } from "react";
+import { Fragment, useEffect, useMemo, useState } from "react";
 import { confirm } from "@tauri-apps/plugin-dialog";
 import { api, errorText, type Change, type JobProgress, type ScanProgress, type Session } from "../api";
 import { actionLabel, formatBytes, formatCount, formatDate } from "../format";
 import { locationById, type Page, type Store } from "../store";
 import { Empty, Help, PageHead, Progress } from "../components/ui";
+import { sortBy, Th, useContextMenu, useSort, type MenuItem } from "../components/desk";
 
 interface Row {
   key: string;
@@ -96,6 +97,14 @@ function RunningNow({ store }: { store: Store }) {
   );
 }
 
+/** "4 min" between two timestamps. */
+function duration(from: string, to: string): string {
+  const s = Math.max(0, Math.round((new Date(to).getTime() - new Date(from).getTime()) / 1000));
+  if (s < 60) return `${s} s`;
+  if (s < 3600) return `${Math.round(s / 60)} min`;
+  return `${Math.floor(s / 3600)} h ${Math.round((s % 3600) / 60)} min`;
+}
+
 /** "will put back 2 files, remove 312; 7 cannot be undone (trash emptied)" */
 function undoSentence(p: { put_back: number; remove: number; gone: number; undone: number; gone_why: string[] }): string {
   const parts: string[] = [];
@@ -110,6 +119,9 @@ function undoSentence(p: { put_back: number; remove: number; gone: number; undon
 function Sessions({ store }: { store: Store }) {
   const [sessions, setSessions] = useState<Session[] | null>(null);
   const [busy, setBusy] = useState<number | null>(null);
+  const [openId, setOpenId] = useState<number | null>(null);
+  const sorter = useSort("sessions", { col: "started", dir: -1 });
+  const ctx = useContextMenu();
   const refreshKey = store.plan?.done ?? 0;
   useEffect(() => {
     api.listSessions(200).then(setSessions).catch((e) => { store.toast(errorText(e), "error"); setSessions([]); });
@@ -142,57 +154,98 @@ function Sessions({ store }: { store: Store }) {
   };
 
   const undoable = (s: Session) => s.copied + s.replaced + s.erased + s.released > 0;
+  const openChanges = (s: Session) => { sessionFilter.set(s.id); store.go("changes"); };
+  const rows = sortBy(sessions ?? [], sorter.sort, {
+    drive: (s) => s.location_name,
+    started: (s) => s.started_at,
+    result: (s) => s.status,
+    changes: (s) => s.copied + s.replaced + s.erased + s.released,
+    size: (s) => s.bytes,
+  });
+  const items = (s: Session): MenuItem[] => [
+    { label: "Changes", primary: true, title: "Every change of this session, one per row", onClick: () => openChanges(s) },
+    { label: "Undo…", disabled: !undoable(s) || s.status === "running" || busy === s.id, title: "Put back what it replaced or erased and remove what it copied, newest first, as far as the trash allows", onClick: () => undo(s) },
+    "-",
+    { label: "Open drive", onClick: () => { store.setFocusDrive(s.location_id); store.go("locations"); } },
+  ];
   return (
     <section>
-      <div className="section-head"><h2>Sessions</h2></div>
+      <div className="section-head"><h2 title="Click a row for its counts, double-click for its changes, right-click for actions">Sessions</h2></div>
+      {ctx.menu}
       {sessions && sessions.length === 0 && (
-        <Empty title="No sessions yet">A session is recorded each time you apply approved changes on a vault, the staging drive or the cloud folder.</Empty>
+        <Empty title="No sessions yet">Recorded when approved changes are applied.</Empty>
       )}
       {sessions && sessions.length > 0 && (
-        <table className="table">
+        <table className="table compact sessions">
           <thead>
             <tr>
-              <th>Drive</th>
-              <th>Started</th>
-              <th>Finished</th>
-              <th>Result</th>
-              <th className="right">Copied</th>
-              <th className="right">Replaced</th>
-              <th className="right">Erased</th>
-              <th className="right">Released</th>
-              <th className="right">Waiting</th>
-              <th className="right">Failed</th>
-              <th className="right">Size</th>
-              <th></th>
+              <th className="chev-col" />
+              <Th col="drive" s={sorter}>Drive</Th>
+              <Th col="started" s={sorter}>Started</Th>
+              <Th col="result" s={sorter}>Result</Th>
+              <Th col="changes" s={sorter}>Changes</Th>
+              <Th col="size" s={sorter} className="right">Size</Th>
             </tr>
           </thead>
           <tbody>
-            {sessions.map((s) => (
-              <tr key={s.id}>
-                <td className="strong">{s.location_name}</td>
-                <td className="small">{formatDate(s.started_at)}</td>
-                <td className="small">{formatDate(s.finished_at)}</td>
-                <td className="small"><span className={`status status-${s.status}`}>{s.status.replace(/_/g, " ")}</span></td>
-                <td className="right">{formatCount(s.copied)}</td>
-                <td className="right">{formatCount(s.replaced)}</td>
-                <td className="right">{formatCount(s.erased)}</td>
-                <td className="right">{formatCount(s.released)}</td>
-                <td className="right">{formatCount(s.waiting)}</td>
-                <td className="right">{formatCount(s.failed)}</td>
-                <td className="right">{formatBytes(s.bytes)}</td>
-                <td className="right">
-                  <div className="row" style={{ justifyContent: "flex-end" }}>
-                    <button className="btn btn-sm btn-ghost" title="Every change of this session, one per row" onClick={() => { sessionFilter.set(s.id); store.go("changes"); }}>Changes</button>
-                    {undoable(s) && s.status !== "running" && <button className="btn btn-sm" disabled={busy === s.id} title="Put back what this session replaced or erased and remove what it copied, newest first, as far as the trash still allows" onClick={() => undo(s)}>{busy === s.id ? "Undoing…" : "Undo…"}</button>}
-                  </div>
-                </td>
-              </tr>
-            ))}
+            {rows.map((s) => {
+              const open = openId === s.id;
+              return (
+                <Fragment key={s.id}>
+                  <tr className={`pick ${open ? "open" : ""}`} onClick={() => setOpenId(open ? null : s.id)} onDoubleClick={() => openChanges(s)} onContextMenu={(e) => ctx.open(e, items(s))}>
+                    <td className="chev-col"><span className={`chev ${open ? "open" : ""}`}>▶</span></td>
+                    <td><span className="name" title={s.location_name}>{s.location_name}</span></td>
+                    <td className="small nowrap" title={s.finished_at ? `finished ${formatDate(s.finished_at)}, took ${duration(s.started_at, s.finished_at)}` : "running"}>{formatDate(s.started_at)}</td>
+                    <td className="small"><span className={`status status-${s.status}`}>{s.status.replace(/_/g, " ")}</span></td>
+                    <td className="small" title={breakdown(s)}>{summary(s)}</td>
+                    <td className="right nowrap small">{formatBytes(s.bytes)}</td>
+                  </tr>
+                  {open && (
+                    <tr className="detail">
+                      <td />
+                      <td colSpan={5}>
+                        <div className="detail-grid">
+                          <dl className="kv">
+                            <dt>Copied</dt><dd>{formatCount(s.copied)}</dd>
+                            <dt>Replaced</dt><dd>{formatCount(s.replaced)}</dd>
+                            <dt>Erased</dt><dd>{formatCount(s.erased)}</dd>
+                            <dt>Released</dt><dd>{formatCount(s.released)}</dd>
+                          </dl>
+                          <dl className="kv">
+                            <dt>Waiting</dt><dd title="Changes that still need a drive that was not connected">{formatCount(s.waiting)}</dd>
+                            <dt>Failed</dt><dd className={s.failed ? "warn" : ""}>{formatCount(s.failed)}</dd>
+                            <dt>Finished</dt><dd>{s.finished_at ? `${formatDate(s.finished_at)} · ${duration(s.started_at, s.finished_at)}` : "running"}</dd>
+                            <dt>Drive</dt><dd><button className="link-btn" onClick={() => { store.setFocusDrive(s.location_id); store.go("locations"); }}>{s.location_name}</button></dd>
+                          </dl>
+                          <div className="row">
+                            <button className="btn btn-sm" title="Every change of this session, one per row" onClick={() => openChanges(s)}>Changes</button>
+                            {undoable(s) && s.status !== "running" && <button className="btn btn-sm btn-ghost" disabled={busy === s.id} title="Put back what this session replaced or erased and remove what it copied, newest first, as far as the trash still allows" onClick={() => undo(s)}>{busy === s.id ? "Undoing…" : "Undo…"}</button>}
+                          </div>
+                        </div>
+                      </td>
+                    </tr>
+                  )}
+                </Fragment>
+              );
+            })}
           </tbody>
         </table>
       )}
     </section>
   );
+}
+
+/** "12 copied · 3 replaced · 1 failed", only the counts that are not zero. */
+function summary(s: Session) {
+  const parts: { n: number; word: string; cls?: string }[] = [
+    { n: s.copied, word: "copied" }, { n: s.replaced, word: "replaced" }, { n: s.erased, word: "erased" }, { n: s.released, word: "released" },
+    { n: s.waiting, word: "waiting", cls: "muted" }, { n: s.failed, word: "failed", cls: "warn" },
+  ].filter((p) => p.n > 0);
+  if (parts.length === 0) return <span className="muted">nothing changed</span>;
+  return parts.map((p, i) => <span key={p.word} className={p.cls}>{i > 0 ? " · " : ""}{formatCount(p.n)} {p.word}</span>);
+}
+function breakdown(s: Session): string {
+  return `${formatCount(s.copied)} copied, ${formatCount(s.replaced)} replaced, ${formatCount(s.erased)} erased, ${formatCount(s.released)} released, ${formatCount(s.waiting)} waiting, ${formatCount(s.failed)} failed · ${formatBytes(s.bytes)}`;
 }
 
 /** The session the Change log opens filtered on, handed over from Sessions. */
@@ -232,6 +285,8 @@ function ChangeLog({ store }: { store: Store }) {
     }
   };
   const drives = store.locations.filter((l) => l.kind !== "device");
+  const sorter = useSort("changes", { col: "when", dir: -1 });
+  const sorted = sortBy(shown, sorter.sort, { when: (c) => c.at, drive: (c) => c.location_name, what: (c) => c.kind, file: (c) => c.rel_path, size: (c) => c.size ?? 0 });
   return (
     <section>
       <div className="section-head">
@@ -255,28 +310,28 @@ function ChangeLog({ store }: { store: Store }) {
         </div>
       </div>
       {changes && changes.length === 0 && (
-        <Empty title="No changes yet">Each copy, replacement, erasure or release the app carries out is logged here from now on, with its undo.</Empty>
+        <Empty title="No changes yet">Every copy, replacement, erasure or release lands here, with its undo.</Empty>
       )}
       {changes && changes.length > 0 && shown.length === 0 && <div className="small muted">Nothing matches these filters.</div>}
       {shown.length > 0 && (
         <table className="table compact changes">
           <thead>
             <tr>
-              <th>When</th>
-              <th>Drive</th>
-              <th>What</th>
-              <th>File</th>
+              <Th col="when" s={sorter}>When</Th>
+              <Th col="drive" s={sorter}>Drive</Th>
+              <Th col="what" s={sorter}>What</Th>
+              <Th col="file" s={sorter}>File</Th>
               <th>From</th>
               <th>Why</th>
-              <th className="right">Size</th>
+              <Th col="size" s={sorter} className="right">Size</Th>
               <th>Undo</th>
             </tr>
           </thead>
           <tbody>
-            {shown.map((c) => (
+            {sorted.map((c) => (
               <tr key={c.id} className={c.undone_at ? "muted" : ""}>
                 <td className="small nowrap">{formatDate(c.at)}</td>
-                <td className="strong">{c.location_name}</td>
+                <td><span className="name" title={c.location_name}>{c.location_name}</span></td>
                 <td className="small nowrap">{actionLabel(c.kind)}</td>
                 <td className="mono small ellipsis" title={c.rel_path}>{c.rel_path}</td>
                 <td className="small">{c.kind === "delete" || c.kind === "release" ? (c.source_name ? `copy kept on ${c.source_name}` : "") : c.source_name ?? ""}</td>

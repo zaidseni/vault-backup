@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { api, errorText, type Action, type ActionStatus, type FolderVault, type Recommendation, type Settings as SettingsData, type TargetPlan } from "../api";
-import { actionLabel, actionStatusLabel, formatBytes, formatCount, formatDate, timeAgo } from "../format";
+import { actionLabel, actionStatusLabel, dayLabel, formatBytes, formatCount, formatDate, timeAgo } from "../format";
 import { askDisconnect, locationById, PauseButton, type Store } from "../store";
 import { Empty, Help, KindBadge, OnlineDot, PageHead, Progress, ScanBar } from "../components/ui";
 
@@ -26,10 +26,6 @@ const FILTERS: { value: ActionStatus | ""; label: string }[] = [
   { value: "done", label: "Done" },
   { value: "", label: "Everything" },
 ];
-
-function dayLabel(iso: string): string {
-  return new Date(`${iso}T12:00:00`).toLocaleDateString(undefined, { weekday: "long", day: "numeric", month: "long" });
-}
 
 function list(names: string[]): string {
   if (names.length <= 1) return names.join("");
@@ -220,7 +216,7 @@ export default function Pending({ store }: { store: Store }) {
       </div>
 
       {targets.length === 0 ? (
-        <Empty title="No vault or staging drive yet">Register a vault under <b>Drives</b> or plug one in and answer the prompt. The steps light up from there.</Empty>
+        <Empty title="No vault or staging drive yet">Register one under <b>Drives</b>.</Empty>
       ) : (
         <>
           {section("connect", (
@@ -240,14 +236,14 @@ export default function Pending({ store }: { store: Store }) {
                         {t.online
                           ? "connected"
                           : waiting > 0
-                            ? <>{plural(waiting, "change")} wait for it{r && r.sources.length > 0 ? <> · connect it together with {list(r.sources.map((s) => s.name))}</> : null}</>
+                            ? <>{plural(waiting, "change")} waiting{r && r.sources.length > 0 ? <> · with {list(r.sources.map((s) => s.name))}</> : null}</>
                             : `nothing waiting · seen ${timeAgo(loc?.last_seen)}`}
                       </span>
                     </div>
                   );
                 })}
               </div>
-              {online.length === 0 && <div className="small muted">The rest of the page waits for a drive.</div>}
+              
             </>
           ))}
 
@@ -271,7 +267,7 @@ export default function Pending({ store }: { store: Store }) {
                   <button className="btn btn-sm btn-ghost" disabled={!!runningOn(l.id)} title="Also reads every file and checks it against its stored checksum: slow, catches silent corruption" onClick={() => scan(l.id, true)}>Deep scan</button>
                 </div>
               ))}
-              {scanning.length === 0 && !store.locations.some((l) => l.online && l.kind !== "ignored") && <div className="small muted">Connect a drive first. Vaults and the staging drive are scanned on their own when they appear.</div>}
+              {scanning.length === 0 && !store.locations.some((l) => l.online && l.kind !== "ignored") && <div className="small muted">Connect a drive first.</div>}
             </>
           ))}
 
@@ -325,7 +321,7 @@ export default function Pending({ store }: { store: Store }) {
                 </div>
               ))}
               {decideTargets.length === 0 && applyReady.length === 0 && waitingOffline.length === 0 && (
-                <div className="small muted">Nothing to decide. Changes are proposed after a scan finds something new.</div>
+                <div className="small muted">Nothing to decide.</div>
               )}
 
               {reviewTarget && (
@@ -431,15 +427,15 @@ export default function Pending({ store }: { store: Store }) {
                 return (
                   <div key={t.location_id} className="target-row">
                     <OnlineDot online />
-                    <span><b>{t.name}</b>: {plural(t.approved, "approved change")} ({formatBytes(t.bytes)}) ready.{held ? " Windows wants to check this disk first; copies to it wait (Drives → Drive tools → Scan and repair)." : ""}</span>
+                    <span><b>{t.name}</b>: {plural(t.approved, "approved change")} ({formatBytes(t.bytes)}) ready.{held ? <span className="warn" title="Windows wants to check this disk first; copies to it wait. Drives → Tools → Scan and repair."> Held by Windows.</span> : ""}</span>
                     <span className="grow" />
                     <button className="btn btn-sm btn-primary" disabled={busy || !!held} onClick={() => act(() => api.applyActions(t.location_id), `Applying changes on ${t.name}…`)}>Apply approved</button>
                   </div>
                 );
               })}
-              {!copying && applyReady.length === 0 && <div className="small muted">Nothing to copy. Approved changes are applied here, to the drive they belong on.</div>}
-              {(copying || applyReady.length > 0) && settings && (
-                <div className="small muted">{settings.keep_awake ? "The computer stays awake until the copies are done; the screen may still turn off." : "The computer may go to sleep while copying. Turn on Keep awake in Settings to prevent it."}</div>
+              {!copying && applyReady.length === 0 && <div className="small muted">Nothing to copy.</div>}
+              {(copying || applyReady.length > 0) && settings && !settings.keep_awake && (
+                <div className="small muted">The computer may sleep while copying (Settings → Keep awake).</div>
               )}
             </>
           ))}
@@ -455,14 +451,14 @@ export default function Pending({ store }: { store: Store }) {
                     <OnlineDot online />
                     <b>{t.name}</b>
                     <KindBadge kind={t.kind} />
-                    <span className="small muted ellipsis">{blocked ? "busy writing; eject when it is done" : scanningIt ? "being scanned; the scan is stopped if you eject" : undecided ? `${plural(t.pending + t.approved, "change")} still waiting; you can eject anyway` : "nothing left to do on it"}</span>
+                    <span className="small muted ellipsis">{blocked ? "busy writing" : scanningIt ? "scanning" : undecided ? `${plural(t.pending + t.approved, "change")} still waiting` : "done"}</span>
                     <span className="grow" />
                     <button className="btn btn-sm" disabled={!!blocked} title="Stop the app's work on it and eject it, with or without refreshing its record" onClick={() => disconnect(t)}>Safe disconnect</button>
                   </div>
                 );
               })}
               {online.filter((t) => t.kind !== "cloud").length === 0 && (
-                <div className="small muted">{waitingOffline.length > 0 ? `Nothing to eject. Next: connect ${list(waitingOffline.map((t) => t.name))}.` : "Nothing to eject. Done for today."}</div>
+                <div className="small muted">{waitingOffline.length > 0 ? `Next: connect ${list(waitingOffline.map((t) => t.name))}.` : "Done for today."}</div>
               )}
             </>
           ))}

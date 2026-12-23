@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, errorText, type FolderProtection, type Recommendation, type Rule, type Session } from "../api";
-import { formatBytes, formatCount, formatDate, timeAgo } from "../format";
+import { dayLabel, formatBytes, formatCount, formatDate, timeAgo } from "../format";
 import type { Store } from "../store";
 import { Empty, HealthLight, PageHead, whereNow } from "../components/ui";
 
@@ -24,10 +24,6 @@ interface Note {
   key: string;
   text: string;
   go?: () => void;
-}
-
-function dayLabel(iso: string): string {
-  return new Date(`${iso}T12:00:00`).toLocaleDateString(undefined, { weekday: "long", day: "numeric", month: "long" });
 }
 
 function list(names: string[]): string {
@@ -172,19 +168,20 @@ export default function Dashboard({ store }: { store: Store }) {
         </ul>
       )}
 
+      <div className="home-grid">
       <section>
         <div className="section-head">
           <h2>Protection</h2>
           <div className="legend">
-            <span><i className="prot-safer" />on a vault and in the cloud</span>
-            <span><i className="prot-safe" />on a vault</span>
-            <span><i className="prot-open" />only on a device or the staging drive</span>
+            <span title="On a vault and in the cloud folder"><i className="prot-safer" />vault + cloud</span>
+            <span title="On a vault"><i className="prot-safe" />vault</span>
+            <span title="Only on a device or the staging drive"><i className="prot-open" />not yet</span>
           </div>
         </div>
         {prot === null ? (
           <div className="small muted">Counting…</div>
         ) : prot.every((p) => p.files === 0) ? (
-          <Empty title="Nothing on record yet">Register your vault drives and scan them; the bars fill in from the catalog.</Empty>
+          <Empty title="Nothing on record yet">Register and scan a vault under <b>Drives</b>.</Empty>
         ) : (
           <div className="panel prot">
             {prot.filter((p) => p.files > 0).map((p) => <ProtectionRow key={p.folder} p={p} store={store} />)}
@@ -201,17 +198,21 @@ export default function Dashboard({ store }: { store: Store }) {
         {drives.length === 0 ? (
           <Empty title="No drives registered">Add them under <b>Drives</b>.</Empty>
         ) : (
-          <div className="chips">
+          <div className="drive-list">
             {drives.map((l) => (
-              <button key={l.id} className={`chip ${l.online ? "" : "off"}`} title={l.online ? `${whereNow(l)} · ${formatBytes((l.total_bytes ?? 0) - (l.free_bytes ?? 0))} used of ${formatBytes(l.total_bytes)}` : `Last seen ${formatDate(l.last_seen)}`} onClick={() => { store.setFocusDrive(l.id); store.go("locations"); }}>
+              <button key={l.id} className={`drive-line ${l.online ? "" : "off"}`} title={l.online ? `${whereNow(l)} · ${formatBytes((l.total_bytes ?? 0) - (l.free_bytes ?? 0))} used of ${formatBytes(l.total_bytes)}` : `Last seen ${formatDate(l.last_seen)}`} onClick={() => { store.setFocusDrive(l.id); store.go("locations"); }}>
                 <HealthLight health={store.health[l.id]} online={l.online} />
-                <b className="ellipsis">{l.name}</b>
-                <span className="muted nowrap">{l.online ? (l.total_bytes ? `${formatBytes(l.free_bytes)} free` : "connected") : `seen ${timeAgo(l.last_seen)}`}</span>
+                <span className="drive-line-main">
+                  <b className="ellipsis">{l.name}</b>
+                  <span className="small muted ellipsis">{l.online ? whereNow(l) : `seen ${timeAgo(l.last_seen)}`}{store.health[l.id]?.reasons?.[0] ? ` · ${store.health[l.id].reasons[0]}` : ""}</span>
+                </span>
+                <span className="small muted nowrap">{l.total_bytes ? `${formatBytes(l.free_bytes)} free` : l.online ? "connected" : ""}</span>
               </button>
             ))}
           </div>
         )}
       </section>
+      </div>
     </div>
   );
 }

@@ -422,6 +422,124 @@ version, which is what the drives' space is for.
    (2026-12-22).
 4. Home headline: **the five states** (2026-12-22).
 
+## 9a. Density pass: it is a PC app (2026-12-23)
+
+Seen live for the first time, through screenshots of 1.0.1 on the real
+catalog: "The backup day pills are terrible. Remember that this is a PC
+app; make use of space; the design is not optimised. Don't need to stick
+to simplicity either. There were some improvements though; I liked the
+backup sequence thing." And then: "the issue was actually on Backup rules,
+but it's spread everywhere, space is not well utilized."
+
+What the desktop guidance says, in the parts that apply:
+
+- Nielsen Norman Group: screen space "should be spent, not hoarded";
+  higher density means less moving around; the failure is cramming
+  information into small areas while large areas sit empty. Desktop
+  screens leave room to enlarge things, not to pad them.
+- Microsoft's Windows layout guide: users scan, so place what starts the
+  task upper-left and what commits it lower-right; too much space makes a
+  window "heavy and wasteful"; "don't center window content just to fill
+  space"; group with spacing first, then separators, then boxes, and keep
+  to about seven groups a page; put optional steps behind progressive
+  disclosure. Its numbers, for 9 pt Segoe UI: related controls 7 px
+  apart, unrelated 11 px, label to control 5 px, command button 75x23,
+  text box 23 px high, one or two button widths per surface.
+- Apple's layout chapter: split views, outline views and inspectors for
+  master/detail; disclosure controls to keep a sidebar's height down.
+- Tufte through Raskin: pixels are ink; remove what carries no data.
+  Density essays (Strom, Hilton, Atwood) agree that people who live in a
+  tool want density, and that whitespace is meaningful only when it
+  separates groups, not when it pads them.
+- Linear and its imitators: density works when the grid is tight (4 or 8
+  px unit), type is 13 px, rows are 28 to 32 px, and the keyboard is first.
+
+The v5 pages broke most of this: 14 to 15 px type, 50 px sidebar rows,
+cards padded like a phone, a single column with a third of the width
+empty on the right, and controls (the Sunday pills) drawn as big tappable
+targets for a mouse that needs 16 px.
+
+Decisions, applied as M16 and shipped in 1.0.1:
+
+1. Type 13 px, line height 1.4; h1 18 px; section titles are small
+   uppercase labels, the Windows Settings way, not 15 px headings.
+2. Rows 28 to 30 px: sidebar items, table rows, list lines, tree rows.
+   Buttons 4 x 12 px padding, small buttons 2 x 8; inputs 5 x 8.
+3. Spacing on a 4/8 grid: 6 to 8 px between related things, 14 to 16 px
+   between groups, page padding 14 x 20, no max-width on the page.
+4. Use the width: Home is a grid (protection left, drive list right with
+   health and the first reason as a second line); Rules is a grid (rules
+   and proposals left, Backup days and "how a rule works" in a right
+   aside, the help text written out instead of hidden behind a ?);
+   Settings flows its five groups into two balanced columns.
+5. Backup days is a five-cell toggle strip (1st 2nd 3rd 4th 5th / Sun)
+   with Next and Last reminder under it, in place of the pills.
+6. Sessions drops the Finished column (started plus duration) and lays
+   its buttons in a row, so the table fits the window.
+7. The step rail stays: it is the one piece the owner liked. Compacted
+   like everything else.
+
+### Mouse and keyboard conventions to adopt (from the Windows UX guide)
+
+Read 2026-12-23 from Microsoft's desktop guidelines (inter-keyboard,
+inter-mouse, cmd-menus, ctrl-list-views, ctrl-tree-views). Windows 7 era,
+still the reference for Win32 behaviour. The parts that bind this app:
+
+- Mouse: single click selects or activates, double click runs the default
+  command, right click opens a context menu. Every double-click or hover
+  action must also exist as a button or menu item. Click target at least
+  16x16 px; splitters at least 5 px. Tooltip after about one second;
+  busy pointer after one second of waiting. Hand pointer only on links.
+- Keyboard: Tab visits controls in reading order; arrows move inside a
+  group; Space activates, Enter runs the default button, Esc cancels.
+  Access keys (Alt+letter, underlined) for accessibility; shortcut keys
+  only for frequent commands and shown in menus and tooltips. Free and
+  recommended: Ctrl+G J K L M Q R T, Ctrl+digit, F7 F8 F9 F12. F2 renames.
+  Never repurpose a well-known shortcut (Ctrl+F is Find).
+- Lists: full-row select, Shift+click range, Ctrl+click toggle, selection
+  count under a multi-select list. First click on a header sorts up,
+  second down, previous sort is the secondary key. Numbers right-aligned,
+  text and dates left. Name column first, long variable text last. Width
+  fits the longest value; avoid horizontal scrolling. Show 3 to 20 rows.
+- Trees: only for three or more levels; four at most; keep expand state.
+- Context menus: at most 15 items in groups of 7, no submenus, default
+  command bold and first, Properties last; remove what does not apply but
+  keep Cut/Copy/Paste/Delete/Rename disabled. "..." only when the command
+  needs more input first.
+- Buttons: OK / Yes first, then No, Cancel, Apply. Never disable the
+  focused control; always show the focus ring.
+
+Built as M17 on 2026-12-23 (src/components/desk.tsx holds the shared
+pieces): Ctrl+1..6 for the sections and Ctrl+F for the search box, shown in
+the sidebar tooltips; F5 rescans the chosen drive, F2 opens its name for
+editing (Enter saves, Esc reverts); right-click menus on drive rows, rule
+rows, sessions, search results and Browse rows, each carrying the same
+commands as the buttons with the default one bold and first; sortable
+headers on Drives, Rules, Sessions and the Change log, remembered per
+table; Shift and Ctrl selection in search results, double-click opens.
+
+Second round of the owner's feedback, same day: "too much words and big
+letters, information can appear upon hovering... the Sessions table is too
+wide, a longer drive name would be weird... use vertical space, expansion,
+clicking for more... name handling nightmare." Done with M17: h1 16 px,
+headline 18 px; Settings hints and the Rules explanation moved into
+tooltips and ? popovers; Sessions is now six columns (drive, started,
+result, a one-line change summary, size) with the full counts in an
+expanding row and the breakdown on hover; every drive name goes through
+one `.name` rule (ellipsis at 150 to 200 px, full name as the tooltip).
+
+Third round, same day: "what's missing is handling the text, too much of
+it." Text pass: every sentence over about forty characters that was on
+screen by default was either cut to a label or moved into the tooltip of
+the thing it explained (Settings maintenance rows, the Find hint, the
+Back up step bodies, the Drives panel's SMART and trash lines, the Jobs
+form, the empty states). The rule from here on: on screen, a noun or a
+short clause; the why on hover; the how behind ?.
+
+Still open: master/detail for Drives (list left, the selected drive's
+bands right, like an inspector) instead of the accordion; Browse's table
+still scrolls sideways at 1120 px.
+
 ## 10. Milestones (proposed)
 
 - **M10** Shell: new sidebar, Home with headline state and drives strip,
@@ -435,6 +553,9 @@ version, which is what the drives' space is for.
   with mismatch report, extended self-test button, temperature and shelf
   time warnings (section 7a).
 - **M15** Change log with per-row undo and session undo (section 7b).
+- **M16** Density pass (section 9a): built 2026-12-23, in the 1.0.1
+  installer.
+- **M17** Keyboard and mouse layer (section 9a): built 2026-12-23.
 
 Queued from testing the installed 1.0.0 (2026-12-23), outside the design
 milestones:

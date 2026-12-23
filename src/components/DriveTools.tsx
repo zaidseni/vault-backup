@@ -124,7 +124,7 @@ export default function DriveTools({ store, mount }: { store: Store; mount?: str
                 </div>
               </div>
               <div className="tool">
-                <div><b>Check</b><div className="small muted">Looks for file system errors. Repairing takes the drive offline for a moment.</div></div>
+                <div><b>Check</b><div className="small muted" title="Repairing takes the drive offline for a moment">File system errors.</div></div>
                 <div className="row">
                   <button className="btn btn-sm" disabled={!!busy} onClick={() => run("Check", { op: "check", letter: info.letter, fix: false })}>Scan for errors</button>
                   <button className="btn btn-sm" disabled={!!busy} onClick={() => run("Repair", { op: "check", letter: info.letter, fix: true }, `Check and repair ${info.root}? Windows takes the drive offline while it works; close anything that uses it first.`)}>Scan and repair</button>
@@ -137,7 +137,7 @@ export default function DriveTools({ store, mount }: { store: Store; mount?: str
                 </div>
               </div>
               <div className="tool">
-                <div><b>Format</b><div className="small muted">Erases everything on the drive. Type the drive's name to confirm (or FORMAT when it has none).</div></div>
+                <div><b>Format</b><div className="small muted">Erases everything. Type {expected ? <b>{expected}</b> : "the drive's name"} to confirm.</div></div>
                 <div>
                   <div className="row">
                     <select value={fs} onChange={(e) => setFs(e.target.value as typeof fs)} style={{ maxWidth: 120 }}>
@@ -161,7 +161,7 @@ export default function DriveTools({ store, mount }: { store: Store; mount?: str
       )}
       {mount && (
         <div className="tool" style={{ marginTop: 10 }}>
-          <div><b>Rebuild plan</b><div className="small muted">Works out again, from the catalog, what every drive needs. Your approvals and rejections are kept. Useful after moving files by hand.</div></div>
+          <div><b>Rebuild plan</b><div className="small muted" title="Works out again, from the catalog, what every drive needs; approvals and rejections are kept">After moving files by hand.</div></div>
           <div className="row">
             <button className="btn btn-sm" disabled={!!busy} onClick={async () => { setBusy("Rebuild plan"); try { await api.rebuildPlan(); store.toast("Plan rebuilt from the catalog", "success"); await store.refreshPlan(); } catch (e) { store.toast(errorText(e), "error"); } finally { setBusy(null); } }}>Rebuild plan</button>
           </div>

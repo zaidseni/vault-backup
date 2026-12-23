@@ -1,10 +1,11 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { confirm } from "@tauri-apps/plugin-dialog";
 import { api, errorText, type DiskInfo, type DriveEventRow, type DriveHealth, type Location, type LocationKind, type Mismatch, type SmartReading, type TrashBatch } from "../api";
 import { formatBytes, formatCount, formatDate, timeAgo } from "../format";
 import { askDisconnect, type Store } from "../store";
 import { DriveName, Empty, HealthLight, Help, KindBadge, LIGHT_LABEL, OnlineDot, PageHead, Progress, ROLE_LABEL, roleLabel, ScanBar, Sparkline, whereNow } from "../components/ui";
 import DriveTools from "../components/DriveTools";
+import { sortBy, Th, useContextMenu, useSort, type MenuItem } from "../components/desk";
 import Files from "./Files";
 
 const KIND_HELP: Record<LocationKind, string> = {
@@ -42,9 +43,12 @@ export default function Locations({ store }: { store: Store }) {
   const [kind, setKind] = useState<LocationKind>("vault");
   const [path, setPath] = useState("");
   const [saving, setSaving] = useState(false);
-  const [openId, setOpenId] = useState<string | null>(null);
+  const [openId, setOpenIdRaw] = useState<string | null>(null);
+  const setOpenId = (v: string | null | ((p: string | null) => string | null)) => setOpenIdRaw(v);
   const [showOther, setShowOther] = useState(false);
   const [showIgnored, setShowIgnored] = useState(false);
+  const sorter = useSort("drives", { col: "drive", dir: 1 });
+  const ctx = useContextMenu();
 
   const reloadDisks = () => api.listDisks().then(setDisks).catch(() => setDisks([]));
   useEffect(() => { void reloadDisks(); }, [store.locations]);
@@ -105,6 +109,39 @@ export default function Locations({ store }: { store: Store }) {
 
   const active = store.locations.filter((l) => l.kind !== "ignored");
   const ignored = store.locations.filter((l) => l.kind === "ignored");
+  const selected = active.find((l) => l.id === openId) ?? active[0];
+  const sortedActive = sortBy(active, sorter.sort, { drive: (l) => l.name, used: (l) => (l.total_bytes ? (l.total_bytes - (l.free_bytes ?? 0)) / l.total_bytes : null), scan: (l) => l.last_scan ?? "" });
+
+  // Row commands, the same as the panel's buttons (right-click, F5, F2).
+  const scanRow = (l: Location, deep: boolean) => api.startScan(l.id, deep, false).catch((e) => store.toast(errorText(e), "error"));
+  const renameRow = (l: Location) => { setOpenId(l.id); window.setTimeout(() => window.dispatchEvent(new CustomEvent("vb:rename")), 60); };
+  const removeRow = async (l: Location) => {
+    const ok = await confirm(`Remove "${l.name}" from Vault Backup?\n\nNo files on the drive are touched; only the app's records of it go.`, { title: "Remove", kind: "warning" });
+    if (!ok) return;
+    try { await api.removeLocation(l.id); await store.refresh(); } catch (e) { store.toast(errorText(e), "error"); }
+  };
+  const rowItems = (l: Location): MenuItem[] => {
+    const running = !!store.scans[l.id] && !store.scans[l.id].done;
+    return [
+      { label: "Scan now", key: "F5", primary: true, disabled: !l.online || running, title: "Names, sizes and dates; only the changes after the first time", onClick: () => scanRow(l, false) },
+      { label: "Deep scan", disabled: !l.online || running, title: "Checksums every file that has none yet", onClick: () => scanRow(l, true) },
+      { label: "Safe disconnect", disabled: !l.online, onClick: () => askDisconnect(store, l) },
+      "-",
+      { label: "Rename…", key: "F2", onClick: () => renameRow(l) },
+      { label: "Remove", danger: true, title: "Forget this drive; no file on it is touched", onClick: () => removeRow(l) },
+    ];
+  };
+  useEffect(() => {
+    const onRescan = () => {
+      if (!selected) return;
+      if (!selected.online) { store.toast(`Connect ${selected.name} to scan it.`); return; }
+      if (store.scans[selected.id] && !store.scans[selected.id].done) return;
+      void scanRow(selected, false);
+    };
+    window.addEventListener("vb:rescan", onRescan);
+    return () => window.removeEventListener("vb:rescan", onRescan);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selected?.id, selected?.online]);
   const others = disks.filter((d) => {
     const m = d.mount_point.toLowerCase();
     if (registeredMounts.has(m) || registered.has(m.replace(/[\\/]+$/, ""))) return false;
@@ -181,27 +218,26 @@ export default function Locations({ store }: { store: Store }) {
 
       {store.locations.length === 0 && !adding ? (
         <Empty title="Nothing registered yet">
-          Start with your vault drives and the staging drive, then add the devices and folders you want protected.
+          Start with the vaults and the staging drive.
         </Empty>
       ) : (
+      <div className="drives-split">
+      <div className="drives-list">
+        {ctx.menu}
         <table className="table drives">
           <thead>
             <tr>
-              <th>Drive</th>
-              <th>Now</th>
-              <th style={{ width: 180 }}>Used</th>
-              <th className="right">Files</th>
-              <th>Last scan</th>
-              <th style={{ width: 24 }} />
+              <Th col="drive" s={sorter}>Drive</Th>
+              <Th col="used" s={sorter} className="used-col">Used</Th>
+              <Th col="scan" s={sorter}>Last scan</Th>
             </tr>
           </thead>
           <tbody>
-            {active.map((l) => (
-              <DriveRow key={l.id} l={l} store={store} open={openId === l.id} toggle={() => setOpenId((v) => (v === l.id ? null : l.id))} />
+            {sortedActive.map((l) => (
+              <DriveRow key={l.id} l={l} store={store} open={selected?.id === l.id} toggle={() => setOpenId(l.id)} menu={(e) => ctx.open(e, rowItems(l))} />
             ))}
           </tbody>
         </table>
-      )}
 
       {others.length > 0 && (
         <section>
@@ -245,20 +281,39 @@ export default function Locations({ store }: { store: Store }) {
           )}
         </section>
       )}
+      </div>
+      <div className="drives-detail">
+        {selected ? (
+          <>
+            <div className="detail-head">
+              <DriveName l={selected} health={store.health[selected.id]} where={false} />
+              <span className="small muted">{whereNow(selected)}</span>
+              <span className="small muted right grow">{formatCount(selected.file_count)} files · {formatBytes(selected.byte_count)}</span>
+            </div>
+            <DrivePanel key={selected.id} l={selected} store={store} />
+          </>
+        ) : (
+          <Empty title="Choose a drive">Its state, record and tools show here.</Empty>
+        )}
+      </div>
+      </div>
+      )}
     </div>
   );
 }
 
-function DriveRow({ l, store, open, toggle }: { l: Location; store: Store; open: boolean; toggle: () => void }) {
+function DriveRow({ l, store, open, toggle, menu }: { l: Location; store: Store; open: boolean; toggle: () => void; menu: (e: React.MouseEvent) => void }) {
   const live = store.scans[l.id];
   const running = !!live && !live.done;
   const used = (l.total_bytes ?? 0) - (l.free_bytes ?? 0);
   const health = store.health[l.id];
   return (
     <>
-      <tr className={`drive-row ${open ? "open" : ""}`} onClick={toggle}>
-        <td><DriveName l={l} health={health} where={false} /></td>
-        <td className="small muted nowrap">{whereNow(l)}</td>
+      <tr className={`drive-row pick ${open ? "sel" : ""}`} onClick={toggle} onContextMenu={(e) => { toggle(); menu(e); }} aria-selected={open}>
+        <td>
+          <DriveName l={l} health={health} where={false} />
+          <div className="small muted ellipsis">{whereNow(l)}</div>
+        </td>
         <td>
           {l.total_bytes ? (
             <div className="row" title={`${formatBytes(used)} used of ${formatBytes(l.total_bytes)}`}>
@@ -269,17 +324,10 @@ function DriveRow({ l, store, open, toggle }: { l: Location; store: Store; open:
             <span className="small muted">{l.online ? "—" : `seen ${timeAgo(l.last_seen)}`}</span>
           )}
         </td>
-        <td className="right nowrap">{formatCount(l.file_count)} <span className="small muted">· {formatBytes(l.byte_count)}</span></td>
         <td className="small nowrap">
           {running ? <ScanBar live={live} compact /> : <span className="muted">{timeAgo(l.last_scan)}</span>}
         </td>
-        <td><span className={`chev ${open ? "open" : ""}`}>▶</span></td>
       </tr>
-      {open && (
-        <tr className="drive-panel">
-          <td colSpan={6}><DrivePanel l={l} store={store} /></td>
-        </tr>
-      )}
     </>
   );
 }
@@ -424,6 +472,13 @@ function DrivePanel({ l, store }: { l: Location; store: Store }) {
   // Band 2 loads its lists when it is open; band 3 is folded by default.
   const [recordOpen, setRecordOpen] = useState(true);
   const [toolsOpen, setToolsOpen] = useState(false);
+  const nameRef = useRef<HTMLInputElement>(null);
+  // F2 or the row menu: open the tools band and put the cursor in the name.
+  useEffect(() => {
+    const onRename = () => { setToolsOpen(true); window.setTimeout(() => { nameRef.current?.focus(); nameRef.current?.select(); }, 40); };
+    window.addEventListener("vb:rename", onRename);
+    return () => window.removeEventListener("vb:rename", onRename);
+  }, []);
   useEffect(() => {
     if (!recordOpen) return;
     void loadHistory();
@@ -446,7 +501,7 @@ function DrivePanel({ l, store }: { l: Location; store: Store }) {
               {health && health.reasons.length > 0 && <ul className="reasons">{health.reasons.map((r) => <li key={r}>{r}</li>)}</ul>}
               {health?.needs_check && mount && l.online && (
                 <div className="callout warn" style={{ marginTop: 8 }}>
-                  <b>Windows wants to check this disk</b> (it was unplugged without ejecting). Copies to it wait until that is done.
+                  <b>Windows wants to check this disk.</b> <span title="It was unplugged without ejecting. Copies to it wait until the check is done.">Copies wait.</span>
                   <div style={{ marginTop: 6 }}><button className="btn btn-sm btn-primary" onClick={() => setToolsOpen(true)}>Scan and repair…</button></div>
                 </div>
               )}
@@ -480,13 +535,13 @@ function DrivePanel({ l, store }: { l: Location; store: Store }) {
                       <Sparkline label="timeouts" values={trend.map((r) => r.command_timeouts)} />
                       <Sparkline label="°C" values={trend.map((r) => r.temperature_c)} />
                     </div>
-                    <div className="small muted">{trend.length} reads since {formatDate(trend[0].at)}. A count that rises is the signal; a steady one is not.</div>
+                    <div className="small muted" title="A count that rises is the signal; a steady one is not.">{trend.length} reads since {formatDate(trend[0].at)}</div>
                   </dd></>
                 )}
                 {smart ? (
                   <>
                     <dt>SMART</dt><dd>{smart.standby ? "disk asleep, not read" : smart.passed === null ? "no overall status" : smart.passed ? "passed" : <span className="danger">FAILING</span>}{smart.device_type ? <span className="muted small"> · via {smart.device_type}</span> : ""}</dd>
-                    {smart.temperature_c != null && <><dt>Temperature</dt><dd className={smart.temperature_c > 50 ? "warn" : ""}>{smart.temperature_c} °C{smart.temperature_c > 50 ? " · hot; give it air" : ""}</dd></>}
+                    {smart.temperature_c != null && <><dt>Temperature</dt><dd className={smart.temperature_c > 50 ? "warn" : ""}>{smart.temperature_c} °C{smart.temperature_c > 50 ? " · hot" : ""}</dd></>}
                     {smart.power_on_hours != null && <><dt>Powered on</dt><dd>{formatCount(smart.power_on_hours)} h ({Math.round(smart.power_on_hours / 24)} days)</dd></>}
                     {(smart.reallocated != null || smart.pending != null) && <><dt>Sectors</dt><dd>{smart.reallocated ?? 0} reallocated · {smart.pending ?? 0} pending · {smart.offline_uncorrectable ?? 0} offline uncorrectable</dd></>}
                     {smart.uncorrectable != null && <><dt>Uncorrectable</dt><dd>{smart.uncorrectable}</dd></>}
@@ -495,14 +550,14 @@ function DrivePanel({ l, store }: { l: Location; store: Store }) {
                     {smart.self_test && <><dt>Last self-test</dt><dd>{smart.self_test}</dd></>}
                   </>
                 ) : (
-                  <><dt>SMART</dt><dd className="muted">{health?.smart_error ? <span className="warn">{health.smart_error}</span> : health && !health.smartctl_available ? "smartctl is not installed; only Windows' flag and the app's own evidence are used." : l.online ? "not read yet (Tools → Read SMART)" : "read when the drive is connected"}</dd></>
+                  <><dt>SMART</dt><dd className="muted">{health?.smart_error ? <span className="warn">{health.smart_error}</span> : health && !health.smartctl_available ? <span title="Only Windows' flag and the app's own evidence are used">smartctl not installed</span> : l.online ? <span title="Tools → Read SMART">not read yet</span> : <span title="Read when the drive is connected">needs the drive</span>}</dd></>
                 )}
               </dl>
             </div>
           </div>
           {mismatches && mismatches.length > 0 && (
             <div className="callout warn">
-              <b>{formatCount(mismatches.length)} file{mismatches.length === 1 ? "" : "s"} no longer match{mismatches.length === 1 ? "es" : ""} the checksum on record.</b> Size and date are unchanged, so the content changed underneath: silent corruption, or a write that did not land. Restore {mismatches.length === 1 ? "it" : "them"} from another copy (Find shows where each file sits), then scan again.
+              <b title="Size and date are unchanged, so the content changed underneath: silent corruption, or a write that did not land.">{formatCount(mismatches.length)} file{mismatches.length === 1 ? "" : "s"} no longer match{mismatches.length === 1 ? "es" : ""} the checksum on record.</b> Restore from another copy (Find shows where), then scan again.
               <ul className="role-history small" style={{ marginTop: 6 }}>
                 {mismatches.slice(0, 20).map((m) => <li key={m.rel_path} className="mono" title={`found ${formatDate(m.found_at)}`}>{m.rel_path}</li>)}
                 {mismatches.length > 20 && <li>and {formatCount(mismatches.length - 20)} more</li>}
@@ -536,7 +591,7 @@ function DrivePanel({ l, store }: { l: Location; store: Store }) {
               <dt>Label</dt><dd>{l.volume_label ? `“${l.volume_label}”` : <span className="muted">none</span>}</dd>
               <dt>Volume serial</dt><dd className="mono">{l.volume_serial ?? <span className="muted">unknown</span>} <Help>Windows gives a volume a new serial at every format. Together with the marker file it tells this drive from any other on the same letter.</Help></dd>
               <dt>Disk</dt><dd>{l.disk_model ?? <span className="muted">unknown</span>}{l.hardware_id && <span className="mono small muted"> · {l.hardware_id}</span>}</dd>
-              <dt>Marker</dt><dd>{l.has_marker ? "present at the root" : <span className="warn">none: tracked by path only</span>}</dd>
+              <dt>Marker</dt><dd>{l.has_marker ? "present" : <span className="warn" title="Without the marker the drive is tracked by its path only">none</span>}</dd>
             </dl>
             {l.kind !== "device" && (
               <div className="subpanel">
@@ -544,7 +599,7 @@ function DrivePanel({ l, store }: { l: Location; store: Store }) {
                   <b className="small">Trash on this drive <Help>Every file the app replaced or erased here waits in the drive's trash folder until you restore it or delete it for good. This is what makes a change undoable.</Help></b>
                   {trash && trash.length > 0 && <button className="btn btn-sm btn-ghost danger" onClick={() => purgeBatch(null)}>Empty trash</button>}
                 </div>
-                {!l.online && <div className="small muted">Shown when the drive is connected.</div>}
+                {!l.online && <div className="small muted">Needs the drive.</div>}
                 {l.online && trash && trash.length === 0 && <div className="small muted">Empty.</div>}
                 {l.online && trash?.map((b) => (
                   <div key={`${b.base}/${b.stamp}`} className="row-between small">
@@ -574,7 +629,7 @@ function DrivePanel({ l, store }: { l: Location; store: Store }) {
         <button className="band-head" onClick={() => setToolsOpen((v) => !v)} aria-expanded={toolsOpen}>
           <span className={`chev ${toolsOpen ? "open" : ""}`}>▶</span>
           <b>Tools</b>
-          <span className="muted small">health checks, deep scan, folders, copier, disk tools, rename, role, remove</span>
+          <span className="muted small">scan · verify · SMART · folders · copier · disk tools · rename</span>
         </button>
         {toolsOpen && (
           <div className="band-body">
@@ -600,7 +655,7 @@ function DrivePanel({ l, store }: { l: Location; store: Store }) {
             {testNote && <div className="callout small">{testNote}</div>}
             <div className="row" style={{ marginTop: 10 }}>
               <span className="small muted">Nickname and role</span>
-              <input className="inline" value={name} onChange={(e) => setName(e.target.value)} style={{ maxWidth: 220 }} />
+              <input ref={nameRef} className="inline" value={name} title="Nickname (F2)" onChange={(e) => setName(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && name.trim() && (name.trim() !== l.name || kind !== l.kind)) void saveEdit(); if (e.key === "Escape") { setName(l.name); setKind(l.kind); (e.target as HTMLInputElement).blur(); } }} style={{ maxWidth: 220 }} />
               <select className="inline" value={kind} onChange={(e) => setKind(e.target.value as LocationKind)}>
                 {ROLE_ORDER.map((k) => <option key={k} value={k}>{ROLE_LABEL[k]}</option>)}
               </select>

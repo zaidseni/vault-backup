@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, errorText, type DedupOptions, type DedupScope, type DriveSpace, type DupPair, type DupReport, type Family, type FolderView, type LibNode, type LocationKind, type SpaceReport } from "../api";
 import { formatBytes, formatCount, formatMtime } from "../format";
 import { locationById, type Store } from "../store";
 import { Empty, HealthLight, Help, KindBadge, OnlineDot, PageHead, Stat } from "../components/ui";
 import Files from "./Files";
+import { onControl, pickRows, useContextMenu } from "../components/desk";
 
 type Tab = "search" | "browse" | "space" | "dups";
 
@@ -31,6 +32,13 @@ export default function Library({ store }: { store: Store }) {
   const [dupFilter, setDupFilter] = useState<DupFilter>({});
   /** The copier sheet: null closed, else the paths it opens with (empty: browse freely). */
   const [copy, setCopy] = useState<string[] | null>(null);
+
+  // Ctrl+F from anywhere: the search box.
+  useEffect(() => {
+    const onFind = () => setTab("search");
+    window.addEventListener("vb:find", onFind);
+    return () => window.removeEventListener("vb:find", onFind);
+  }, []);
 
   // Opened from Home's protection bars.
   useEffect(() => {
@@ -85,6 +93,14 @@ function Search({ store, onOpen, onCopy }: { store: Store; onOpen: (folder: stri
   const [searching, setSearching] = useState(false);
   const [drives, setDrives] = useState<Set<string>>(new Set());
   const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [anchor, setAnchor] = useState<string | null>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const ctx = useContextMenu();
+  useEffect(() => {
+    const onFind = () => { inputRef.current?.focus(); inputRef.current?.select(); };
+    window.addEventListener("vb:find", onFind);
+    return () => window.removeEventListener("vb:find", onFind);
+  }, []);
   const catalogKey = store.locations.map((l) => `${l.id}:${l.file_count}:${l.last_scan ?? ""}`).join("|");
   const known = store.locations.filter((l) => l.kind !== "ignored");
 
@@ -121,7 +137,8 @@ function Search({ store, onOpen, onCopy }: { store: Store; onOpen: (folder: stri
 
   return (
     <div className="find">
-      <input className="find-input" autoFocus value={query} placeholder={`Search ${formatCount(known.reduce((a, l) => a + l.file_count, 0))} files on ${known.length} drive${known.length === 1 ? "" : "s"}, connected or not…`} onChange={(e) => setQuery(e.target.value)} />
+      {ctx.menu}
+      <input ref={inputRef} className="find-input" autoFocus title="Search (Ctrl+F)" value={query} placeholder={`Search ${formatCount(known.reduce((a, l) => a + l.file_count, 0))} files…`} onChange={(e) => setQuery(e.target.value)} />
       <div className="chips">
         <button className={`chip ${drives.size === 0 ? "chip-active" : ""}`} onClick={() => setDrives(new Set())}>Everywhere</button>
         {known.map((l) => (
@@ -134,7 +151,7 @@ function Search({ store, onOpen, onCopy }: { store: Store; onOpen: (folder: stri
       </div>
 
       {results === null ? (
-        <div className="small muted">Type part of a name or folder. Several words narrow it down; a file on an unplugged drive is found too, with the drive shown dashed.</div>
+        <div className="small muted" title="Several words narrow it down. Files on unplugged drives are found too, the drive shown dashed.">Part of a name or folder is enough.</div>
       ) : (
         <>
           <div className="row-between">
@@ -165,7 +182,23 @@ function Search({ store, onOpen, onCopy }: { store: Store; onOpen: (folder: stri
                   const protClass = n.on_vault === 0 ? "warn" : "ok";
                   const folder = parentOf(n.path);
                   return (
-                    <tr key={n.path} className={selected.has(n.path) ? "sel" : ""}>
+                    <tr
+                      key={n.path}
+                      className={`pick ${selected.has(n.path) ? "sel" : ""}`}
+                      onClick={(e) => { if (onControl(e)) return; const r = pickRows(e, shown, (x) => x.path, n.path, selected, anchor); setSelected(r.selected); setAnchor(r.anchor); }}
+                      onDoubleClick={() => onOpen(folder)}
+                      onContextMenu={(e) => {
+                        const inSel = selected.has(n.path);
+                        const paths = inSel ? picked.map((x) => x.path) : [n.path];
+                        if (!inSel) { setSelected(new Set([n.path])); setAnchor(n.path); }
+                        ctx.open(e, [
+                          { label: paths.length > 1 ? `Copy ${formatCount(paths.length)} files to…` : "Copy to…", primary: true, onClick: () => onCopy(paths) },
+                          { label: "Open folder", onClick: () => onOpen(folder) },
+                          "-",
+                          { label: "Select all shown", onClick: () => setSelected(new Set(shown.map((x) => x.path))) },
+                        ]);
+                      }}
+                    >
                       <td className="sel-col"><input type="checkbox" checked={selected.has(n.path)} onChange={() => toggleRow(n.path)} /></td>
                       <td className="lib-name">
                         <span>{n.name}</span>
@@ -290,7 +323,7 @@ function Browse({ store, path, setPath, onDups, onCopy }: { store: Store; path: 
             </thead>
             <tbody>
               {rows.map((n) => (
-                <Row key={`${n.is_dir ? "d" : "f"}:${n.path}`} n={n} store={store} open={() => setPath(n.is_dir ? n.path : parentOf(n.path))} />
+                <Row key={`${n.is_dir ? "d" : "f"}:${n.path}`} n={n} store={store} open={() => setPath(n.is_dir ? n.path : parentOf(n.path))} onCopy={onCopy} onDups={onDups} />
               ))}
             </tbody>
           </table>
@@ -402,13 +435,19 @@ function FolderHead({ store, view, onDups, onCopy }: { store: Store; view: Folde
   );
 }
 
-function Row({ n, store, open }: { n: LibNode; store: Store; open: () => void }) {
+function Row({ n, store, open, onCopy, onDups }: { n: LibNode; store: Store; open: () => void; onCopy: (paths: string[]) => void; onDups: (prefix: string) => void }) {
+  const ctx = useContextMenu();
   const prot = n.on_vault === 0 ? "no" : n.in_cloud === n.files ? "vault + cloud" : n.on_vault === n.files ? (n.in_cloud > 0 ? "vault, some in cloud" : "vault") : "partly";
   const protClass = n.on_vault === 0 ? "warn" : n.on_vault === n.files ? "ok" : "";
   const sum = n.hashed === 0 ? "–" : n.hashed === n.files ? "✓" : `${Math.round((100 * n.hashed) / n.files)}%`;
   return (
-    <tr className={n.is_dir ? "lib-dir" : ""}>
+    <tr className={`pick ${n.is_dir ? "lib-dir" : ""}`} onDoubleClick={open} onContextMenu={(e) => ctx.open(e, [
+      { label: n.is_dir ? "Open" : "Show in its folder", primary: true, onClick: open },
+      { label: "Copy to…", onClick: () => onCopy([n.path]) },
+      ...(n.is_dir ? ["-" as const, { label: "Duplicates in here", onClick: () => onDups(n.path) }] : []),
+    ])}>
       <td className="lib-name">
+        {ctx.menu}
         <button className="link-btn" onClick={open} title={n.is_dir ? "Open folder" : "Show in its folder"}>
           <span className="muted">{n.is_dir ? "▸ " : ""}</span>{n.name}
         </button>

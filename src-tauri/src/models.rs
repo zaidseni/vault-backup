@@ -621,6 +621,14 @@ pub struct TargetPlan {
     pub pending: i64,
     pub approved: i64,
     pub bytes: i64,
+    /// Pending and approved changes by kind, for the one-line sentence on
+    /// the Back up page ("312 to copy, 2 to update, 7 to erase").
+    pub copies: i64,
+    pub copy_bytes: i64,
+    pub replaces: i64,
+    pub erases: i64,
+    pub releases: i64,
+    pub conflicts: i64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

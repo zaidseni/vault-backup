@@ -8,23 +8,29 @@ import Locations from "./pages/Locations";
 import Pending from "./pages/Pending";
 import Rules from "./pages/Rules";
 import Library from "./pages/Library";
-import Sessions from "./pages/Sessions";
 import Settings from "./pages/Settings";
 import Files from "./pages/Files";
-import Activity from "./pages/Activity";
+import History from "./pages/History";
 
-const NAV: { page: Page; label: string; icon: string }[] = [
-  { page: "dashboard", label: "Overview", icon: "◫" },
-  { page: "locations", label: "Drives & vaults", icon: "⛁" },
-  { page: "pending", label: "Pending changes", icon: "☑" },
-  { page: "library", label: "Library", icon: "▦" },
-  { page: "rules", label: "Backup rules", icon: "⇄" },
-  { page: "files", label: "Files", icon: "▤" },
-  { page: "activity", label: "Activity", icon: "◔" },
-  { page: "sessions", label: "Sessions", icon: "☰" },
-  { page: "settings", label: "Settings", icon: "⚙" },
+/// The sidebar follows the three jobs (Home, Back up, Find), then the
+/// supporting pages. A section may hold several pages, shown as tabs.
+interface Section {
+  id: string;
+  label: string;
+  icon: string;
+  pages: Page[];
+  tabs?: { page: Page; label: string }[];
+}
+const SECTIONS: Section[] = [
+  { id: "home", label: "Home", icon: "◫", pages: ["dashboard"] },
+  { id: "backup", label: "Back up", icon: "⇄", pages: ["pending", "rules"], tabs: [{ page: "pending", label: "Changes" }, { page: "rules", label: "Rules" }] },
+  { id: "find", label: "Find", icon: "⌕", pages: ["library", "files"], tabs: [{ page: "library", label: "Library" }, { page: "files", label: "Copy files" }] },
+  { id: "drives", label: "Drives", icon: "⛁", pages: ["locations"] },
+  { id: "history", label: "History", icon: "◔", pages: ["activity", "sessions"] },
+  { id: "settings", label: "Settings", icon: "⚙", pages: ["settings"] },
 ];
-const PAGES: Page[] = NAV.map((n) => n.page);
+const PAGES: Page[] = SECTIONS.flatMap((s) => s.pages);
+const sectionOf = (page: Page): Section => SECTIONS.find((s) => s.pages.includes(page)) ?? SECTIONS[0];
 
 export default function App() {
   const [page, setPage] = useState<Page>("dashboard");
@@ -349,13 +355,12 @@ export default function App() {
           </div>
         </div>
         <nav>
-          {NAV.map((n) => (
-            <button key={n.page} className={`nav-item ${page === n.page ? "active" : ""}`} title={collapsed ? n.label : undefined} onClick={() => setPage(n.page)}>
+          {SECTIONS.map((n, i) => (
+            <button key={n.id} className={`nav-item ${sectionOf(page).id === n.id ? "active" : ""} ${i === 3 ? "nav-gap" : ""}`} title={collapsed ? n.label : undefined} onClick={() => setPage(n.pages[0])}>
               <span className="nav-icon">{n.icon}</span>
               <span className="nav-label">{n.label}</span>
-              {n.page === "pending" && waiting > 0 && <span className="nav-badge">{waiting > 999 ? "999+" : waiting}</span>}
-              {n.page === "rules" && Object.values(runs).some((r) => !r.done) && <span className="nav-badge">●</span>}
-              {n.page === "activity" && busy > 0 && <span className="nav-badge">{busy}</span>}
+              {n.id === "backup" && waiting > 0 && <span className="nav-badge">{waiting > 999 ? "999+" : waiting}</span>}
+              {n.id === "history" && busy > 0 && <span className="nav-badge">{busy}</span>}
             </button>
           ))}
         </nav>
@@ -364,14 +369,20 @@ export default function App() {
         </div>
       </aside>
       <main className="content">
+        {sectionOf(page).tabs && (
+          <div className="section-tabs">
+            {sectionOf(page).tabs!.map((t) => (
+              <button key={t.page} className={page === t.page ? "active" : ""} onClick={() => setPage(t.page)}>{t.label}</button>
+            ))}
+          </div>
+        )}
         {page === "dashboard" && <Dashboard store={store} />}
         {page === "locations" && <Locations store={store} />}
         {page === "pending" && <Pending store={store} />}
         {page === "rules" && <Rules store={store} />}
         {page === "library" && <Library store={store} />}
-        {page === "sessions" && <Sessions store={store} />}
         {page === "files" && <Files store={store} />}
-        {page === "activity" && <Activity store={store} />}
+        {(page === "activity" || page === "sessions") && <History store={store} />}
         {page === "settings" && <Settings store={store} />}
       </main>
       <Prompts prompts={prompts} dismiss={dismiss} store={store} />

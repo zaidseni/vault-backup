@@ -1,11 +1,60 @@
 import { useCallback, useEffect, useState } from "react";
-import { api, errorText, type Rule, type RuleInput } from "../api";
-import { formatBytes, formatCount, timeAgo } from "../format";
+import { api, errorText, type Rule, type RuleInput, type Settings as SettingsData } from "../api";
+import { formatBytes, formatCount, formatDate, timeAgo } from "../format";
 import { locationById, type Store } from "../store";
 import { Empty, Help, KindBadge, OnlineDot, PageHead } from "../components/ui";
 import Jobs from "./Jobs";
 
 const STANDARD = ["Music", "Documents", "Pictures", "Movies", "Videos", "Others", "Unprocessed"];
+
+const SUNDAYS: { n: number; label: string }[] = [
+  { n: 1, label: "1st Sunday" },
+  { n: 2, label: "2nd Sunday" },
+  { n: 3, label: "3rd Sunday" },
+  { n: 4, label: "4th Sunday" },
+  { n: 5, label: "5th Sunday (when the month has one)" },
+];
+
+/** Which Sundays the app reminds you to connect a vault; part of the Rules tab because it defines when the loop runs. */
+function BackupDays({ store }: { store: Store }) {
+  const [settings, setSettings] = useState<SettingsData | null>(null);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    api.getSettings().then(setSettings).catch((e) => store.toast(errorText(e), "error"));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  const toggle = async (n: number) => {
+    if (!settings) return;
+    const weeks = settings.recommend_weeks.includes(n) ? settings.recommend_weeks.filter((w) => w !== n) : [...settings.recommend_weeks, n].sort();
+    const next = { ...settings, recommend_weeks: weeks };
+    setSettings(next);
+    setBusy(true);
+    try {
+      setSettings(await api.setSettings(next));
+    } catch (e) {
+      store.toast(errorText(e), "error");
+      setSettings(await api.getSettings().catch(() => settings));
+    } finally {
+      setBusy(false);
+    }
+  };
+  if (!settings) return null;
+  return (
+    <section>
+      <div className="section-head"><div className="row"><h2>Backup days</h2><Help>On these Sundays the app says which vault to connect, together with the device or staging drive that holds its waiting files. If the computer is off that day, the reminder comes the next time the app runs within that week. Windows notifications for it are switched in Settings.</Help></div></div>
+      <div className="chips">
+        {SUNDAYS.map((s) => (
+          <label key={s.n} className={`chip ${settings.recommend_weeks.includes(s.n) ? "chip-active" : ""}`}>
+            <input type="checkbox" disabled={busy} checked={settings.recommend_weeks.includes(s.n)} onChange={() => toggle(s.n)} />
+            <span>{s.label}</span>
+          </label>
+        ))}
+      </div>
+      {settings.recommend_weeks.length === 0 && <div className="callout warn" style={{ marginTop: 10 }}>No backup day chosen: the app will not remind you. Home still shows what is waiting.</div>}
+      {settings.last_recommended && <p className="small muted" style={{ margin: "8px 0 0" }}>Last reminder: {formatDate(settings.last_recommended)}</p>}
+    </section>
+  );
+}
 
 interface Draft {
   id: string | null;
@@ -99,6 +148,8 @@ export default function Rules({ store }: { store: Store }) {
       >
         <button className="btn btn-primary" disabled={devices.length === 0 || vaults.length === 0} onClick={() => (draft ? setDraft(null) : newDraft())}>{draft ? "Close" : "+ Rule"}</button>
       </PageHead>
+
+      <BackupDays store={store} />
 
       {draft && (
         <div className="panel">

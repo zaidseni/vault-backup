@@ -142,7 +142,7 @@ fn apply_inner(
         prog.files_total = actions.len() as i64;
         for a in &actions {
             prog.skipped += 1;
-            db::set_action_result(&conn, a.id, "approved", Some(&format!("waiting: {} needs a disk check first (Drives & vaults → Drive tools → Scan and repair)", vault.name)))?;
+            db::set_action_result(&conn, a.id, "approved", Some(&format!("waiting: {} needs a disk check first (Drives → Drive tools → Scan and repair)", vault.name)))?;
         }
         return Ok(());
     }

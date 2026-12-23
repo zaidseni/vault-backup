@@ -161,7 +161,7 @@ function UnknownDrive({ p, dismiss, store }: { p: Extract<Prompt, { kind: "unkno
         </button>
         <button className="choice" disabled={busy || !name.trim()} onClick={() => register("ignored")}>
           <b>Ignore this drive</b>
-          <span className="small muted">Remember it and never ask again. Nothing on it is read or changed. You can give it a role later under Drives & vaults.</span>
+          <span className="small muted">Remember it and never ask again. Nothing on it is read or changed. You can give it a role later under Drives.</span>
         </button>
       </div>
       <div className="row-end">

@@ -259,7 +259,7 @@ pub fn rename_path(path: String, new_name: String) -> CmdResult<String> {
 }
 
 /// To the trash of the registered location that holds the file (shown on
-/// Drives & vaults), else of its drive.
+/// Drives), else of its drive.
 #[tauri::command]
 pub async fn delete_to_trash(state: State<'_, AppState>, paths: Vec<String>) -> CmdResult<TrashReport> {
     let db = state.db.clone();

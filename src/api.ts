@@ -219,6 +219,13 @@ export interface TargetPlan {
   pending: number;
   approved: number;
   bytes: number;
+  /** Pending and approved changes by kind. */
+  copies: number;
+  copy_bytes: number;
+  replaces: number;
+  erases: number;
+  releases: number;
+  conflicts: number;
 }
 
 export interface PlanSummary {

@@ -15,7 +15,7 @@ static QUITTING: AtomicBool = AtomicBool::new(false);
 
 pub fn setup(app: &AppHandle) -> tauri::Result<()> {
     let open = MenuItem::with_id(app, "open", "Open Vault Backup", true, None::<&str>)?;
-    let pending = MenuItem::with_id(app, "pending", "Pending changes", true, None::<&str>)?;
+    let pending = MenuItem::with_id(app, "pending", "Back up", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&open, &pending, &quit])?;
     let mut builder = TrayIconBuilder::with_id("main")

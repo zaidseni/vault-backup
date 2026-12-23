@@ -908,10 +908,10 @@ pub fn set_action_result(c: &Connection, id: i64, status: &str, note: Option<&st
 pub fn plan_summary(c: &Connection, locs: &[Location]) -> Result<PlanSummary> {
     let mut summary = PlanSummary::default();
     let mut st = c.prepare(
-        "SELECT target_location_id, status, COUNT(*), COALESCE(SUM(size), 0) FROM actions GROUP BY target_location_id, status",
+        "SELECT target_location_id, status, kind, COUNT(*), COALESCE(SUM(size), 0) FROM actions GROUP BY target_location_id, status, kind",
     )?;
-    let rows: Vec<(String, String, i64, i64)> = st
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+    let rows: Vec<(String, String, String, i64, i64)> = st
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
         .collect::<rusqlite::Result<_>>()?;
     let order = |k: &str| match k { "vault" => 0, "staging" => 1, "cloud" => 2, _ => 3 };
     let mut targets: Vec<&Location> = locs
@@ -920,12 +920,19 @@ pub fn plan_summary(c: &Connection, locs: &[Location]) -> Result<PlanSummary> {
         .collect();
     targets.sort_by_key(|l| (order(&l.kind), l.name.to_lowercase()));
     for l in targets {
-        let mut vp = TargetPlan { location_id: l.id.clone(), name: l.name.clone(), kind: l.kind.clone(), online: l.online, pending: 0, approved: 0, bytes: 0 };
-        for (loc, status, n, bytes) in rows.iter().filter(|r| r.0 == l.id) {
-            let _ = loc;
+        let mut vp = TargetPlan { location_id: l.id.clone(), name: l.name.clone(), kind: l.kind.clone(), online: l.online, pending: 0, approved: 0, bytes: 0, copies: 0, copy_bytes: 0, replaces: 0, erases: 0, releases: 0, conflicts: 0 };
+        for (_, status, kind, n, bytes) in rows.iter().filter(|r| r.0 == l.id) {
             match status.as_str() {
                 "pending" => { vp.pending += n; vp.bytes += bytes; }
                 "approved" => { vp.approved += n; vp.bytes += bytes; }
+                _ => continue,
+            }
+            match kind.as_str() {
+                "copy" => { vp.copies += n; vp.copy_bytes += bytes; }
+                "replace" => vp.replaces += n,
+                "delete" => vp.erases += n,
+                "release" => vp.releases += n,
+                "conflict" => vp.conflicts += n,
                 _ => {}
             }
         }
@@ -933,7 +940,7 @@ pub fn plan_summary(c: &Connection, locs: &[Location]) -> Result<PlanSummary> {
         summary.approved += vp.approved;
         summary.targets.push(vp);
     }
-    summary.done = rows.iter().filter(|r| r.1 == "done").map(|r| r.2).sum();
+    summary.done = rows.iter().filter(|r| r.1 == "done").map(|r| r.3).sum();
     Ok(summary)
 }
 

@@ -1,18 +1,10 @@
 import { useEffect, useState } from "react";
 import { confirm, open } from "@tauri-apps/plugin-dialog";
 import { api, errorText, CONFLICT_POLICIES, type CatalogInfo, type ConflictPolicy, type MaintenanceKind, type Settings as SettingsData } from "../api";
-import { formatBytes, formatCount, formatDate } from "../format";
+import { formatBytes, formatCount } from "../format";
 import type { Store } from "../store";
 import { applyAppearance, SCALES, THEMES } from "../theme";
 import { Help } from "../components/ui";
-
-const SUNDAYS: { n: number; label: string }[] = [
-  { n: 1, label: "1st Sunday" },
-  { n: 2, label: "2nd Sunday" },
-  { n: 3, label: "3rd Sunday" },
-  { n: 4, label: "4th Sunday" },
-  { n: 5, label: "5th Sunday (when the month has one)" },
-];
 
 export default function Settings({ store }: { store: Store }) {
   const [settings, setSettings] = useState<SettingsData | null>(null);
@@ -47,14 +39,6 @@ export default function Settings({ store }: { store: Store }) {
     } finally {
       setBusy(false);
     }
-  };
-
-  const toggleWeek = (n: number) => {
-    if (!settings) return;
-    const weeks = settings.recommend_weeks.includes(n)
-      ? settings.recommend_weeks.filter((w) => w !== n)
-      : [...settings.recommend_weeks, n].sort();
-    void save({ ...settings, recommend_weeks: weeks });
   };
 
   const checkCatalog = async () => {
@@ -178,28 +162,13 @@ export default function Settings({ store }: { store: Store }) {
         </label>
         <label className="field check">
           <input type="checkbox" disabled={busy} checked={settings.notifications} onChange={(e) => save({ ...settings, notifications: e.target.checked })} />
-          <span>Windows notifications on backup days</span>
+          <span>Windows notifications on backup days (the days are chosen under Back up → Rules)</span>
         </label>
         <label className="field check">
           <input type="checkbox" disabled={busy} checked={settings.keep_awake} onChange={(e) => save({ ...settings, keep_awake: e.target.checked })} />
           <span>Keep the computer awake while a backup, scan or job runs (the screen may still turn off)</span>
         </label>
         <p className="small muted">The app only watches for drives and scans them while it runs; nothing is copied or erased without your approval.</p>
-      </div>
-
-      <div className="panel">
-        <h3 style={{ margin: 0 }}>Backup days</h3>
-        <p className="small muted">On these Sundays the app lists which vault to connect, together with the device or staging drive that holds its waiting files. If the computer is off that day, the reminder comes the next time the app runs within that week.</p>
-        <div className="form-grid">
-          {SUNDAYS.map((s) => (
-            <label key={s.n} className="field check">
-              <input type="checkbox" disabled={busy} checked={settings.recommend_weeks.includes(s.n)} onChange={() => toggleWeek(s.n)} />
-              <span>{s.label}</span>
-            </label>
-          ))}
-        </div>
-        {settings.recommend_weeks.length === 0 && <div className="callout warn">No backup day chosen: the app will not remind you. The Overview still shows what is waiting.</div>}
-        {settings.last_recommended && <p className="small muted">Last reminder: {formatDate(settings.last_recommended)}</p>}
       </div>
 
       <div className="panel">
@@ -227,7 +196,7 @@ export default function Settings({ store }: { store: Store }) {
             <select value={settings.default_conflict} disabled={busy} onChange={(e) => save({ ...settings, default_conflict: e.target.value as ConflictPolicy })}>
               {CONFLICT_POLICIES.map((p) => <option key={p.value} value={p.value}>{p.label}</option>)}
             </select>
-            <span>{CONFLICT_POLICIES.find((p) => p.value === settings.default_conflict)?.help} Backups and Pending changes always show you a conflict instead.</span>
+            <span>{CONFLICT_POLICIES.find((p) => p.value === settings.default_conflict)?.help} Back up always show you a conflict instead.</span>
           </label>
         </div>
       </div>
@@ -245,7 +214,7 @@ export default function Settings({ store }: { store: Store }) {
           </label>
           <label className="field check">
             <input type="checkbox" disabled={busy} checked={settings.pause_auto_scans} onChange={(e) => save({ ...settings, pause_auto_scans: e.target.checked })} />
-            <span>Pause automatic scans (drives are not scanned when connected or when their files change; scan by hand from Drives & vaults)</span>
+            <span>Pause automatic scans (drives are not scanned when connected or when their files change; scan by hand from Drives)</span>
           </label>
         </div>
       </div>
@@ -271,7 +240,7 @@ export default function Settings({ store }: { store: Store }) {
         <div className="maint-row">
           <div>
             <div>Clear the proposed changes and rebuild the plan</div>
-            <div className="small muted">Drops every proposed (not yet approved) change and works them out again from the catalog. Use it when Pending changes looks stale.</div>
+            <div className="small muted">Drops every proposed (not yet approved) change and works them out again from the catalog. Use it when the changes under Back up look stale.</div>
           </div>
           <button className="btn btn-sm" disabled={busy} onClick={() => run("plan")}>Rebuild plan</button>
         </div>

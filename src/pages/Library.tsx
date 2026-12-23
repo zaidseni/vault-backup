@@ -20,7 +20,7 @@ export default function Library({ store }: { store: Store }) {
   const [path, setPath] = useState("");
   const [dupFilter, setDupFilter] = useState<DupFilter>({});
 
-  // Opened from the Overview's protection bars.
+  // Opened from Home's protection bars.
   useEffect(() => {
     if (store.focusPath !== null) {
       setPath(store.focusPath);
@@ -36,7 +36,7 @@ export default function Library({ store }: { store: Store }) {
     <div className="page">
       <PageHead
         title="Library"
-        help={<>Every file the app has scanned, merged into one tree whatever drive holds it, including drives that are unplugged right now. <b>Browse</b> shows where each folder lives and how well it is protected; <b>Space</b> shows what fills each vault and what would free room; <b>Duplicates</b> finds the same content twice and asks for the extra copies to be erased through Pending changes. {formatCount(total)} files on record.</>}
+        help={<>Every file the app has scanned, merged into one tree whatever drive holds it, including drives that are unplugged right now. <b>Browse</b> shows where each folder lives and how well it is protected; <b>Space</b> shows what fills each vault and what would free room; <b>Duplicates</b> finds the same content twice and asks for the extra copies to be erased through Back up. {formatCount(total)} files on record.</>}
       >
         <div className="segmented">
           <button className={tab === "browse" ? "active" : ""} onClick={() => setTab("browse")}>Browse</button>
@@ -46,7 +46,7 @@ export default function Library({ store }: { store: Store }) {
       </PageHead>
 
       {total === 0 ? (
-        <Empty title="The library is empty">Run a scan on a drive under <b>Drives & vaults</b> and its files will show up here.</Empty>
+        <Empty title="The library is empty">Run a scan on a drive under <b>Drives</b> and its files will show up here.</Empty>
       ) : tab === "browse" ? (
         <Browse store={store} path={path} setPath={setPath} onDups={(prefix) => { setDupFilter({ prefix }); setTab("dups"); }} />
       ) : tab === "space" ? (
@@ -341,7 +341,7 @@ function Space({ store, onDups, onBrowse }: { store: Store; onDups: (locationId:
   }, [report]);
   if (error) return <div className="warn small">{error}</div>;
   if (!report) return <div className="muted">Loading…</div>;
-  if (report.drives.length === 0) return <Empty title="No vault yet">Give a drive the vault role under <b>Drives & vaults</b>.</Empty>;
+  if (report.drives.length === 0) return <Empty title="No vault yet">Give a drive the vault role under <b>Drives</b>.</Empty>;
   return (
     <div className="list">
       {report.drives.map((d) => (
@@ -358,7 +358,7 @@ function DriveSpaceCard({ d, store, trashBytes, onDups, onBrowse }: { d: DriveSp
   const other = total > 0 ? Math.max(0, total - free - d.used_bytes) : 0;
   const frees: { key: string; text: string; bytes: number; go?: () => void; label?: string }[] = [];
   if (d.dup_wasted > 0) frees.push({ key: "dup", text: `${formatCount(d.dup_files)} extra copies inside this drive`, bytes: d.dup_wasted, go: () => onDups(d.location_id), label: "See" });
-  if (d.pending_bytes > 0) frees.push({ key: "pend", text: `${formatCount(d.pending_files)} erases waiting in Pending changes`, bytes: d.pending_bytes, go: () => { store.setFocusVault(d.location_id); store.go("pending"); }, label: "Decide" });
+  if (d.pending_bytes > 0) frees.push({ key: "pend", text: `${formatCount(d.pending_files)} erases waiting under Back up`, bytes: d.pending_bytes, go: () => { store.setFocusVault(d.location_id); store.go("pending"); }, label: "Decide" });
   for (const m of d.misplaced) frees.push({ key: `m-${m.folder}`, text: `${m.folder} is assigned to ${m.assigned_name}; ${formatCount(m.files)} files here`, bytes: m.bytes, go: () => onBrowse(m.folder), label: "Browse" });
   if (trashBytes && trashBytes > 0) frees.push({ key: "trash", text: "in the drive's trash folder", bytes: trashBytes, go: () => { store.setFocusDrive(d.location_id); store.go("locations"); }, label: "Trash" });
   return (
@@ -463,7 +463,7 @@ function Dups({ store, filter, setFilter }: { store: Store; filter: DupFilter; s
   const erase = async (p: DupPair) => {
     try {
       const n = await api.dedupErase(opts, p.key);
-      store.toast(n > 0 ? `${formatCount(n)} erases added to Pending changes for ${p.other_name}. Approve them there; the files go to the drive's trash.` : "Nothing new to add: these erases are already waiting in Pending.", n > 0 ? "success" : "info");
+      store.toast(n > 0 ? `${formatCount(n)} erases added to Back up for ${p.other_name}. Approve them there; the files go to the drive's trash.` : "Nothing new to add: these erases are already waiting under Back up.", n > 0 ? "success" : "info");
       await store.refreshPlan();
       await load();
     } catch (e) {
@@ -490,7 +490,7 @@ function Dups({ store, filter, setFilter }: { store: Store; filter: DupFilter; s
         <Help wide>
           Files are matched by checksum, so only files from a deep scan (or checksummed below) can be found. Devices and the staging drive are left out: their copies are the sources of what the vaults hold.
           <br /><br />
-          <b>Keep rule.</b> In each group the app keeps the copy on the folder's assigned vault; else the one outside Unprocessed; else the shortest path; else the {prefs.newest ? "newest" : "oldest"}. Identical folders are shown as one row. Nothing is erased here: each request becomes pending changes with the kept copy recorded, which you approve under Pending changes, and the files land in the drive's trash folder.
+          <b>Keep rule.</b> In each group the app keeps the copy on the folder's assigned vault; else the one outside Unprocessed; else the shortest path; else the {prefs.newest ? "newest" : "oldest"}. Identical folders are shown as one row. Nothing is erased here: each request becomes pending changes with the kept copy recorded, which you approve under Back up, and the files land in the drive's trash folder.
         </Help>
       </div>
 
@@ -563,7 +563,7 @@ function PairCard({ p, open, toggle, erase }: { p: DupPair; open: boolean; toggl
         <span style={{ marginLeft: "auto" }} className="row">
           {p.rejected > 0 && <span className="small muted" title="You chose to keep these earlier; they are left alone.">{formatCount(p.rejected)} kept by you</span>}
           {allProposed ? (
-            <span className="badge">in Pending changes</span>
+            <span className="badge">under Back up</span>
           ) : p.files > 0 ? (
             <button className="btn btn-sm" onClick={erase}>{p.proposed > 0 ? `Erase the other ${formatCount(p.files - p.proposed)}` : `Erase ${formatCount(p.files)} extra ${p.files === 1 ? "copy" : "copies"}`}</button>
           ) : null}

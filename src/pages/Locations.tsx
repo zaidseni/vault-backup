@@ -48,7 +48,7 @@ export default function Locations({ store }: { store: Store }) {
   const reloadDisks = () => api.listDisks().then(setDisks).catch(() => setDisks([]));
   useEffect(() => { void reloadDisks(); }, [store.locations]);
 
-  // The Overview hands over a drive to open.
+  // Home hands over a drive to open.
   useEffect(() => {
     if (store.focusDrive) {
       setOpenId(store.focusDrive);
@@ -114,7 +114,7 @@ export default function Locations({ store }: { store: Store }) {
   return (
     <div className="page">
       <PageHead
-        title="Drives & vaults"
+        title="Drives"
         help={
           <>
             <p>Every drive, device and synced folder the app knows, with its role. Click a row for its identity, health, trash, history and tools.</p>

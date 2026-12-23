@@ -16,7 +16,7 @@ export function describeTarget(t: Rec["targets"][number]): string {
   return `Connect ${t.name} together with ${with_.join(", ")} (${changes})`;
 }
 
-/** The backup calendar and which drives should meet, for the Overview. */
+/** The backup calendar and which drives should meet, for Home. */
 export default function RecommendationPanel({ store }: { store: Store }) {
   const [rec, setRec] = useState<Rec | null>(null);
   const key = `${store.plan?.pending ?? 0}/${store.plan?.approved ?? 0}/${store.locations.filter((l) => l.online).length}`;

@@ -58,7 +58,7 @@ pub fn registered_roots(conn: &rusqlite::Connection) -> Vec<PathBuf> {
 }
 
 /// Where a file's trash lives: the deepest registered root that holds it,
-/// so the trash browser on Drives & vaults shows it; else the drive root.
+/// so the trash browser on Drives shows it; else the drive root.
 pub fn trash_root_for(path: &Path, roots: &[PathBuf]) -> PathBuf {
     roots
         .iter()
@@ -291,7 +291,7 @@ fn run_transfer(app: &AppHandle, key: &str, t: &Transfer, opts: &EngineOptions, 
     let dest = PathBuf::from(&t.dest_dir);
     let dest_root = drive_root(&dest);
     // Replaced files go to the trash of the registered location that holds
-    // the destination (visible on Drives & vaults), else of the drive.
+    // the destination (visible on Drives), else of the drive.
     let roots = app.try_state::<AppState>().and_then(|s| s.db.conn().ok()).map(|c| registered_roots(&c)).unwrap_or_default();
     let trash_root = trash_root_for(&dest, &roots);
     let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();

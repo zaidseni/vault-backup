@@ -159,6 +159,14 @@ export default function DriveTools({ store, mount }: { store: Store; mount?: str
           {output && <pre>{output}</pre>}
         </div>
       )}
+      {mount && (
+        <div className="tool" style={{ marginTop: 10 }}>
+          <div><b>Rebuild plan</b><div className="small muted">Works out again, from the catalog, what every drive needs. Your approvals and rejections are kept. Useful after moving files by hand.</div></div>
+          <div className="row">
+            <button className="btn btn-sm" disabled={!!busy} onClick={async () => { setBusy("Rebuild plan"); try { await api.rebuildPlan(); store.toast("Plan rebuilt from the catalog", "success"); await store.refreshPlan(); } catch (e) { store.toast(errorText(e), "error"); } finally { setBusy(null); } }}>Rebuild plan</button>
+          </div>
+        </div>
+      )}
     </section>
   );
 }

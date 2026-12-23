@@ -168,7 +168,7 @@ export default function Files({ store }: { store: Store }) {
   const remove = async (side: Side) => {
     const sel = selectedEntries(side);
     if (sel.length === 0) return;
-    const ok = await confirm(`Move ${sel.length === 1 ? `"${sel[0].name}"` : `${sel.length} items`} to the trash? On a registered drive the trash is listed under Drives & vaults until you empty it; on any other drive it is the ${TRASH_DIR} folder at the drive's root.`, { title: "Move to trash", kind: "warning", okLabel: "Move to trash", cancelLabel: "Keep" });
+    const ok = await confirm(`Move ${sel.length === 1 ? `"${sel[0].name}"` : `${sel.length} items`} to the trash? On a registered drive the trash is listed under Drives until you empty it; on any other drive it is the ${TRASH_DIR} folder at the drive's root.`, { title: "Move to trash", kind: "warning", okLabel: "Move to trash", cancelLabel: "Keep" });
     if (!ok) return;
     try {
       const r = await api.deleteToTrash(sel.map((e) => e.path));

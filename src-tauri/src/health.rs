@@ -446,7 +446,7 @@ pub fn build(online: bool, disk: Option<&PhysicalDisk>, smart: Option<SmartInfo>
     }
 }
 
-/// Health by location id, remembered for the session so the Overview does
+/// Health by location id, remembered for the session so Home does
 /// not ask Windows on every render.
 pub type HealthCache = Mutex<HashMap<String, DriveHealth>>;
 

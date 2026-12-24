@@ -9,6 +9,7 @@ use crate::models::*;
 use anyhow::{bail, Result};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::time::SystemTime;
 use walkdir::WalkDir;
 
 /// How deep below the root a mirror job's trash folder is looked for.
@@ -181,7 +182,7 @@ fn remove_empty_dirs(dir: &Path) {
 
 /// Remove the `.vbtmp` leftovers of copies that were interrupted (power
 /// loss, a drive pulled mid-copy). Returns how many were removed.
-pub fn clean_temp(root: &Path) -> usize {
+pub fn clean_temp(root: &Path, connected: SystemTime) -> usize {
     let mut n = 0;
     for entry in WalkDir::new(root)
         .into_iter()
@@ -189,11 +190,23 @@ pub fn clean_temp(root: &Path) -> usize {
         .filter_map(Result::ok)
         .filter(|e| e.file_type().is_file())
     {
-        if entry.path().extension().is_some_and(|x| x == "vbtmp") && fs::remove_file(entry.path()).is_ok() {
+        if remove_unfinished(entry.path(), connected) {
             n += 1;
         }
     }
     n
+}
+
+/// A copy that was not finished: it gets its real name as the last step.
+pub fn is_unfinished(path: &Path) -> bool {
+    path.extension().is_some_and(|x| x == "vbtmp")
+}
+
+/// Removes an unfinished copy left from before the drive connected. One made
+/// or written since then belongs to a copy that is running now, and stays.
+pub fn remove_unfinished(path: &Path, connected: SystemTime) -> bool {
+    let older = |t: std::io::Result<SystemTime>| t.is_ok_and(|t| t < connected);
+    is_unfinished(path) && fs::metadata(path).is_ok_and(|m| older(m.created()) && older(m.modified())) && fs::remove_file(path).is_ok()
 }
 
 #[cfg(test)]
@@ -228,7 +241,7 @@ mod tests {
         assert!(batch.join("Pictures/b.jpg").exists(), "skipped file stays in the trash");
 
         assert!(restore(&root, "..", "x").is_err());
-        assert_eq!(clean_temp(&root), 1);
+        assert_eq!(clean_temp(&root, SystemTime::now() + std::time::Duration::from_secs(1)), 1);
         assert!(!root.join("Pictures/c.jpg.vbtmp").exists());
 
         let r = purge(&root, Some("Phone"), Some("2026-12-01_09-00-00")).unwrap();

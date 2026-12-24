@@ -11,7 +11,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH, SystemTime};
 use tauri::{AppHandle, Emitter};
 use walkdir::WalkDir;
 
@@ -230,7 +230,15 @@ pub fn mtime_secs(md: &Metadata) -> i64 {
 /// returns `Ok(false)` to stop early. Unreadable entries are skipped and
 /// counted: the count comes back so callers know the walk was not complete
 /// and never treat the missing files as deleted.
-pub fn walk_files<F>(root: &Path, ex: &Excluder, cancel: &AtomicBool, mut f: F) -> Result<usize>
+pub fn walk_files<F>(root: &Path, ex: &Excluder, cancel: &AtomicBool, f: F) -> Result<usize>
+where
+    F: FnMut(Walked) -> Result<bool>,
+{
+    walk_noting(root, ex, cancel, &mut Vec::new(), f)
+}
+
+/// `walk_files` that also notes the unfinished copies (`.vbtmp`) it passes.
+fn walk_noting<F>(root: &Path, ex: &Excluder, cancel: &AtomicBool, unfinished: &mut Vec<PathBuf>, mut f: F) -> Result<usize>
 where
     F: FnMut(Walked) -> Result<bool>,
 {
@@ -243,6 +251,9 @@ where
                 return true;
             }
             let rel = rel_of(root, e.path());
+            if e.file_type().is_file() && crate::trash::is_unfinished(e.path()) {
+                unfinished.push(e.path().to_path_buf());
+            }
             !ex.is_excluded(&rel, &e.file_name().to_string_lossy())
         });
     for entry in iter {
@@ -475,6 +486,23 @@ fn is_flash(loc: &Location) -> bool {
 const SAVE_ROWS: usize = 500;
 const SAVE_EVERY: Duration = Duration::from_secs(2);
 
+/// How many files are put in disk order and read at a time. Asking where a
+/// file lies costs a visit to the disk too: done for a whole drive up front
+/// it was nearly two minutes in which nothing seemed to happen.
+const BATCH: usize = 1000;
+
+fn in_disk_order(pool: &rayon::ThreadPool, files: Vec<Walked>, cancel: &AtomicBool) -> Vec<Walked> {
+    use rayon::prelude::*;
+    let mut at: Vec<(i64, Walked)> = pool.install(|| {
+        files
+            .into_par_iter()
+            .map(|w| (if cancel.load(Ordering::Relaxed) { 0 } else { disk_position(&w.path).unwrap_or(0) }, w))
+            .collect()
+    });
+    at.sort_by_key(|(p, _)| *p);
+    at.into_iter().map(|(_, w)| w).collect()
+}
+
 /// Reads files of one drive and keeps the results in the record as it goes,
 /// so a pass that is stopped, or cut off with the app or the drive, leaves
 /// only the rest to do. `prog.hash_total` and `hash_bytes_total` are set by
@@ -495,31 +523,20 @@ fn read_pass(
         return Ok(());
     }
     app.scan(prog);
-    let threads = if is_flash(loc) {
-        6
-    } else {
-        let mut at: Vec<(i64, Walked)> = Vec::with_capacity(files.len());
-        for w in files {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(Cancelled.into());
-            }
-            at.push((disk_position(&w.path).unwrap_or(0), w));
-        }
-        at.sort_by_key(|(p, _)| *p);
-        files = at.into_iter().map(|(_, w)| w).collect();
-        // A few at a time: opening a file waits about 10 ms on the virus
-        // scanner, and the files in flight are neighbours on the disk.
-        4
-    };
+    let flash = is_flash(loc);
+    // On a spinning disk a few at a time: opening a file waits about 10 ms on
+    // the virus scanner, and the files in flight are neighbours on the disk.
+    let threads = if flash { 6 } else { 4 };
     let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build()?;
-    let files: Arc<[Walked]> = files.into();
+    // Folder by folder, so what one batch asks of the disk lies together.
+    files.sort_by(|a, b| a.rel.cmp(&b.rel));
     let bytes = Arc::new(AtomicI64::new(0));
     let (done_before, bytes_before) = (prog.hash_done, prog.hash_bytes_done);
     let started = Instant::now();
     let (mut last_emit, mut last_save) = (Instant::now(), Instant::now());
     let mut rows: Vec<(usize, Sums)> = Vec::new();
     let mut done = 0i64;
-    let save = |rows: &mut Vec<(usize, Sums)>| -> Result<()> {
+    let save = |files: &[Walked], rows: &mut Vec<(usize, Sums)>| -> Result<()> {
         if rows.is_empty() {
             return Ok(());
         }
@@ -533,43 +550,55 @@ fn read_pass(
         Ok(())
     };
     let root = Path::new(&loc.root_path);
-    let result = read_many(&pool, &files, full, !is_flash(loc), cancel, &bytes, &mut |event, current| {
-        if let Some((i, sums)) = event {
-            done += 1;
-            match sums {
-                Some(s) => {
-                    if keep(prog, &files[i], &s)? {
-                        rows.push((i, s));
+    let mut files = files.into_iter();
+    loop {
+        // Flash needs no order, so it takes everything as one batch.
+        let mut batch: Vec<Walked> = files.by_ref().take(if flash { usize::MAX } else { BATCH }).collect();
+        if batch.is_empty() || cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        if !flash {
+            batch = in_disk_order(&pool, batch, cancel);
+        }
+        let batch: Arc<[Walked]> = batch.into();
+        let result = read_many(&pool, &batch, full, !flash, cancel, &bytes, &mut |event, current| {
+            if let Some((i, sums)) = event {
+                done += 1;
+                match sums {
+                    Some(s) => {
+                        if keep(prog, &batch[i], &s)? {
+                            rows.push((i, s));
+                        }
                     }
+                    // One unreadable file is skipped; a drive that is gone is not.
+                    None if !cancel.load(Ordering::Relaxed) && !root.is_dir() => {
+                        anyhow::bail!("{} went away while it was being read. What was done is kept; the next scan does the rest.", loc.name)
+                    }
+                    None => {}
                 }
-                // One unreadable file is skipped; a drive that is gone is not.
-                None if !cancel.load(Ordering::Relaxed) && !root.is_dir() => {
-                    anyhow::bail!("{} went away while it was being read. What was done is kept; the next scan does the rest.", loc.name)
+            }
+            if rows.len() >= SAVE_ROWS || last_save.elapsed() >= SAVE_EVERY {
+                save(&batch, &mut rows)?;
+                last_save = Instant::now();
+            }
+            if last_emit.elapsed() > EMIT_EVERY {
+                let read = bytes.load(Ordering::Relaxed);
+                prog.hash_done = done_before + done;
+                prog.hash_bytes_done = (bytes_before + read).min(prog.hash_bytes_total);
+                let secs = started.elapsed().as_secs_f64();
+                if secs >= 5.0 && read > 0 {
+                    prog.rate = (read as f64 / secs) as i64;
+                    prog.eta_secs = Some(((prog.hash_bytes_total - prog.hash_bytes_done) as f64 / (prog.rate.max(1) as f64)) as i64);
                 }
-                None => {}
+                prog.current = current.to_string();
+                app.scan(prog);
+                last_emit = Instant::now();
             }
-        }
-        if rows.len() >= SAVE_ROWS || last_save.elapsed() >= SAVE_EVERY {
-            save(&mut rows)?;
-            last_save = Instant::now();
-        }
-        if last_emit.elapsed() > EMIT_EVERY {
-            let read = bytes.load(Ordering::Relaxed);
-            prog.hash_done = done_before + done;
-            prog.hash_bytes_done = (bytes_before + read).min(prog.hash_bytes_total);
-            let secs = started.elapsed().as_secs_f64();
-            if secs >= 5.0 && read > 0 {
-                prog.rate = (read as f64 / secs) as i64;
-                prog.eta_secs = Some(((prog.hash_bytes_total - prog.hash_bytes_done) as f64 / (prog.rate.max(1) as f64)) as i64);
-            }
-            prog.current = current.to_string();
-            app.scan(prog);
-            last_emit = Instant::now();
-        }
-        Ok(())
-    });
-    save(&mut rows)?;
-    result?;
+            Ok(())
+        });
+        save(&batch, &mut rows)?;
+        result?;
+    }
     prog.hash_done = done_before + done;
     prog.hash_bytes_done = (bytes_before + bytes.load(Ordering::Relaxed)).min(prog.hash_bytes_total);
     prog.current.clear();
@@ -643,12 +672,26 @@ pub fn scan_location_mode(
     mode: ScanMode,
     cancel: Arc<AtomicBool>,
 ) {
+    scan_tidying(db, app, op_id, loc, mode, None, cancel)
+}
+
+/// `scan_location_mode` for a drive that connected at `connected`: the same
+/// walk also finds, and removes, the unfinished copies left from before.
+pub fn scan_tidying(
+    db: &Db,
+    app: &impl Sink,
+    op_id: &str,
+    loc: &Location,
+    mode: ScanMode,
+    connected: Option<SystemTime>,
+    cancel: Arc<AtomicBool>,
+) {
     let mut prog = ScanProgress {
         op_id: op_id.to_string(),
         location_id: loc.id.clone(),
         ..Default::default()
     };
-    let result = scan_inner(db, app, loc, mode, &cancel, &mut prog);
+    let result = scan_inner(db, app, loc, mode, connected, &cancel, &mut prog);
     prog.done = true;
     prog.current.clear();
     if let Err(e) = result {
@@ -666,6 +709,7 @@ fn scan_inner(
     app: &impl Sink,
     loc: &Location,
     mode: ScanMode,
+    connected: Option<SystemTime>,
     cancel: &Arc<AtomicBool>,
     prog: &mut ScanProgress,
 ) -> Result<()> {
@@ -698,7 +742,8 @@ fn scan_inner(
     let mut unhashed: Vec<Walked> = Vec::new(); // unchanged, deep scan, no checksum yet
     let mut to_verify: Vec<(Walked, String)> = Vec::new(); // unchanged and hashed: read back on a verify
     let mut last_emit = Instant::now();
-    let walk = walk_files(root, &ex, cancel, |w| {
+    let mut unfinished: Vec<PathBuf> = Vec::new();
+    let walk = walk_noting(root, &ex, cancel, &mut unfinished, |w| {
         prog.files += 1;
         prog.bytes += w.size;
         let key = w.rel.to_lowercase();
@@ -749,6 +794,13 @@ fn scan_inner(
             return Err(e);
         }
     };
+
+    if let Some(connected) = connected {
+        let n = unfinished.iter().filter(|p| crate::trash::remove_unfinished(p, connected)).count();
+        if n > 0 {
+            eprintln!("{}: removed {n} interrupted copies (.vbtmp)", loc.name);
+        }
+    }
 
     // A drive that stops answering mid-scan looks like a drive that lost
     // its files. Never throw the old record away on that basis.
@@ -1029,6 +1081,91 @@ mod tests {
             read_many(&pool, &sample(k), false, false, &Arc::new(AtomicBool::new(false)), &Arc::new(AtomicI64::new(0)), &mut |e, _| { good += matches!(e, Some((_, Some(_)))) as i32; Ok(()) }).unwrap();
             eprintln!("open and read the ends, {threads} at a time: {:.2} ms a file ({good} read)", ms(t));
         }
+    }
+
+    /// Everything placed first and then read, against batches, on files
+    /// that share no size (a staged scan has not opened those): VB_BENCH_DIR
+    /// as above. Reads only.
+    #[test]
+    #[ignore]
+    fn batch_bench() {
+        let Some(dir) = std::env::var_os("VB_BENCH_DIR") else { return };
+        let mut by_size: std::collections::HashMap<i64, Vec<Walked>> = Default::default();
+        walk_files(&PathBuf::from(&dir), &Excluder::new(&[]).unwrap(), &AtomicBool::new(false), |w| { by_size.entry(w.size).or_default().push(w); Ok(true) }).unwrap();
+        let mut files: Vec<Walked> = by_size.into_values().filter(|g| g.len() == 1 && g[0].size > 0).flatten().collect();
+        files.sort_by(|a, b| a.rel.cmp(&b.rel));
+        // Turn by turn, so neither way gets the easier part of the drive.
+        let part = |k: usize| -> Vec<Walked> { files.chunks(BATCH).skip(k).step_by(2).take(3).flatten().cloned().collect() };
+        let (old, new) = (part(0), part(1));
+        eprintln!("{} files not opened before; {} the old way, {} the new way", files.len(), old.len(), new.len());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        let read = |files: Vec<Walked>| { read_many(&pool, &files.into(), false, true, &cancel, &Arc::new(AtomicI64::new(0)), &mut |_, _| Ok(())).unwrap() };
+        let (n, t) = (old.len(), Instant::now());
+        let mut at: Vec<(i64, Walked)> = old.into_iter().map(|w| (disk_position(&w.path).unwrap_or(0), w)).collect();
+        at.sort_by_key(|(p, _)| *p);
+        let silent = t.elapsed();
+        read(at.into_iter().map(|(_, w)| w).collect());
+        eprintln!("old: {:.2} ms a file; nothing to see for {:.1} s here", t.elapsed().as_secs_f64() * 1000.0 / n as f64, silent.as_secs_f64());
+        let (n, t) = (new.len(), Instant::now());
+        let mut silent = Duration::ZERO;
+        for batch in new.chunks(BATCH) {
+            let t = Instant::now();
+            let batch = in_disk_order(&pool, batch.to_vec(), &cancel);
+            silent = silent.max(t.elapsed());
+            read(batch);
+        }
+        eprintln!("new: {:.2} ms a file; nothing to see for {:.1} s at most", t.elapsed().as_secs_f64() * 1000.0 / n as f64, silent.as_secs_f64());
+    }
+
+    /// More files than one batch: each result still lands on its own file.
+    #[test]
+    fn batches_keep_every_result_with_its_file() {
+        let dir = std::env::temp_dir().join(format!("vault-backup-batch-{}", uuid::Uuid::new_v4()));
+        let db = Db::open(&dir.join("data")).unwrap();
+        let c = db.conn().unwrap();
+        let v = vault("v", &dir.join("drive"));
+        db::insert_location(&c, &v).unwrap();
+        let n = 2 * BATCH + 50;
+        for i in 0..n {
+            std::fs::write(Path::new(&v.root_path).join(format!("{i}.txt")), format!("{i:08}")).unwrap();
+        }
+        scan_location_mode(&db, &NoSink, "scan", &v, ScanMode::Staged, Arc::new(AtomicBool::new(false)));
+        for i in 0..n {
+            let hash: Option<String> = c.query_row("SELECT hash FROM files WHERE rel_path = ?1", [format!("{i}.txt")], |r| r.get(0)).unwrap();
+            assert_eq!(hash.as_deref(), Some(blake3::hash(format!("{i:08}").as_bytes()).to_hex().as_str()), "{i}.txt");
+        }
+        drop(c);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The scan of a drive that just connected removes the unfinished copies
+    /// it finds, never one that is being written now.
+    #[test]
+    fn a_connected_drive_is_tidied_by_its_first_walk() {
+        let dir = std::env::temp_dir().join(format!("vault-backup-tidy-{}", uuid::Uuid::new_v4()));
+        let db = Db::open(&dir.join("data")).unwrap();
+        let v = vault("v", &dir.join("drive"));
+        db::insert_location(&db.conn().unwrap(), &v).unwrap();
+        let at = |rel: &str| Path::new(&v.root_path).join(rel);
+        std::fs::create_dir_all(at("sub")).unwrap();
+        for f in ["sub/old.jpg.vbtmp", "again.jpg.vbtmp", "kept.jpg"] {
+            std::fs::write(at(f), b"x").unwrap();
+        }
+        let go = |connected| scan_tidying(&db, &NoSink, "scan", &v, ScanMode::Quick, connected, Arc::new(AtomicBool::new(false)));
+        go(None);
+        assert!(at("sub/old.jpg.vbtmp").exists(), "an ordinary scan touches nothing");
+        std::thread::sleep(Duration::from_millis(50));
+        let connected = SystemTime::now();
+        std::thread::sleep(Duration::from_millis(50));
+        std::fs::write(at("new.jpg.vbtmp"), b"half").unwrap(); // a copy started since
+        std::fs::write(at("again.jpg.vbtmp"), b"half").unwrap(); // one writing over a leftover
+        go(Some(connected));
+        assert!(!at("sub/old.jpg.vbtmp").exists());
+        assert!(at("new.jpg.vbtmp").exists() && at("again.jpg.vbtmp").exists() && at("kept.jpg").exists());
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

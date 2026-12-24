@@ -47,7 +47,7 @@ function RunningNow({ store }: { store: Store }) {
     rows.push({
       key: id === "candidates" ? "hash-candidates" : `scan:${id}`,
       title: id === "candidates" ? "Checksumming likely duplicates" : `Scanning ${loc?.name ?? id}`,
-      detail: hashing ? `${scanPhaseText(s)} · ${formatCount(s.hash_done)} of ${formatCount(s.hash_total)} files` : scanPhaseText(s),
+      detail: hashing && s.phase !== "comparing" ? `${scanPhaseText(s)} · ${formatCount(s.hash_done)} of ${formatCount(s.hash_total)} files` : scanPhaseText(s),
       value: hashing ? s.hash_bytes_done : s.files,
       total: hashing ? s.hash_bytes_total : s.expected_files > 0 ? Math.max(s.expected_files, s.files + 1) : 0,
       current: s.current,

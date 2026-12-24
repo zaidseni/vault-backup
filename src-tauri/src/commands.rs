@@ -163,7 +163,7 @@ pub fn update_location(app: AppHandle, state: State<AppState>, id: String, name:
     }
     drop(conn);
     if role_changed && loc.online {
-        ops::on_attached(&app, &loc);
+        ops::on_attached(&app, &loc, None);
     } else if loc.online {
         locations::refresh_marker(Path::new(&loc.root_path), &loc);
     }
@@ -1235,7 +1235,7 @@ pub async fn readopt_location(app: AppHandle, state: State<'_, AppState>, id: St
     .await
     .map_err(err)??;
     if loc.online {
-        ops::on_attached(&app, &loc);
+        ops::on_attached(&app, &loc, None);
     }
     ops::rebuild_plan(&app);
     Ok(loc)

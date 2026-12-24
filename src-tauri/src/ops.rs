@@ -143,6 +143,13 @@ pub fn start_scan(app: &AppHandle, loc: Location, deep: bool) -> Result<String, 
 }
 
 pub fn start_scan_mode(app: &AppHandle, loc: Location, mode: scan::ScanMode) -> Result<String, String> {
+    scan_then(app, loc, mode, None, |_| {})
+}
+
+/// Scans in the background. `connected` is given for a drive that just came
+/// (see `scan::scan_tidying`); `after` runs on the same thread when the scan
+/// ends, unless it was stopped.
+fn scan_then(app: &AppHandle, loc: Location, mode: scan::ScanMode, connected: Option<std::time::SystemTime>, after: impl FnOnce(&Location) + Send + 'static) -> Result<String, String> {
     if !loc.online {
         return Err(format!("'{}' is offline. Plug it in and try again.", loc.name));
     }
@@ -160,7 +167,10 @@ pub fn start_scan_mode(app: &AppHandle, loc: Location, mode: scan::ScanMode) -> 
         // The plan is rebuilt (and a device's report sent) as soon as the
         // walk is written, through the sink; the rebuild here folds in the
         // checksums a deep scan added after that.
-        scan::scan_location_mode(&db, &app2, &key2, &loc, mode, cancel.clone());
+        scan::scan_tidying(&db, &app2, &key2, &loc, mode, connected, cancel.clone());
+        if !cancel.load(Ordering::Relaxed) {
+            after(&loc);
+        }
         unregister(&app2, &key2);
         if mode != scan::ScanMode::Quick {
             rebuild_plan(&app2);
@@ -363,7 +373,9 @@ fn notify_unseen(app: &AppHandle, title: &str, body: &str) {
 /// Called when a registered location becomes reachable, and after a role
 /// change while connected: the marker is brought up to date, the folders
 /// for the role are checked, and roles that scan automatically are scanned.
-pub fn on_attached(app: &AppHandle, loc: &Location) -> Option<LayoutReport> {
+/// `connected` is when the drive came, and `None` for one that was already
+/// here: only then is an unfinished copy on it sure to be a leftover.
+pub fn on_attached(app: &AppHandle, loc: &Location, connected: Option<std::time::SystemTime>) -> Option<LayoutReport> {
     let root = std::path::Path::new(&loc.root_path);
     crate::locations::refresh_marker(root, loc);
     // A location registered without a marker that now has one is identified
@@ -372,11 +384,6 @@ pub fn on_attached(app: &AppHandle, loc: &Location) -> Option<LayoutReport> {
         if let Some(c) = app.try_state::<AppState>().and_then(|s| s.db.conn().ok()) {
             let _ = db::set_has_marker(&c, &loc.id, true);
         }
-    }
-    // Leftovers of a copy cut short (drive pulled, power lost).
-    let leftovers = crate::trash::clean_temp(root);
-    if leftovers > 0 {
-        eprintln!("{}: removed {leftovers} interrupted copies (.vbtmp)", loc.name);
     }
     let report = match crate::roles::layout_for(&loc.kind, root) {
         Ok(r) => Some(r),
@@ -389,17 +396,11 @@ pub fn on_attached(app: &AppHandle, loc: &Location) -> Option<LayoutReport> {
         .try_state::<AppState>()
         .and_then(|s| s.db.conn().ok())
         .and_then(|c| crate::schedule::settings(&c).ok());
-    if let Some(days) = settings.as_ref().map(|s| s.trash_keep_days).filter(|d| *d > 0) {
-        match crate::trash::purge_older_than(root, days) {
-            Ok(r) if r.purged > 0 => eprintln!("{}: purged {} files older than {days} days from the trash", loc.name, r.purged),
-            Ok(_) => {}
-            Err(e) => eprintln!("{}: trash purge failed: {e}", loc.name),
-        }
-    }
-    if settings.as_ref().is_some_and(|s| s.pause_auto_scans) {
-        return report;
-    }
-    if crate::roles::auto_scan(&loc.kind) {
+    let keep_days = settings.as_ref().map(|s| s.trash_keep_days).unwrap_or(0);
+    // Unfinished copies (drive pulled, power lost) and old trash go with the
+    // scan: finding them takes a look at the whole drive, which is most of
+    // the wait on one that just connected, and the scan shows how far it is.
+    if crate::roles::auto_scan(&loc.kind) && !settings.as_ref().is_some_and(|s| s.pause_auto_scans) {
         // A vault whose full verification is overdue gets it now, on the
         // schedule from Settings, instead of the usual scan.
         let verify = loc.kind == crate::roles::VAULT
@@ -409,9 +410,27 @@ pub fn on_attached(app: &AppHandle, loc: &Location) -> Option<LayoutReport> {
                 .and_then(|s| s.db.conn().ok())
                 .map(|c| crate::health::verify_due(&crate::health::evidence_for(&c, &loc, settings.as_ref().map(|s| s.verify_months).unwrap_or(0))))
                 .unwrap_or(false);
-        let _ = start_scan_mode(app, loc.clone(), scan::ScanMode::for_kind(&loc.kind, false, verify));
+        let mode = scan::ScanMode::for_kind(&loc.kind, false, verify);
+        let _ = scan_then(app, loc.clone(), mode, connected, move |l| purge_old_trash(l, keep_days));
+        return report;
     }
+    let leftovers = connected.map_or(0, |at| crate::trash::clean_temp(root, at));
+    if leftovers > 0 {
+        eprintln!("{}: removed {leftovers} interrupted copies (.vbtmp)", loc.name);
+    }
+    purge_old_trash(loc, keep_days);
     report
+}
+
+fn purge_old_trash(loc: &Location, days: u32) {
+    if days == 0 {
+        return;
+    }
+    match crate::trash::purge_older_than(std::path::Path::new(&loc.root_path), days) {
+        Ok(r) if r.purged > 0 => eprintln!("{}: purged {} files older than {days} days from the trash", loc.name, r.purged),
+        Ok(_) => {}
+        Err(e) => eprintln!("{}: trash purge failed: {e}", loc.name),
+    }
 }
 
 pub fn auto_scans_paused(app: &AppHandle) -> bool {

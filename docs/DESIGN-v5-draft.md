@@ -655,7 +655,12 @@ Now (`src-tauri/src/scan.rs`), when a vault connects or on **Scan now**:
 - Spinning disks (and drives of unknown kind) are read in disk order
   (`FSCTL_GET_RETRIEVAL_POINTERS`, no administrator rights), four files at a
   time, those from 8 MB one by one. Opening a file costs about 10 ms here,
-  most likely the virus scanner; side by side those waits overlap.
+  most likely the virus scanner; side by side those waits overlap. The order
+  is worked out for 1,000 files at a time: for a whole drive up front it meant
+  1 min 45 s without a sign of life on the first real run.
+- A drive that connects is listed once, by its scan, which also removes the
+  unfinished copies (`.vbtmp`) left from before; old trash goes after the
+  scan. This was a separate, silent pass that took about half a minute.
 - **Deep scan** (a checksum for every file) and **Verify** run when asked or
   on the schedule in Settings. They are what finds files gone bad.
 
@@ -664,6 +669,9 @@ rights) and the change journal (works without, but gives no names). Both speed
 up the listing, which is already the fast part.
 
 Measured on the PC's SSD only, debug build, 9,514 files / 425 MB: listing
-0.4 s, staged scan the first time 12 s, after that 0.5 s. Not yet timed on the
-USB hard drives. `cargo test scan_bench -- --ignored --nocapture` and
+0.4 s, staged scan the first time 12 s, after that 0.5 s. First run on a 2 TB
+USB hard drive (60,117 files, version 1.0.4, before the two changes above):
+33,789 files read in 6 min 10 s, the silent 1 min 45 s included. On files not
+opened before, batches took 15.5 ms a file against 18.4 (`batch_bench`), with
+no pause over 0.3 s. `cargo test scan_bench -- --ignored --nocapture` and
 `ends_bench` repeat it with `VB_BENCH_DIR` set.

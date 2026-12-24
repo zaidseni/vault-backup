@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, errorText, type FolderProtection, type Recommendation, type Routine, type Session } from "../api";
-import { dayLabel, formatBytes, formatCount, formatDate, timeAgo } from "../format";
+import { dayLabel, formatBytes, formatCount, formatDate, timeAgo, scanPhaseText } from "../format";
 import { askDisconnect, canEject, type Store } from "../store";
 import { Empty, HealthLight, PageHead, whereNow } from "../components/ui";
 
@@ -71,13 +71,14 @@ export default function Dashboard({ store }: { store: Store }) {
       action: { label: "Open the drive", go: () => { store.setFocusDrive(l.id); store.go("locations"); } },
     };
   } else if (copying.length > 0 || scanning.length > 0) {
-    const names = scanning.map(([id]) => (id === "candidates" ? "likely duplicates" : locations.find((l) => l.id === id)?.name ?? id));
+    const nameOf = (id: string) => (id === "candidates" ? "likely duplicates" : locations.find((l) => l.id === id)?.name ?? id);
+    const names = scanning.map(([id]) => nameOf(id));
     head = {
       state: "busy",
       word: copying.length > 0 ? "Backing up" : "Scanning",
       text: copying.length > 0
         ? `${copying.length === 1 ? "A copy is" : `${copying.length} copies are`} running${scanning.length ? `, and ${list(names)} ${scanning.length === 1 ? "is" : "are"} being scanned` : ""}. The computer stays awake until it is done.`
-        : `Scanning ${list(names)}. Changes are proposed as soon as the files are recorded.`,
+        : scanning.map(([id, s]) => `${nameOf(id)}: ${scanPhaseText(s, scanning.length > 1)}`).join("  |  "),
       action: { label: "Watch", go: () => store.go("activity") },
     };
   } else if (onlineTargets.length > 0) {

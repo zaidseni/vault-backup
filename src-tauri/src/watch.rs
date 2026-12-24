@@ -246,7 +246,7 @@ fn run(app: AppHandle) -> Result<()> {
                 plan_dirty = true;
                 online.insert(l.id.clone());
                 crate::triggers::forget_attempts();
-                let report = ops::on_attached(&app, l);
+                let report = ops::on_attached(&app, l, Some(std::time::SystemTime::now()));
                 if crate::roles::is_watched(&l.kind) {
                     let root = PathBuf::from(&l.root_path);
                     if watcher.watch(&root, RecursiveMode::Recursive).is_ok() {

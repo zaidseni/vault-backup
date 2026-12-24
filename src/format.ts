@@ -161,7 +161,8 @@ export function scanPhaseText(s: { phase: string; files: number; bytes: number; 
     case "comparing": {
       const pct = s.hash_bytes_total > 0 ? Math.min(99, Math.floor((s.hash_bytes_done / s.hash_bytes_total) * 100)) : 0;
       const eta = formatEta(s.eta_secs);
-      return `${compact ? "duplicates" : "Looking for duplicates"} ${pct}%${eta ? ` · ${eta}` : ""}`;
+      const count = compact ? "" : ` · ${formatCount(s.hash_done)} of ${formatCount(s.hash_total)} files`;
+      return `${compact ? "duplicates" : "Looking for duplicates"} ${pct}%${count}${eta ? ` · ${eta}` : ""}`;
     }
     case "waiting": return compact ? "waiting to checksum" : "Recorded · waiting its turn to checksum";
     case "writing": return "Updating the record";

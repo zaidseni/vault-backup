@@ -150,11 +150,13 @@ pub fn start_scan_mode(app: &AppHandle, loc: Location, mode: scan::ScanMode) -> 
     let key2 = key.clone();
     std::thread::spawn(move || {
         let db = app2.state::<AppState>().db.clone();
+        // The plan is rebuilt (and a device's report sent) as soon as the
+        // walk is written, through the sink; the rebuild here folds in the
+        // checksums a deep scan added after that.
         scan::scan_location_mode(&db, &app2, &key2, &loc, mode, cancel.clone());
         unregister(&app2, &key2);
-        rebuild_plan(&app2);
-        if loc.kind == crate::roles::DEVICE && !cancel.load(Ordering::Relaxed) {
-            crate::rules::after_device_scan(&app2, &loc);
+        if mode != scan::ScanMode::Quick {
+            rebuild_plan(&app2);
         }
     });
     Ok(key)

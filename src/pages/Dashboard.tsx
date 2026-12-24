@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api, errorText, type FolderProtection, type Recommendation, type Rule, type Session } from "../api";
+import { api, errorText, type FolderProtection, type Recommendation, type Routine, type Session } from "../api";
 import { dayLabel, formatBytes, formatCount, formatDate, timeAgo } from "../format";
 import type { Store } from "../store";
 import { Empty, HealthLight, PageHead, whereNow } from "../components/ui";
@@ -38,16 +38,16 @@ export default function Dashboard({ store }: { store: Store }) {
   const [prot, setProt] = useState<FolderProtection[] | null>(null);
   const [rec, setRec] = useState<Recommendation | null>(null);
   const [last, setLast] = useState<Session | null | undefined>(undefined);
-  const [proposedRules, setProposedRules] = useState<Rule[]>([]);
+  const [suggested, setSuggested] = useState<Routine[]>([]);
   const key = `${store.plan?.done ?? 0}/${store.plan?.pending ?? 0}/${store.plan?.approved ?? 0}/${locations.map((l) => `${l.id}:${l.online ? 1 : 0}:${l.file_count}`).join(",")}`;
   useEffect(() => {
     api.protection().then(setProt).catch((e) => { store.toast(errorText(e), "error"); setProt([]); });
     api.recommendation().then(setRec).catch(() => setRec(null));
     api.listSessions(1).then((s) => setLast(s[0] ?? null)).catch(() => setLast(null));
     if (locations.some((l) => l.kind === "device")) {
-      api.listRules().then((rs) => setProposedRules(rs.filter((r) => r.status === "proposed"))).catch(() => setProposedRules([]));
+      api.listRoutines().then((rs) => setSuggested(rs.filter((r) => r.status === "suggested"))).catch(() => setSuggested([]));
     } else {
-      setProposedRules([]);
+      setSuggested([]);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key]);
@@ -77,7 +77,7 @@ export default function Dashboard({ store }: { store: Store }) {
       word: copying.length > 0 ? "Backing up" : "Scanning",
       text: copying.length > 0
         ? `${copying.length === 1 ? "A copy is" : `${copying.length} copies are`} running${scanning.length ? `, and ${list(names)} ${scanning.length === 1 ? "is" : "are"} being scanned` : ""}. The computer stays awake until it is done.`
-        : `Scanning ${list(names)}. Changes are proposed when the scan is done.`,
+        : `Scanning ${list(names)}. Changes are proposed as soon as the files are recorded; checksums follow.`,
       action: { label: "Watch", go: () => store.go("activity") },
     };
   } else if (onlineTargets.length > 0) {
@@ -130,8 +130,8 @@ export default function Dashboard({ store }: { store: Store }) {
       notes.push({ key: `n-${l.id}`, text: `${l.name} has never been scanned.`, go: () => { store.setFocusDrive(l.id); store.go("locations"); } });
     }
   }
-  if (proposedRules.length > 0) {
-    notes.push({ key: "rules", text: `${formatCount(proposedRules.length)} folder${proposedRules.length === 1 ? "" : "s"} need${proposedRules.length === 1 ? "s" : ""} a backup rule: ${proposedRules.slice(0, 3).map((r) => `${r.folder} on ${r.device_name}`).join(", ")}${proposedRules.length > 3 ? ", …" : ""}`, go: () => store.go("rules") });
+  if (suggested.length > 0) {
+    notes.push({ key: "routines", text: `${formatCount(suggested.length)} folder${suggested.length === 1 ? "" : "s"} wait${suggested.length === 1 ? "s" : ""} for a routine: ${suggested.slice(0, 3).map((r) => `${r.scope.folder} on ${r.scope_name}`).join(", ")}${suggested.length > 3 ? ", …" : ""}`, go: () => store.go("routines") });
   }
   if (head.state !== "decide" && onlineTargets.length > 0) {
     notes.push({ key: "decide", text: `${formatCount(onlineTargets.reduce((s, t) => s + t.pending, 0))} changes wait for your decision.`, go: () => store.go("pending") });

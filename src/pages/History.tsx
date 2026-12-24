@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useMemo, useState } from "react";
 import { confirm } from "@tauri-apps/plugin-dialog";
 import { api, errorText, type Change, type JobProgress, type ScanProgress, type Session } from "../api";
-import { actionLabel, formatBytes, formatCount, formatDate } from "../format";
+import { actionLabel, formatBytes, formatCount, formatDate, scanPhaseText } from "../format";
 import { locationById, type Page, type Store } from "../store";
 import { Empty, Help, PageHead, Progress } from "../components/ui";
 import { sortBy, Th, useContextMenu, useSort, type MenuItem } from "../components/desk";
@@ -43,7 +43,16 @@ function RunningNow({ store }: { store: Store }) {
   for (const [id, s] of Object.entries(store.scans) as [string, ScanProgress][]) {
     if (s.done) continue;
     const loc = locationById(store, id);
-    rows.push({ key: id === "candidates" ? "hash-candidates" : `scan:${id}`, title: id === "candidates" ? "Checksumming duplicate candidates" : `Scanning ${loc?.name ?? id}`, detail: `${s.expected_files > 0 ? `${Math.min(99, Math.floor((s.files / s.expected_files) * 100))}% · ` : ""}${formatCount(s.files)} files · ${formatBytes(s.bytes)}`, value: s.files, total: s.expected_files > 0 ? Math.max(s.expected_files, s.files + 1) : 0, current: s.current, pausable: false });
+    const hashing = s.phase === "checksumming" || s.phase === "verifying";
+    rows.push({
+      key: id === "candidates" ? "hash-candidates" : `scan:${id}`,
+      title: id === "candidates" ? "Checksumming duplicate candidates" : `Scanning ${loc?.name ?? id}`,
+      detail: hashing ? `${scanPhaseText(s)} · ${formatCount(s.hash_done)} of ${formatCount(s.hash_total)} files` : scanPhaseText(s),
+      value: hashing ? s.hash_bytes_done : s.files,
+      total: hashing ? s.hash_bytes_total : s.expected_files > 0 ? Math.max(s.expected_files, s.files + 1) : 0,
+      current: s.current,
+      pausable: false,
+    });
   }
   const jobRows = (map: Record<string, JobProgress>, prefix: string, label: (id: string) => string) => {
     for (const [id, p] of Object.entries(map)) {
@@ -51,7 +60,7 @@ function RunningNow({ store }: { store: Store }) {
       rows.push({ key: prefix ? `${prefix}:${id}` : id, title: label(id), detail: `${p.phase} · ${formatCount(p.files_done)} / ${formatCount(p.files_total)} files · ${formatBytes(p.bytes_done)} / ${formatBytes(p.bytes_total)}`, value: p.bytes_done, total: p.bytes_total, current: p.current, pausable: true });
     }
   };
-  jobRows(store.runs, "job", (id) => `Backup rule: ${store.jobs.find((j) => j.id === id)?.name ?? id}`);
+  jobRows(store.runs, "job", (id) => `Manual job: ${store.jobs.find((j) => j.id === id)?.name ?? id}`);
   jobRows(store.applies, "apply", (id) => `Applying changes on ${locationById(store, id)?.name ?? id}`);
   jobRows(store.fileOps, "", () => "Copying files");
   for (const s of states) {

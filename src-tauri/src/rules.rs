@@ -1,45 +1,21 @@
-//! Backup rules (design v4 §8): "folder X of device D goes to vault V".
-//! Proposed from what the catalog shows, accepted or edited by the owner,
-//! used by the planner to pick the vault (through the routines router, see
-//! `routines::Router::load`), and run as approvals of the planner's own
-//! copies: a rule never copies behind the planner's back.
+//! What a device needs after a scan (design v4 §8, v6): the vault the app
+//! would suggest for a folder, the report sent to the window, the approvals
+//! a "copy now" makes, and the routines that run unattended. The backup
+//! rules themselves live in `routines` since v6; `migrate_rules` moved the
+//! old `rules` rows there.
 
 use crate::models::*;
-use crate::{db, layout, library, ops, roles, AppState};
+use crate::{db, layout, library, ops, roles, routines, AppState};
 use anyhow::{anyhow, Result};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection};
 use std::collections::HashMap;
 use tauri::{AppHandle, Emitter, Manager};
 
-pub const PROPOSED: &str = "proposed";
-pub const ACTIVE: &str = "active";
-pub const DISMISSED: &str = "dismissed";
-
-const RULE_COLS: &str = "r.id, r.device_location_id, r.folder, r.vault_location_id, r.mode, r.excludes, r.auto_run, r.status, r.reason, r.created_at, r.updated_at";
-
-fn row_rule(r: &rusqlite::Row) -> rusqlite::Result<Rule> {
-    let excludes: String = r.get(5)?;
-    Ok(Rule {
-        id: r.get(0)?,
-        device_location_id: r.get(1)?,
-        folder: r.get(2)?,
-        vault_location_id: r.get(3)?,
-        mode: r.get(4)?,
-        excludes: serde_json::from_str(&excludes).unwrap_or_default(),
-        auto_run: r.get::<_, i64>(6)? != 0,
-        status: r.get(7)?,
-        reason: r.get(8)?,
-        created_at: r.get(9)?,
-        updated_at: r.get(10)?,
-        ..Default::default()
-    })
-}
-
-fn like_prefix(folder: &str) -> String {
+pub fn like_prefix(folder: &str) -> String {
     format!("{}/%", folder.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"))
 }
 
-fn standard_name(folder: &str) -> Option<&'static str> {
+pub fn standard_name(folder: &str) -> Option<&'static str> {
     layout::STANDARD_FOLDERS.iter().find(|f| f.eq_ignore_ascii_case(folder)).copied()
 }
 
@@ -91,7 +67,8 @@ pub fn suggest_vault(folder: &str, locs: &[Location], assignments: &HashMap<Stri
     (None, "No vault registered yet".to_string())
 }
 
-fn device_folders(conn: &Connection, device_id: &str) -> Result<Vec<String>> {
+/// The standard folders present on a device, in the standard order.
+pub fn device_folders(conn: &Connection, device_id: &str) -> Result<Vec<String>> {
     let mut st = conn.prepare(
         "SELECT DISTINCT CASE WHEN instr(rel_path, '/') > 0 THEN substr(rel_path, 1, instr(rel_path, '/') - 1) ELSE '' END FROM files WHERE location_id = ?1",
     )?;
@@ -107,152 +84,8 @@ fn device_folders(conn: &Connection, device_id: &str) -> Result<Vec<String>> {
     Ok(out)
 }
 
-/// Propose a rule for every device folder that has none, and refresh the
-/// suggestion of proposals that still have no vault. Returns how many are new.
-pub fn sync_proposals(conn: &Connection, locs: &[Location]) -> Result<usize> {
-    let assignments = db::folder_vaults(conn)?;
-    let holders = folder_holders(conn)?;
-    let ts = db::now();
-    let mut created = 0;
-    for d in locs.iter().filter(|l| l.kind == roles::DEVICE) {
-        for folder in device_folders(conn, &d.id)? {
-            let existing: Option<(String, String, Option<String>)> = conn
-                .query_row("SELECT id, status, vault_location_id FROM rules WHERE device_location_id = ?1 AND folder = ?2", params![d.id, folder], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-                .optional()?;
-            let (vault, reason) = suggest_vault(&folder, locs, &assignments, &holders);
-            match existing {
-                None => {
-                    conn.execute(
-                        "INSERT INTO rules(id, device_location_id, folder, vault_location_id, mode, excludes, auto_run, status, reason, created_at, updated_at)
-                         VALUES(?1, ?2, ?3, ?4, 'add', '[]', 0, 'proposed', ?5, ?6, ?6)",
-                        params![uuid::Uuid::new_v4().to_string(), d.id, folder, vault, reason, ts],
-                    )?;
-                    created += 1;
-                }
-                Some((id, status, old_vault)) if status == PROPOSED && (old_vault.is_none() || old_vault != vault) => {
-                    conn.execute("UPDATE rules SET vault_location_id = ?2, reason = ?3, updated_at = ?4 WHERE id = ?1", params![id, vault, reason, ts])?;
-                }
-                _ => {}
-            }
-        }
-    }
-    Ok(created)
-}
-
-fn fill(conn: &Connection, locs: &[Location], mut r: Rule) -> Result<Rule> {
-    if let Some(d) = locs.iter().find(|l| l.id == r.device_location_id) {
-        r.device_name = d.name.clone();
-        r.device_online = d.online;
-    } else {
-        r.device_name = "removed device".into();
-    }
-    if let Some(vid) = &r.vault_location_id {
-        if let Some(v) = locs.iter().find(|l| l.id == *vid) {
-            r.vault_name = Some(v.name.clone());
-            r.vault_online = v.online;
-        } else {
-            r.vault_name = Some("removed vault".into());
-        }
-    }
-    let prefix = like_prefix(&r.folder);
-    let (files, bytes): (i64, i64) = conn.query_row(
-        "SELECT COUNT(*), COALESCE(SUM(size), 0) FROM files WHERE location_id = ?1 AND rel_path LIKE ?2 ESCAPE '\\'",
-        params![r.device_location_id, prefix],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-    let (wf, wb): (i64, i64) = conn.query_row(
-        "SELECT COUNT(*), COALESCE(SUM(f.size), 0) FROM files f WHERE f.location_id = ?1 AND f.rel_path LIKE ?2 ESCAPE '\\' AND NOT EXISTS (
-            SELECT 1 FROM files v JOIN locations lv ON lv.id = v.location_id WHERE lv.kind = 'vault' AND v.rel_path = f.rel_path AND v.size = f.size)",
-        params![r.device_location_id, prefix],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-    r.files = files;
-    r.bytes = bytes;
-    r.waiting_files = wf;
-    r.waiting_bytes = wb;
-    r.last_copy = conn
-        .query_row(
-            "SELECT MAX(updated_at) FROM actions WHERE status = 'done' AND kind IN ('copy','replace') AND source_location_id = ?1 AND source_rel LIKE ?2 ESCAPE '\\'",
-            params![r.device_location_id, prefix],
-            |row| row.get::<_, Option<String>>(0),
-        )
-        .unwrap_or(None);
-    Ok(r)
-}
-
-/// Every rule with its device, vault and what waits under it.
-pub fn list_rules(conn: &Connection, locs: &[Location]) -> Result<Vec<Rule>> {
-    let mut st = conn.prepare(&format!(
-        "SELECT {RULE_COLS} FROM rules r ORDER BY CASE r.status WHEN 'proposed' THEN 0 WHEN 'active' THEN 1 ELSE 2 END, r.device_location_id, r.folder"
-    ))?;
-    let rows = st.query_map([], row_rule)?.collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut out = Vec::with_capacity(rows.len());
-    for r in rows {
-        out.push(fill(conn, locs, r)?);
-    }
-    out.sort_by_key(|r| (match r.status.as_str() { PROPOSED => 0, ACTIVE => 1, _ => 2 }, r.device_name.to_lowercase(), layout::STANDARD_FOLDERS.iter().position(|s| *s == r.folder).unwrap_or(99)));
-    Ok(out)
-}
-
-pub fn get_rule(conn: &Connection, id: &str) -> Result<Option<Rule>> {
-    Ok(conn
-        .query_row(&format!("SELECT {RULE_COLS} FROM rules r WHERE r.id = ?1"), params![id], row_rule)
-        .optional()?)
-}
-
-/// Create or change a rule; accepting a proposal is a save with status active.
-pub fn save_rule(conn: &Connection, locs: &[Location], input: &RuleInput) -> Result<Rule> {
-    let folder = standard_name(&input.folder).ok_or_else(|| anyhow!("'{}' is not one of the standard folders", input.folder))?;
-    let device = locs
-        .iter()
-        .find(|l| l.id == input.device_location_id && l.kind == roles::DEVICE)
-        .ok_or_else(|| anyhow!("The device no longer exists"))?;
-    if let Some(v) = input.vault_location_id.as_deref().filter(|s| !s.is_empty()) {
-        if !locs.iter().any(|l| l.id == v && l.kind == roles::VAULT) {
-            anyhow::bail!("That vault no longer exists");
-        }
-    }
-    let vault = input.vault_location_id.clone().filter(|s| !s.is_empty());
-    let status = match input.status.as_deref() {
-        Some(ACTIVE) | None => ACTIVE,
-        Some(PROPOSED) => PROPOSED,
-        Some(DISMISSED) => DISMISSED,
-        Some(other) => anyhow::bail!("Unknown rule status '{other}'"),
-    };
-    // Patterns must parse before the planner meets them.
-    crate::scan::Excluder::new(&input.excludes).map_err(|e| anyhow!("Exclusion pattern not understood: {e}"))?;
-    let excludes = serde_json::to_string(&input.excludes)?;
-    let ts = db::now();
-    let existing: Option<String> = conn
-        .query_row("SELECT id FROM rules WHERE device_location_id = ?1 AND folder = ?2", params![device.id, folder], |r| r.get(0))
-        .optional()?;
-    let id = input.id.clone().or(existing).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let reason = if vault.is_some() { "Chosen by you".to_string() } else { "No vault chosen".to_string() };
-    conn.execute(
-        "INSERT INTO rules(id, device_location_id, folder, vault_location_id, mode, excludes, auto_run, status, reason, created_at, updated_at)
-         VALUES(?1, ?2, ?3, ?4, 'add', ?5, ?6, ?7, ?8, ?9, ?9)
-         ON CONFLICT(device_location_id, folder) DO UPDATE SET
-            vault_location_id = excluded.vault_location_id, excludes = excluded.excludes, auto_run = excluded.auto_run,
-            status = excluded.status, reason = excluded.reason, updated_at = excluded.updated_at",
-        params![id, device.id, folder, vault, excludes, input.auto_run as i64, status, reason, ts],
-    )?;
-    let rule = get_rule(conn, &id)?.ok_or_else(|| anyhow!("Rule not found after saving"))?;
-    fill(conn, locs, rule)
-}
-
-pub fn set_status(conn: &Connection, id: &str, status: &str) -> Result<()> {
-    if !matches!(status, PROPOSED | ACTIVE | DISMISSED) {
-        anyhow::bail!("Unknown rule status '{status}'");
-    }
-    let n = conn.execute("UPDATE rules SET status = ?2, updated_at = ?3 WHERE id = ?1", params![id, status, db::now()])?;
-    if n == 0 {
-        anyhow::bail!("Rule not found");
-    }
-    Ok(())
-}
-
 /// Approve the planner's pending copies from one device to one target (all
-/// folders, or one). Only copies and updates: a rule never approves an erase.
+/// folders, or one). Only copies and updates: this never approves an erase.
 pub fn approve_device_actions(conn: &Connection, device_id: &str, target_id: &str, folder: Option<&str>) -> Result<usize> {
     let prefix = folder.map(like_prefix);
     let n = conn.execute(
@@ -264,9 +97,10 @@ pub fn approve_device_actions(conn: &Connection, device_id: &str, target_id: &st
 }
 
 /// What a freshly scanned device needs: per folder, what waits and under
-/// which rule; per target, the copies the planner has lined up.
+/// which routine; per target, the copies the planner has lined up.
 pub fn device_report(conn: &Connection, locs: &[Location], device_id: &str) -> Result<DeviceReport> {
     let device = locs.iter().find(|l| l.id == device_id).cloned().ok_or_else(|| anyhow!("Device not found"))?;
+    let covering = routines::list_raw(conn)?;
     let mut folders = Vec::new();
     let mut waiting_files = 0;
     let mut waiting_bytes = 0;
@@ -283,10 +117,15 @@ pub fn device_report(conn: &Connection, locs: &[Location], device_id: &str) -> R
             params![device_id, prefix],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        let rule: Option<(String, Option<String>, String)> = conn
-            .query_row("SELECT status, vault_location_id, reason FROM rules WHERE device_location_id = ?1 AND folder = ?2", params![device_id, folder], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-            .optional()?;
-        let (rule_status, vault, reason) = rule.unwrap_or_else(|| ("none".into(), None, String::new()));
+        let r = routines::covering(&covering, device_id, &folder);
+        let rule_status = match r {
+            None => "none".to_string(),
+            Some(r) if r.status == routines::SUGGESTED => "proposed".to_string(),
+            Some(r) if r.status == routines::ACTIVE && r.action.kind == "skip" => "dismissed".to_string(),
+            Some(r) if r.status == routines::ACTIVE => "active".to_string(),
+            Some(r) => r.status.clone(),
+        };
+        let vault = r.and_then(|r| r.action.target_location_id.clone());
         let v = vault.as_deref().and_then(|id| locs.iter().find(|l| l.id == id));
         waiting_files += wf;
         waiting_bytes += wb;
@@ -297,7 +136,7 @@ pub fn device_report(conn: &Connection, locs: &[Location], device_id: &str) -> R
             waiting_files: wf,
             waiting_bytes: wb,
             rule_status,
-            reason,
+            reason: r.map(|r| r.reason.clone()).unwrap_or_default(),
             target_location_id: vault.clone(),
             target_name: v.map(|l| l.name.clone()),
             target_online: v.map(|l| l.online).unwrap_or(false),
@@ -322,11 +161,11 @@ pub fn device_report(conn: &Connection, locs: &[Location], device_id: &str) -> R
         files: 0,
         bytes: 0,
     });
-    let new_rules = folders.iter().filter(|f| f.rule_status == PROPOSED || f.rule_status == "none").count() as i64;
+    let new_rules = folders.iter().filter(|f| f.rule_status == "proposed" || f.rule_status == "none").count() as i64;
     Ok(DeviceReport { location: device, folders, waiting_files, waiting_bytes, targets, staging, new_rules })
 }
 
-fn resolved_locations(conn: &Connection) -> Result<Vec<Location>> {
+pub fn resolved_locations(conn: &Connection) -> Result<Vec<Location>> {
     let mut locs = db::list_locations(conn)?;
     let disks = crate::locations::list_disks();
     for l in locs.iter_mut() {
@@ -337,55 +176,35 @@ fn resolved_locations(conn: &Connection) -> Result<Vec<Location>> {
     Ok(locs)
 }
 
-/// After a device scan and the plan rebuild that follows it: propose rules
-/// for new folders, run the rules set to auto-run whose vault is connected
-/// (copies only), and tell the window what the device needs.
+/// After a device scan and the plan rebuild that follows it: suggest
+/// routines for new folders, start the drives that hold work approved for
+/// routines that run without asking, and tell the window what the device
+/// needs.
 pub fn after_device_scan(app: &AppHandle, device: &Location) {
     let Some(state) = app.try_state::<AppState>() else { return };
     let Ok(conn) = state.db.conn() else { return };
     let Ok(locs) = resolved_locations(&conn) else { return };
-    if let Err(e) = sync_proposals(&conn, &locs) {
-        eprintln!("rule proposals failed: {e}");
-    }
-    // Auto-run (D3: off by default).
-    let mut started: Vec<(Location, usize)> = Vec::new();
-    if let Ok(rules) = list_rules(&conn, &locs) {
-        for r in rules.iter().filter(|r| r.device_location_id == device.id && r.status == ACTIVE && r.auto_run && r.vault_online) {
-            let Some(vid) = &r.vault_location_id else { continue };
-            let Some(v) = locs.iter().find(|l| l.id == *vid) else { continue };
-            match approve_device_actions(&conn, &device.id, vid, Some(&r.folder)) {
-                Ok(n) if n > 0 => {
-                    if let Some(s) = started.iter_mut().find(|(l, _)| l.id == v.id) {
-                        s.1 += n;
-                    } else {
-                        started.push((v.clone(), n));
-                    }
-                }
-                Ok(_) => {}
-                Err(e) => eprintln!("auto-run approval failed: {e}"),
-            }
-        }
+    if let Err(e) = routines::sync_suggestions(&conn, &locs) {
+        eprintln!("routine suggestions failed: {e}");
     }
     // Routines that act without asking: their copies were approved when
     // the plan was rebuilt; start the drives that hold work for them.
+    let mut started: Vec<(Location, usize)> = Vec::new();
     if let Ok(mut st) = conn.prepare(
-        "SELECT DISTINCT a.target_location_id, COUNT(*) FROM actions a JOIN routines r ON r.id = a.routine_id
+        "SELECT a.target_location_id, COUNT(*) FROM actions a JOIN routines r ON r.id = a.routine_id
          WHERE a.status = 'approved' AND r.ask_first = 0 AND a.source_location_id = ?1 GROUP BY a.target_location_id",
     ) {
-        if let Ok(rows) = st.query_map(rusqlite::params![device.id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))) {
+        if let Ok(rows) = st.query_map(params![device.id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))) {
             for (tid, n) in rows.flatten() {
                 let Some(t) = locs.iter().find(|l| l.id == tid && l.online) else { continue };
-                if started.iter().any(|(l, _)| l.id == t.id) {
-                    continue;
-                }
                 started.push((t.clone(), n as usize));
             }
         }
     }
     for (vault, files) in started {
         let message = match ops::start_apply(app, vault.clone()) {
-            Ok(_) => format!("Rule run: copying {files} files from {} to {}.", device.name, vault.name),
-            Err(e) => format!("Rule run: {files} files from {} approved for {}; they will be copied when it is free ({e}).", device.name, vault.name),
+            Ok(_) => format!("Routine: copying {files} files from {} to {}.", device.name, vault.name),
+            Err(e) => format!("Routine: {files} files from {} approved for {}; they will be copied when it is free ({e}).", device.name, vault.name),
         };
         let _ = app.emit("rule-run", &message);
     }
@@ -413,7 +232,7 @@ mod tests {
     }
 
     #[test]
-    fn proposals_follow_the_hierarchy_and_accepting_makes_them_active() {
+    fn suggestions_follow_the_hierarchy_and_the_report_reads_routines() {
         let dbh = fresh_db("h");
         let c = dbh.conn().unwrap();
         let locs = vec![loc("ph", "device", 0, true), loc("va", "vault", 100, false), loc("vb", "vault", 500, true), loc("cl", "cloud", 0, true)];
@@ -428,38 +247,75 @@ mod tests {
         db::upsert_file(&c, "va", "Music/s.mp3", 20, 1, None, "t").unwrap(); // and this very file
         db::set_folder_vault(&c, "Pictures", Some("va")).unwrap();
 
-        assert_eq!(sync_proposals(&c, &locs).unwrap(), 3, "one proposal per standard folder, none for loose files");
-        let rules = list_rules(&c, &locs).unwrap();
-        let by = |f: &str| rules.iter().find(|r| r.folder == f).unwrap().clone();
-        assert_eq!(by("Pictures").vault_location_id.as_deref(), Some("va"), "assignment first");
+        assert_eq!(routines::sync_suggestions(&c, &locs).unwrap(), 3, "one suggestion per standard folder, none for loose files");
+        let all = routines::list(&c, &locs).unwrap();
+        // The built-in cloud routine also names Documents; the suggestions are the device ones.
+        let by = |f: &str| all.iter().find(|r| r.scope.folder == f && r.scope.location_id.is_some()).unwrap().clone();
+        assert_eq!(by("Pictures").action.target_location_id.as_deref(), Some("va"), "assignment first");
         assert!(by("Pictures").reason.contains("assigned"));
-        assert_eq!(by("Music").vault_location_id.as_deref(), Some("va"), "neighbours second");
-        assert_eq!(by("Music").waiting_files, 0, "s.mp3 is already on VA");
-        assert_eq!(by("Documents").vault_location_id.as_deref(), Some("vb"), "connected vault with the most free space");
+        assert_eq!(by("Music").action.target_location_id.as_deref(), Some("va"), "neighbours second");
+        assert_eq!(by("Documents").action.target_location_id.as_deref(), Some("vb"), "connected vault with the most free space");
         assert!(by("Documents").reason.contains("cloud folder"));
-        assert!(rules.iter().all(|r| r.status == PROPOSED));
+        assert!(all.iter().filter(|r| r.id != "builtin:documents-cloud").all(|r| r.status == routines::SUGGESTED && !r.enabled));
+        assert!(by("Pictures").sentence.starts_with("Keep everything in Pictures on PH on VA"), "{}", by("Pictures").sentence);
+        assert_eq!(routines::sync_suggestions(&c, &locs).unwrap(), 0, "a second sync adds nothing");
 
-        // Second sync adds nothing.
-        assert_eq!(sync_proposals(&c, &locs).unwrap(), 0);
-
-        // Accept Pictures on another vault with an exclusion.
-        let saved = save_rule(&c, &locs, &RuleInput { id: None, device_location_id: "ph".into(), folder: "pictures".into(), vault_location_id: Some("vb".into()), excludes: vec!["*.tmp".into()], auto_run: true, status: None }).unwrap();
-        assert_eq!(saved.status, ACTIVE);
-        assert_eq!(saved.folder, "Pictures");
-        assert_eq!(saved.vault_location_id.as_deref(), Some("vb"));
-        assert_eq!(list_rules(&c, &locs).unwrap().len(), 3, "accepting replaces the proposal");
-        let router = crate::routines::Router::load(&c).unwrap();
-        let facts = |rel: &'static str| crate::routines::FileFacts { location_id: "ph", location_kind: "device", rel, size: 1, mtime: 1, hash: None };
+        // Accept Pictures on another vault with an exclusion: active, and the router follows it.
+        let p = by("Pictures");
+        let saved = routines::save(&c, &locs, &RoutineInput { id: Some(p.id.clone()), name: p.name.clone(), scope: p.scope.clone(), matcher: Match { excludes: vec!["*.tmp".into()], ..Default::default() }, action: RoutineAction { kind: "keep".into(), target: Some("named".into()), target_location_id: Some("vb".into()), ..Default::default() }, trigger: None, ask_first: Some(false), ..Default::default() }).unwrap();
+        assert_eq!(saved.status, routines::ACTIVE);
+        let router = routines::Router::load(&c).unwrap();
+        let facts = |rel: &'static str| routines::FileFacts { location_id: "ph", location_kind: "device", rel, size: 1, mtime: 1, hash: None };
         assert_eq!(router.keep(&c, &facts("Pictures/x.jpg")).and_then(|k| k.routine.action.target_location_id.clone()).as_deref(), Some("vb"));
         assert!(router.keep(&c, &facts("Pictures/x.tmp")).is_none(), "the exclusion holds");
-        assert!(save_rule(&c, &locs, &RuleInput { id: None, device_location_id: "ph".into(), folder: "Pictures".into(), vault_location_id: None, excludes: vec!["[".into()], auto_run: false, status: None }).is_err(), "bad pattern refused");
 
-        set_status(&c, &by("Music").id, DISMISSED).unwrap();
-        assert!(crate::routines::Router::load(&c).unwrap().skips(&c, &facts("Music/s.mp3")), "a dismissed rule is a skip");
+        // Dismissing a suggestion leaves the folder out: a Skip.
+        routines::dismiss_suggestion(&c, &by("Music").id).unwrap();
+        assert!(routines::Router::load(&c).unwrap().skips(&c, &facts("Music/s.mp3")), "a dismissed suggestion is a skip");
         let report = device_report(&c, &locs, "ph").unwrap();
         assert_eq!(report.folders.len(), 3);
         assert_eq!(report.waiting_files, 2, "a.jpg and d.pdf");
-        assert_eq!(report.new_rules, 1, "only Documents is still proposed");
+        assert_eq!(report.new_rules, 1, "only Documents is still suggested");
+        let st = |f: &str| report.folders.iter().find(|x| x.folder == f).unwrap().rule_status.clone();
+        assert_eq!((st("Pictures"), st("Music"), st("Documents")), ("active".into(), "dismissed".into(), "proposed".into()));
+    }
+
+    #[test]
+    fn old_rules_move_into_routines_once() {
+        let dir = std::env::temp_dir().join(format!("vault-backup-rules-migrate-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            let c = rusqlite::Connection::open(dir.join("vault-backup.sqlite")).unwrap();
+            c.execute_batch(
+                "CREATE TABLE rules (id TEXT PRIMARY KEY, device_location_id TEXT NOT NULL, folder TEXT NOT NULL, vault_location_id TEXT, mode TEXT NOT NULL DEFAULT 'add',
+                 excludes TEXT NOT NULL DEFAULT '[]', auto_run INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'proposed', reason TEXT NOT NULL DEFAULT '',
+                 created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(device_location_id, folder));
+                 CREATE TABLE locations (id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, root_path TEXT NOT NULL, created_at TEXT NOT NULL);
+                 INSERT INTO locations VALUES('ph', 'PHONE', 'device', 'X:\\\\', 't');
+                 INSERT INTO rules VALUES('r1', 'ph', 'Pictures', 'va', 'add', '[\"*.tmp\"]', 1, 'active', 'Chosen by you', 't', 't');
+                 INSERT INTO rules VALUES('r2', 'ph', 'Music', NULL, 'add', '[]', 0, 'dismissed', '', 't', 't');
+                 INSERT INTO rules VALUES('r3', 'ph', 'Documents', 'vb', 'add', '[]', 0, 'proposed', 'VB has the most free space', 't', 't');",
+            )
+            .unwrap();
+        }
+        let dbh = Db::open(&dir).unwrap();
+        let c = dbh.conn().unwrap();
+        let all = routines::list_raw(&c).unwrap();
+        let by = |f: &str| all.iter().find(|r| r.scope.folder == f).unwrap().clone();
+        assert_eq!(all.len(), 3);
+        let p = by("Pictures");
+        assert_eq!((p.action.kind.as_str(), p.action.target_location_id.as_deref(), p.status.as_str(), p.ask_first, p.enabled), ("keep", Some("va"), "active", false, true));
+        assert_eq!(p.matcher.excludes, vec!["*.tmp".to_string()]);
+        assert_eq!(p.name, "Pictures on PHONE");
+        let m = by("Music");
+        assert_eq!((m.action.kind.as_str(), m.status.as_str()), ("skip", "active"));
+        let d = by("Documents");
+        assert_eq!((d.action.kind.as_str(), d.status.as_str(), d.enabled), ("keep", "suggested", false));
+        assert_eq!(d.reason, "VB has the most free space");
+        let left: i64 = c.query_row("SELECT COUNT(*) FROM rules", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0, "moved rows are gone");
+        drop(c);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

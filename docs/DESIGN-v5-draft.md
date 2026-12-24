@@ -583,7 +583,7 @@ milestones:
   program that holds the drive, via CM_Request_Device_Eject's veto name,
   instead of sending the user to the taskbar.
 
-Next: the backup rule as a tool (Routines) is drafted in DESIGN-v6-routines.md; its M18 (model, matcher, planner routing, scheduled erasures, preview) was built 2026-12-23.
+Next: the backup rule as a tool (Routines) is drafted in DESIGN-v6-routines.md; its M18 (model, matcher, planner routing, scheduled erasures, preview) and M19 (the Routines tab, editor with live preview, templates, migration of the rules, Changes grouped by routine, Find chip bar and Save as routine) were built 2026-12-23. The scanner now rebuilds the plan before the checksums and reports them per file with a rate and time left.
 
 Updates (2026-12-23, version 1.0.2): the app updates itself from the
 project's GitHub releases. Settings → Updates shows the running version, when

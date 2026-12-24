@@ -498,54 +498,6 @@ pub struct DupPair {
 
 // ------------------------------------------------------------ backup rules
 
-/// "Folder X of device D goes to vault V" (design v4 §8).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct Rule {
-    pub id: String,
-    pub device_location_id: String,
-    pub device_name: String,
-    pub device_online: bool,
-    pub folder: String,
-    pub vault_location_id: Option<String>,
-    pub vault_name: Option<String>,
-    pub vault_online: bool,
-    /// Only "add" (copy new and changed files, never erase) for now.
-    pub mode: String,
-    pub excludes: Vec<String>,
-    /// Run without asking when the device and the vault are both connected.
-    pub auto_run: bool,
-    /// "proposed" | "active" | "dismissed"
-    pub status: String,
-    /// Why the vault was proposed.
-    pub reason: String,
-    pub created_at: String,
-    pub updated_at: String,
-    /// Files under the folder on the device, and those not on any vault.
-    pub files: i64,
-    pub bytes: i64,
-    pub waiting_files: i64,
-    pub waiting_bytes: i64,
-    /// When a copy from this folder last finished.
-    pub last_copy: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct RuleInput {
-    #[serde(default)]
-    pub id: Option<String>,
-    pub device_location_id: String,
-    pub folder: String,
-    #[serde(default)]
-    pub vault_location_id: Option<String>,
-    #[serde(default)]
-    pub excludes: Vec<String>,
-    #[serde(default)]
-    pub auto_run: bool,
-    /// Omitted: active.
-    #[serde(default)]
-    pub status: Option<String>,
-}
-
 /// One folder of a freshly scanned device.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DeviceFolder {
@@ -654,6 +606,24 @@ pub struct ScanProgress {
     pub verified: i64,
     #[serde(default)]
     pub mismatches: i64,
+    /// "looking" | "writing" | "waiting" | "checksumming" | "verifying"; empty until the first report.
+    #[serde(default)]
+    pub phase: String,
+    /// The checksum phase: files and bytes done of those to read.
+    #[serde(default)]
+    pub hash_done: i64,
+    #[serde(default)]
+    pub hash_total: i64,
+    #[serde(default)]
+    pub hash_bytes_done: i64,
+    #[serde(default)]
+    pub hash_bytes_total: i64,
+    /// Bytes per second over the checksum phase so far; 0 until known.
+    #[serde(default)]
+    pub rate: i64,
+    /// Seconds the checksum phase still needs at that rate.
+    #[serde(default)]
+    pub eta_secs: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -1126,6 +1096,45 @@ impl Default for RoutineInput {
     fn default() -> Self {
         Self { id: None, name: String::new(), enabled: true, scope: Scope::default(), matcher: Match::default(), action: RoutineAction::default(), trigger: None, ask_first: None }
     }
+}
+
+/// Find → Search narrowing (design v6 §9): every field optional.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SearchFilter {
+    /// photos | video | audio | documents | archives | other
+    #[serde(default)]
+    pub families: Vec<String>,
+    /// A standard top-level folder (Pictures, Documents…).
+    #[serde(default)]
+    pub folder: Option<String>,
+    #[serde(default)]
+    pub location_ids: Vec<String>,
+    /// Changed within this many days.
+    #[serde(default)]
+    pub modified_days: Option<i64>,
+    #[serde(default)]
+    pub min_bytes: Option<i64>,
+    #[serde(default)]
+    pub max_bytes: Option<i64>,
+}
+
+impl SearchFilter {
+    pub fn is_empty(&self) -> bool {
+        self.families.is_empty() && self.folder.as_deref().map_or(true, str::is_empty) && self.location_ids.is_empty() && self.modified_days.is_none() && self.min_bytes.is_none() && self.max_bytes.is_none()
+    }
+}
+
+/// What a routine matches right now, for the list.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RoutineStats {
+    pub id: String,
+    pub files: i64,
+    pub bytes: i64,
+    /// Of those, files with no copy on any vault.
+    pub waiting_files: i64,
+    pub waiting_bytes: i64,
+    /// When the routine last changed something (its newest finished action).
+    pub last_change: Option<String>,
 }
 
 /// One row of a routine's preview.

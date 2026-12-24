@@ -356,6 +356,12 @@ fn migrate(c: &Connection) -> Result<()> {
             c.execute_batch(&format!("ALTER TABLE actions ADD COLUMN {col} TEXT"))?;
         }
     }
+    // The old backup rules become routines (v6, M19).
+    match crate::routines::migrate_rules(c) {
+        Ok(n) if n > 0 => eprintln!("catalog: {n} backup rules moved into routines"),
+        Ok(_) => {}
+        Err(e) => eprintln!("catalog: rules could not be moved into routines: {e}"),
+    }
     // Windows paths are case-insensitive; the catalog must agree, or a file
     // renamed only in case is copied again and the vault copy trashed every
     // session. Older catalogs are rebuilt with a NOCASE path column.

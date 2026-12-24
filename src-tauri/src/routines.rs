@@ -59,6 +59,232 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Routine> {
     })
 }
 
+/// The id of the routine the app ships with: Documents get a second copy
+/// in the cloud folder. Removing it pauses it as dismissed, so it does not
+/// come back.
+pub const BUILTIN_DOCUMENTS_CLOUD: &str = "builtin:documents-cloud";
+
+/// Write a routine row as given (no validation: for rows the app builds
+/// itself). A new row goes to the end of the list.
+pub fn insert_raw(conn: &Connection, r: &Routine) -> Result<()> {
+    let position = if r.position > 0 { r.position } else { conn.query_row("SELECT COALESCE(MAX(position), 0) + 1 FROM routines", [], |x| x.get::<_, i64>(0))? };
+    let ts = if r.created_at.is_empty() { db::now() } else { r.created_at.clone() };
+    let up = if r.updated_at.is_empty() { ts.clone() } else { r.updated_at.clone() };
+    conn.execute(
+        "INSERT INTO routines(id, name, enabled, position, scope, match, action, trigger, ask_first, status, reason, last_run, created_at, updated_at)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+         ON CONFLICT(id) DO UPDATE SET name = excluded.name, scope = excluded.scope, match = excluded.match, action = excluded.action,
+            trigger = excluded.trigger, ask_first = excluded.ask_first, status = excluded.status, enabled = excluded.enabled, reason = excluded.reason, updated_at = excluded.updated_at",
+        params![
+            r.id,
+            r.name,
+            r.enabled as i64,
+            position,
+            serde_json::to_string(&r.scope)?,
+            serde_json::to_string(&r.matcher)?,
+            serde_json::to_string(&r.action)?,
+            serde_json::to_string(&r.trigger)?,
+            r.ask_first as i64,
+            r.status,
+            r.reason,
+            r.last_run,
+            ts,
+            up
+        ],
+    )?;
+    Ok(())
+}
+
+/// The Keep or Skip routine that covers one top-level folder of one device,
+/// whatever its status: what the old rule table had one row for.
+pub fn covering<'a>(all: &'a [Routine], device_id: &str, folder: &str) -> Option<&'a Routine> {
+    all.iter().find(|r| {
+        r.scope.location_id.as_deref() == Some(device_id)
+            && r.scope.folder_kind.as_deref() == Some("top")
+            && r.scope.folder.eq_ignore_ascii_case(folder)
+            && matches!(r.action.kind.as_str(), "keep" | "skip")
+    })
+}
+
+/// The routine the app ships with, seeded once a cloud folder is registered
+/// (design v6 §8: the Documents mirror that used to be built in).
+pub fn ensure_defaults(conn: &Connection) -> Result<()> {
+    let has_cloud: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM locations WHERE kind = 'cloud')", [], |r| r.get(0))?;
+    if !has_cloud {
+        return Ok(());
+    }
+    let exists: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM routines WHERE id = ?1)", params![BUILTIN_DOCUMENTS_CLOUD], |r| r.get(0))?;
+    if exists {
+        return Ok(());
+    }
+    insert_raw(
+        conn,
+        &Routine {
+            id: BUILTIN_DOCUMENTS_CLOUD.into(),
+            name: "Documents also in the cloud".into(),
+            enabled: true,
+            scope: Scope { location_kind: Some(roles::VAULT.into()), folder_kind: Some("top".into()), folder: "Documents".into(), recursive: true, ..Default::default() },
+            action: RoutineAction { kind: "cloud".into(), ..Default::default() },
+            trigger: Trigger { kind: "connected".into(), ..Default::default() },
+            ask_first: false,
+            status: ACTIVE.into(),
+            reason: "Built in: every Documents file on a vault gets a second copy in the cloud folder".into(),
+            ..Default::default()
+        },
+    )
+}
+
+/// Suggest a Keep routine for every standard folder found on a device that
+/// no routine covers yet, and refresh the vault of suggestions still
+/// waiting. Suggestions are never enabled by the app (design v6 §5).
+/// Returns how many are new.
+pub fn sync_suggestions(conn: &Connection, locs: &[Location]) -> Result<usize> {
+    ensure_defaults(conn)?;
+    let assignments = db::folder_vaults(conn)?;
+    let holders = crate::rules::folder_holders(conn)?;
+    let all = list_raw(conn)?;
+    let mut created = 0;
+    for d in locs.iter().filter(|l| l.kind == roles::DEVICE) {
+        for folder in crate::rules::device_folders(conn, &d.id)? {
+            let (vault, reason) = crate::rules::suggest_vault(&folder, locs, &assignments, &holders);
+            let action = RoutineAction { kind: "keep".into(), target: Some(if vault.is_some() { "named" } else { "assigned" }.into()), target_location_id: vault.clone(), ..Default::default() };
+            match covering(&all, &d.id, &folder) {
+                None => {
+                    insert_raw(
+                        conn,
+                        &Routine {
+                            id: uuid::Uuid::new_v4().to_string(),
+                            name: format!("{folder} on {}", d.name),
+                            enabled: false,
+                            scope: Scope { location_id: Some(d.id.clone()), location_kind: Some(roles::DEVICE.into()), folder_kind: Some("top".into()), folder: folder.clone(), recursive: true },
+                            action,
+                            trigger: Trigger { kind: "connected".into(), ..Default::default() },
+                            ask_first: true,
+                            status: SUGGESTED.into(),
+                            reason,
+                            ..Default::default()
+                        },
+                    )?;
+                    created += 1;
+                }
+                Some(r) if r.status == SUGGESTED && r.action.target_location_id != vault => {
+                    conn.execute(
+                        "UPDATE routines SET action = ?2, reason = ?3, updated_at = ?4 WHERE id = ?1",
+                        params![r.id, serde_json::to_string(&action)?, reason, db::now()],
+                    )?;
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(created)
+}
+
+/// Leave a suggested folder out of backups: the suggestion becomes an
+/// active Skip, which the list shows under "left out".
+pub fn dismiss_suggestion(conn: &Connection, id: &str) -> Result<()> {
+    let r = get(conn, id)?.ok_or_else(|| anyhow!("Routine not found"))?;
+    if r.status != SUGGESTED {
+        return set_status(conn, id, DISMISSED);
+    }
+    let action = RoutineAction { kind: "skip".into(), ..Default::default() };
+    conn.execute(
+        "UPDATE routines SET action = ?2, status = 'active', enabled = 1, ask_first = 0, reason = 'Left out by you', updated_at = ?3 WHERE id = ?1",
+        params![id, serde_json::to_string(&action)?, db::now()],
+    )?;
+    Ok(())
+}
+
+/// One-time move of the old `rules` rows into routines (design v6 §8): an
+/// active rule is a Keep (asking first unless it ran by itself), a
+/// dismissed one a Skip, a proposed one a suggestion. Moved rows are deleted.
+pub fn migrate_rules(conn: &Connection) -> Result<usize> {
+    let has_table: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'rules')", [], |r| r.get(0))?;
+    if !has_table {
+        return Ok(0);
+    }
+    let mut st = conn.prepare("SELECT id, device_location_id, folder, vault_location_id, excludes, auto_run, status, reason, created_at, updated_at FROM rules ORDER BY created_at, folder")?;
+    let rows = st
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, i64>(5)? != 0,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, String>(8)?,
+                r.get::<_, String>(9)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(st);
+    let mut n = 0;
+    for (id, device, folder, vault, excludes, auto_run, status, reason, created_at, updated_at) in rows {
+        let device_name: String = conn.query_row("SELECT name FROM locations WHERE id = ?1", params![device], |r| r.get(0)).unwrap_or_else(|_| "a removed device".into());
+        let dismissed = status == "dismissed";
+        let suggested = status == "proposed";
+        let r = Routine {
+            id: id.clone(),
+            name: format!("{folder} on {device_name}"),
+            enabled: !suggested,
+            scope: Scope { location_id: Some(device), location_kind: Some(roles::DEVICE.into()), folder_kind: Some("top".into()), folder, recursive: true },
+            matcher: Match { excludes: serde_json::from_str(&excludes).unwrap_or_default(), ..Default::default() },
+            action: if dismissed {
+                RoutineAction { kind: "skip".into(), ..Default::default() }
+            } else {
+                RoutineAction { kind: "keep".into(), target: Some(if vault.is_some() { "named" } else { "assigned" }.into()), target_location_id: vault, ..Default::default() }
+            },
+            trigger: Trigger { kind: "connected".into(), ..Default::default() },
+            ask_first: !auto_run,
+            status: if suggested { SUGGESTED.into() } else { ACTIVE.into() },
+            reason: if dismissed { "Left out by you".into() } else { reason },
+            created_at,
+            updated_at,
+            ..Default::default()
+        };
+        insert_raw(conn, &r)?;
+        conn.execute("DELETE FROM rules WHERE id = ?1", params![id])?;
+        n += 1;
+    }
+    Ok(n)
+}
+
+/// What each routine matches on the last scans, for the list: files and
+/// bytes, how many of them have no copy on a vault (what a Keep still has
+/// to do), and when it last changed something.
+pub fn stats(conn: &Connection) -> Result<Vec<RoutineStats>> {
+    let mut out = Vec::new();
+    for r in list_raw(conn)? {
+        if r.status == DISMISSED {
+            continue;
+        }
+        let id = r.id.clone();
+        let counts_waiting = matches!(r.action.kind.as_str(), "keep" | "prefer");
+        let mut st = RoutineStats { id: id.clone(), ..Default::default() };
+        if let Ok(c) = Compiled::compile(r) {
+            for (loc, kind, rel, size, mtime) in c.candidates(conn, 500_000)? {
+                st.files += 1;
+                st.bytes += size;
+                if counts_waiting {
+                    let f = FileFacts { location_id: &loc, location_kind: &kind, rel: &rel, size, mtime, hash: None };
+                    if vault_copies(conn, &f).unwrap_or(0) == 0 {
+                        st.waiting_files += 1;
+                        st.waiting_bytes += size;
+                    }
+                }
+            }
+        }
+        st.last_change = conn
+            .query_row("SELECT MAX(updated_at) FROM actions WHERE routine_id = ?1 AND status = 'done'", params![id], |r| r.get::<_, Option<String>>(0))
+            .unwrap_or(None);
+        out.push(st);
+    }
+    Ok(out)
+}
+
 /// Every routine in list order, without the derived fields.
 pub fn list_raw(conn: &Connection) -> Result<Vec<Routine>> {
     let mut st = conn.prepare(&format!("SELECT {COLS} FROM routines ORDER BY position, created_at"))?;
@@ -424,6 +650,11 @@ fn parse_day(s: &str) -> Option<i64> {
 }
 
 pub fn delete(conn: &Connection, id: &str) -> Result<()> {
+    if id.starts_with("builtin:") {
+        set_status(conn, id, DISMISSED)?;
+        conn.execute("DELETE FROM actions WHERE routine_id = ?1 AND status IN ('pending', 'approved')", params![id])?;
+        return Ok(());
+    }
     conn.execute("DELETE FROM routines WHERE id = ?1", params![id])?;
     conn.execute("DELETE FROM actions WHERE routine_id = ?1 AND status IN ('pending', 'approved')", params![id])?;
     Ok(())
@@ -664,7 +895,7 @@ impl Compiled {
 
     /// The SQL narrowing for a scan of the catalog: the drive and, for a
     /// top-level or full-path folder, the path prefix.
-    fn scope_sql(&self) -> (String, Vec<String>) {
+    pub(crate) fn scope_sql(&self) -> (String, Vec<String>) {
         let s = &self.routine.scope;
         let mut sql = String::new();
         let mut args = Vec::new();
@@ -751,9 +982,10 @@ pub struct Router {
 }
 
 impl Router {
-    /// Enabled, active routines in list order, then the old rules compiled
-    /// to the same shape (a dismissed rule is a Skip, an active one a Keep).
+    /// Enabled, active routines in list order (the built-in one seeded
+    /// first when a cloud folder exists).
     pub fn load(conn: &Connection) -> Result<Router> {
+        ensure_defaults(conn)?;
         let mut routines = Vec::new();
         for r in list_raw(conn)? {
             if !r.enabled || r.status != ACTIVE {
@@ -762,33 +994,6 @@ impl Router {
             match Compiled::compile(r) {
                 Ok(c) => routines.push(c),
                 Err(e) => eprintln!("routine skipped: {e}"),
-            }
-        }
-        let mut st = conn.prepare("SELECT id, device_location_id, folder, vault_location_id, excludes, status FROM rules WHERE status IN ('active', 'dismissed')")?;
-        let rows = st.query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<String>>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?))
-        })?;
-        for row in rows {
-            let (id, device, folder, vault, excludes, status) = row?;
-            let dismissed = status == "dismissed";
-            let r = Routine {
-                id: format!("rule:{id}"),
-                name: format!("Rule for {folder}"),
-                enabled: true,
-                scope: Scope { location_id: Some(device), location_kind: Some(roles::DEVICE.into()), folder_kind: Some("top".into()), folder, recursive: true },
-                matcher: Match { excludes: serde_json::from_str(&excludes).unwrap_or_default(), ..Default::default() },
-                action: if dismissed {
-                    RoutineAction { kind: "skip".into(), ..Default::default() }
-                } else {
-                    RoutineAction { kind: "keep".into(), target: Some(if vault.is_some() { "named" } else { "assigned" }.into()), target_location_id: vault, ..Default::default() }
-                },
-                trigger: Trigger { kind: "connected".into(), ..Default::default() },
-                status: ACTIVE.into(),
-                ..Default::default()
-            };
-            match Compiled::compile(r) {
-                Ok(c) => routines.push(c),
-                Err(e) => eprintln!("rule skipped: {e}"),
             }
         }
         Ok(Router { routines })
@@ -819,7 +1024,7 @@ impl Router {
     /// Ids of routines that act without asking (their changes are approved
     /// as soon as they are planned).
     pub fn unattended(&self) -> Vec<String> {
-        self.routines.iter().filter(|c| !c.routine.ask_first && !c.routine.id.starts_with("rule:")).map(|c| c.routine.id.clone()).collect()
+        self.routines.iter().filter(|c| !c.routine.ask_first).map(|c| c.routine.id.clone()).collect()
     }
 }
 
@@ -1227,27 +1432,18 @@ mod tests {
         // The router: the skip wins wherever it sits; a paused routine is out.
         let now = chrono::Utc::now().timestamp();
         let router = Router::load(&c).unwrap();
-        assert_eq!(router.routines.len(), 3);
+        // Three of this test's, plus the built-in cloud routine a cloud folder brings.
+        assert_eq!(router.routines.iter().filter(|r| !r.id().starts_with("builtin:")).count(), 3);
         assert!(router.skips(&c, &facts("ph", "device", "Pictures/Screenshots/a.png", 1, now)));
         assert!(!router.skips(&c, &facts("ph", "device", "Pictures/a.png", 1, now)));
         assert_eq!(router.keep(&c, &facts("ph", "device", "Pictures/a.png", 1, now)).map(|k| k.routine.action.target_location_id.clone()).flatten().as_deref(), Some("vb"));
-        assert_eq!(router.unattended(), vec![skip.id.clone(), keep.id.clone()], "erase asks first");
+        assert_eq!(router.unattended().into_iter().filter(|id| !id.starts_with("builtin:")).collect::<Vec<_>>(), vec![skip.id.clone(), keep.id.clone()], "erase asks first");
         set_status(&c, &keep.id, PAUSED).unwrap();
         let router = Router::load(&c).unwrap();
         assert!(router.keep(&c, &facts("ph", "device", "Pictures/a.png", 1, now)).is_none());
 
-        // Old rules ride along: a dismissed rule is a skip, an active one a keep.
-        let ts = db::now();
-        c.execute("INSERT INTO rules(id, device_location_id, folder, vault_location_id, mode, excludes, auto_run, status, reason, created_at, updated_at) VALUES('r1','ph','Music','va','add','[\"*.tmp\"]',0,'active','',?1,?1)", params![ts]).unwrap();
-        c.execute("INSERT INTO rules(id, device_location_id, folder, vault_location_id, mode, excludes, auto_run, status, reason, created_at, updated_at) VALUES('r2','ph','Videos',NULL,'add','[]',0,'dismissed','',?1,?1)", params![ts]).unwrap();
-        let router = Router::load(&c).unwrap();
-        assert_eq!(router.keep(&c, &facts("ph", "device", "Music/s.mp3", 1, now)).map(|k| k.id().to_string()).as_deref(), Some("rule:r1"));
-        assert!(router.keep(&c, &facts("ph", "device", "Music/s.tmp", 1, now)).is_none(), "the rule's exclusion holds");
-        assert!(router.skips(&c, &facts("ph", "device", "Videos/v.mp4", 1, now)));
-        assert!(router.unattended().iter().all(|id| !id.starts_with("rule:")));
-
         delete(&c, &erase.id).unwrap();
-        assert_eq!(list_raw(&c).unwrap().len(), 2);
+        assert_eq!(list_raw(&c).unwrap().iter().filter(|r| !r.id.starts_with("builtin:")).count(), 2);
         drop(c);
         drop(dbh);
         let _ = std::fs::remove_dir_all(dir);

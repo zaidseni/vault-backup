@@ -277,8 +277,8 @@ function DeviceReportPrompt({ p, dismiss, store }: { p: Extract<Prompt, { kind: 
           )}
           {newFolders.length > 0 && (
             <li className="row-between">
-              <span>{newFolders.length === 1 ? "One folder has" : `${newFolders.length} folders have`} no backup rule yet: <b>{newFolders.join(", ")}</b>.</span>
-              <button className="btn btn-sm" disabled={busy} onClick={() => { store.go("rules"); dismiss(p.id); }}>Backup rules</button>
+              <span>{newFolders.length === 1 ? "One folder has" : `${newFolders.length} folders have`} no routine yet: <b>{newFolders.join(", ")}</b>.</span>
+              <button className="btn btn-sm" disabled={busy} onClick={() => { store.go("routines"); dismiss(p.id); }}>Routines</button>
             </li>
           )}
         </ul>

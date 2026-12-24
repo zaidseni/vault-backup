@@ -831,79 +831,27 @@ pub fn search_files(
 
 // -------------------------------------------------------------------- rules
 
-/// Every backup rule, after proposing one for each device folder without a rule.
+/// What each routine matches on the last scans (slow on a big catalog, so
+/// asked for apart from the list).
 #[tauri::command]
-pub async fn list_rules(state: State<'_, AppState>) -> CmdResult<Vec<Rule>> {
+pub async fn routine_stats(state: State<'_, AppState>) -> CmdResult<Vec<RoutineStats>> {
     let db = state.db.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let conn = db.conn().map_err(err)?;
-        let locs = resolved_locations(&conn).map_err(err)?;
-        crate::rules::sync_proposals(&conn, &locs).map_err(err)?;
-        crate::rules::list_rules(&conn, &locs).map_err(err)
+        crate::routines::stats(&conn).map_err(err)
     })
     .await
     .map_err(err)?
 }
 
-/// Create, accept or change a rule; the plan follows it at once.
+/// Leave a suggested folder out of backups (the suggestion becomes a Skip).
 #[tauri::command]
-pub fn save_rule(app: AppHandle, state: State<AppState>, rule: RuleInput) -> CmdResult<Rule> {
+pub fn dismiss_suggestion(app: AppHandle, state: State<AppState>, id: String) -> CmdResult<()> {
     let conn = state.db.conn().map_err(err)?;
-    let locs = resolved_locations(&conn).map_err(err)?;
-    let saved = crate::rules::save_rule(&conn, &locs, &rule).map_err(err)?;
-    drop(conn);
-    ops::rebuild_plan(&app);
-    Ok(saved)
-}
-
-#[tauri::command]
-pub fn set_rule_status(app: AppHandle, state: State<AppState>, id: String, status: String) -> CmdResult<()> {
-    let conn = state.db.conn().map_err(err)?;
-    crate::rules::set_status(&conn, &id, &status).map_err(err)?;
+    crate::routines::dismiss_suggestion(&conn, &id).map_err(err)?;
     drop(conn);
     ops::rebuild_plan(&app);
     Ok(())
-}
-
-/// Run one rule now: approve the planner's copies from that device folder to
-/// the rule's vault (or to the staging drive while the vault is away) and
-/// start applying them.
-#[tauri::command]
-pub fn run_rule(app: AppHandle, state: State<AppState>, id: String) -> CmdResult<RuleRun> {
-    let conn = state.db.conn().map_err(err)?;
-    let locs = resolved_locations(&conn).map_err(err)?;
-    let rule = crate::rules::get_rule(&conn, &id).map_err(err)?.ok_or_else(|| "Rule not found".to_string())?;
-    let device = locs.iter().find(|l| l.id == rule.device_location_id).ok_or_else(|| "The device no longer exists".to_string())?;
-    if !device.online {
-        return Err(format!("Connect {} first.", device.name));
-    }
-    let vault = rule.vault_location_id.as_deref().and_then(|v| locs.iter().find(|l| l.id == v));
-    let staging = locs.iter().filter(|l| l.kind == roles::STAGING && l.online).max_by_key(|l| l.free_bytes.unwrap_or(0));
-    let target = match (vault, staging) {
-        (Some(v), _) if v.online => v,
-        (_, Some(s)) => s,
-        (Some(v), None) => return Err(format!("Connect {} (or the staging drive) to run this rule.", v.name)),
-        (None, None) => return Err("Choose a vault for this rule first.".to_string()),
-    };
-    let n = crate::rules::approve_device_actions(&conn, &device.id, &target.id, Some(&rule.folder)).map_err(err)?;
-    drop(conn);
-    let mut run = RuleRun { approved: n as i64, target_location_id: Some(target.id.clone()), target_name: Some(target.name.clone()), op_id: None, message: String::new() };
-    if n == 0 {
-        run.message = format!("Nothing to copy from {} ({}) to {}: everything there is on a vault already, or already approved.", device.name, rule.folder, target.name);
-    } else {
-        match ops::start_apply(&app, target.clone()) {
-            Ok(op) => {
-                run.message = format!("Copying {n} files from {} ({}) to {}…", device.name, rule.folder, target.name);
-                run.op_id = Some(op);
-            }
-            Err(e) => run.message = format!("{n} files approved for {}; {e}", target.name),
-        }
-    }
-    if let Some(summary) = ops::current_plan(&app) {
-        use tauri::Emitter;
-        let _ = app.emit("plan-updated", &summary);
-    }
-    Ok(run)
 }
 
 /// Approve every copy the planner lined up from one device to one target
@@ -968,14 +916,15 @@ pub async fn library_folder(state: State<'_, AppState>, path: String, limit: Opt
 }
 
 #[tauri::command]
-pub async fn library_search(state: State<'_, AppState>, query: String, limit: Option<usize>) -> CmdResult<Vec<LibNode>> {
-    if query.trim().is_empty() {
+pub async fn library_search(state: State<'_, AppState>, query: String, filter: Option<SearchFilter>, limit: Option<usize>) -> CmdResult<Vec<LibNode>> {
+    let filter = filter.unwrap_or_default();
+    if query.trim().is_empty() && filter.is_empty() {
         return Ok(Vec::new());
     }
     let db = state.db.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let conn = db.conn().map_err(err)?;
-        crate::library::search(&conn, &query, limit.unwrap_or(500).clamp(10, 5000)).map_err(err)
+        crate::library::search(&conn, &query, &filter, limit.unwrap_or(500).clamp(10, 5000)).map_err(err)
     })
     .await
     .map_err(err)?
@@ -1367,10 +1316,16 @@ fn protection_inner(conn: &rusqlite::Connection) -> anyhow::Result<Vec<FolderPro
 
 /// Every routine with its sentence, names and pause reason (design v6).
 #[tauri::command]
-pub fn list_routines(state: State<AppState>) -> CmdResult<Vec<Routine>> {
-    let conn = state.db.conn().map_err(err)?;
-    let locs = resolved_locations(&conn).map_err(err)?;
-    crate::routines::list(&conn, &locs).map_err(err)
+pub async fn list_routines(state: State<'_, AppState>) -> CmdResult<Vec<Routine>> {
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = db.conn().map_err(err)?;
+        let locs = resolved_locations(&conn).map_err(err)?;
+        crate::routines::sync_suggestions(&conn, &locs).map_err(err)?;
+        crate::routines::list(&conn, &locs).map_err(err)
+    })
+    .await
+    .map_err(err)?
 }
 
 /// Create or change a routine; the plan follows it at once.

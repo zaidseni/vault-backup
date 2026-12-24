@@ -129,3 +129,35 @@ export function actionStatusLabel(status: string): string {
       return status;
   }
 }
+
+/** "4 h 20 min left", "12 min left", "under a minute left". */
+export function formatEta(secs: number | null | undefined): string {
+  if (secs == null || secs < 0) return "";
+  if (secs < 60) return "under a minute left";
+  const m = Math.round(secs / 60);
+  if (m < 60) return `${m} min left`;
+  const h = Math.floor(m / 60);
+  const rest = m % 60;
+  return `${h} h${rest ? ` ${rest} min` : ""} left`;
+}
+
+/** What a scan is doing right now, in a few words, from its progress report. */
+export function scanPhaseText(s: { phase: string; files: number; bytes: number; expected_files: number; hash_done: number; hash_total: number; hash_bytes_done: number; hash_bytes_total: number; rate: number; eta_secs: number | null }, compact = false): string {
+  switch (s.phase) {
+    case "checksumming":
+    case "verifying": {
+      const pct = s.hash_bytes_total > 0 ? Math.min(99, Math.floor((s.hash_bytes_done / s.hash_bytes_total) * 100)) : 0;
+      const eta = formatEta(s.eta_secs);
+      if (compact) return `${s.phase === "verifying" ? "verify" : "checksums"} ${pct}%${eta ? ` · ${eta}` : ""}`;
+      return `${s.phase === "verifying" ? "Verifying" : "Checksums"} ${pct}% · ${formatBytes(s.hash_bytes_done)} of ${formatBytes(s.hash_bytes_total)}${s.rate > 0 ? ` · ${formatBytes(s.rate)}/s` : ""}${eta ? ` · ${eta}` : ""}`;
+    }
+    case "waiting": return compact ? "waiting to checksum" : "Recorded · waiting its turn to checksum";
+    case "writing": return "Updating the record";
+    default: {
+      const known = s.expected_files > 0;
+      const pct = known ? Math.min(99, Math.floor((s.files / s.expected_files) * 100)) : 0;
+      if (compact) return known ? `${pct}% · ${formatCount(s.files)} files` : `${formatCount(s.files)} files`;
+      return `${known ? `${pct}% · ` : ""}${formatCount(s.files)} files · ${formatBytes(s.bytes)}`;
+    }
+  }
+}

@@ -180,7 +180,6 @@ pub fn rebuild_with(db: &Db, locs: Vec<Location>) -> Result<usize> {
         release_staged(&conn, &ctx, &mut out)?;
         vault_same_path(&conn, &ctx, &mut out)?;
         vault_same_content(&conn, &ctx, &mut out)?;
-        vault_to_cloud(&conn, &ctx, &mut out)?;
     }
     routine_cloud(&conn, &ctx, &mut out)?;
     routine_erases(&conn, &ctx, &mut out)?;
@@ -461,37 +460,6 @@ fn release_staged(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) -> Res
             reason: format!("Already on vault {}; the staged copy goes to the staging drive's trash", ctx.name(&vault_id)),
             ..Default::default()
         });
-    }
-    Ok(())
-}
-
-/// `Documents` on a vault that the cloud folder lacks or holds outdated.
-fn vault_to_cloud(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) -> Result<()> {
-    let mut candidates = conn.prepare(
-        "SELECT v.location_id, v.rel_path, v.size, v.mtime FROM files v JOIN locations lv ON lv.id = v.location_id
-         WHERE lv.kind = 'vault' AND v.rel_path LIKE 'Documents/%' AND NOT EXISTS (
-            SELECT 1 FROM files c WHERE c.location_id = ?1 AND c.rel_path = v.rel_path
-              AND c.size = v.size AND c.mtime >= v.mtime - ?2)
-           AND NOT EXISTS (
-            SELECT 1 FROM actions r WHERE r.status = 'rejected'
-              AND r.target_location_id = ?1 AND r.target_rel = v.rel_path)
-         ORDER BY v.rel_path LIMIT ?3",
-    )?;
-    let mut one = conn.prepare("SELECT size, mtime FROM files WHERE location_id = ?1 AND rel_path = ?2")?;
-    for cloud in &ctx.clouds {
-        let rows: Vec<(String, String, i64, i64)> = candidates
-            .query_map(params![cloud.id, MTIME_TOLERANCE, MAX_ACTIONS as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-            .collect::<rusqlite::Result<_>>()?;
-        for (vault_id, rel, size, mtime) in rows {
-            let in_cloud = one.query_row(params![cloud.id, rel], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))).ok();
-            if let Some((_, cm)) = in_cloud {
-                if cm > mtime + MTIME_TOLERANCE {
-                    continue; // the cloud copy is newer: it flows back through route_sources
-                }
-            }
-            let kind = if in_cloud.is_some() { "replace" } else { "copy" };
-            out.push(action(kind, &cloud.id, &rel, &vault_id, size, format!("Second copy of Documents: from vault {} to the cloud folder", ctx.name(&vault_id))));
-        }
     }
     Ok(())
 }

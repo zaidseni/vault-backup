@@ -37,9 +37,11 @@ where erased and released files wait.
 2. **Devices**: plug in a phone, stick or card and add it as *Device*. The app
    watches a `to Backup` folder on it. After the scan it tells you what is not
    on a vault yet and where it can go right now.
-3. **Backup rules**: the app proposes one rule per folder it found
-   (*Pictures on PHONE → Big vault*). Accept, change the vault, or dismiss.
-   Accepted rules steer every later copy; *Copy now* runs one straight away.
+3. **Routines**: the app suggests one per folder it found, read as a
+   sentence (*Keep everything in Pictures on PHONE on Big vault, when
+   connected, asking first*). Accept, edit, or leave the folder out. A
+   routine can also skip files, prefer a vault, add a cloud copy, or erase
+   old files after a delay; *Run now* runs one straight away.
 4. **Backup day**: the 1st and 3rd Sunday by default. The app lives in the
    tray, starts with Windows if you let it (Settings), and tells you which
    drives to plug in. Review the pending changes, approve, done.
@@ -118,7 +120,8 @@ src-tauri/src/
   locations.rs      Disk discovery, marker files, drive-letter changes
   scan.rs           Walking folders, exclusions, hashing, catalog scans
   plan.rs           The planner: what goes where, proposed as pending changes
-  rules.rs          Backup rules and the device report
+  routines.rs       Routines: storage, matcher, suggestions, preview
+  rules.rs          The device report and unattended routine runs
   library.rs        Library browsing, space and duplicate folders
   engine.rs         Native copy engine with verify, pause and stop
   health.rs         Drive health (Windows reliability data, smartctl)

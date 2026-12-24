@@ -6,7 +6,7 @@ import Prompts, { type Prompt, type PromptInput } from "./components/Prompts";
 import Dashboard from "./pages/Dashboard";
 import Locations from "./pages/Locations";
 import Pending from "./pages/Pending";
-import Rules from "./pages/Rules";
+import Routines from "./pages/Routines";
 import Library from "./pages/Library";
 import Settings from "./pages/Settings";
 import History from "./pages/History";
@@ -23,7 +23,7 @@ interface Section {
 }
 const SECTIONS: Section[] = [
   { id: "home", label: "Home", icon: "◫", pages: ["dashboard"] },
-  { id: "backup", label: "Back up", icon: "⇄", pages: ["pending", "rules"], tabs: [{ page: "pending", label: "Changes" }, { page: "rules", label: "Rules" }] },
+  { id: "backup", label: "Back up", icon: "⇄", pages: ["pending", "routines"], tabs: [{ page: "pending", label: "Changes" }, { page: "routines", label: "Routines" }] },
   { id: "find", label: "Find", icon: "⌕", pages: ["library"] },
   { id: "drives", label: "Drives", icon: "⛁", pages: ["locations"] },
   { id: "history", label: "History", icon: "◔", pages: ["activity", "sessions", "changes"], tabs: [{ page: "activity", label: "Running now" }, { page: "sessions", label: "Sessions" }, { page: "changes", label: "Change log" }] },
@@ -59,6 +59,7 @@ export default function App() {
   const [focusVault, setFocusVault] = useState<string | null>(null);
   const [focusDrive, setFocusDrive] = useState<string | null>(null);
   const [focusPath, setFocusPath] = useState<string | null>(null);
+  const [focusRoutine, setFocusRoutine] = useState<string | null>(null);
   const [health, setHealth] = useState<Record<string, DriveHealth>>({});
   const checkHealth = useCallback(async (id: string, smart = false, deviceType?: string) => {
     try {
@@ -358,7 +359,7 @@ export default function App() {
     return () => { disposed = true; unlisteners.forEach((u) => u()); };
   }, [refresh, toast, pushPrompt, offerVaultReview]);
 
-  const store: Store = { locations, jobs, scans, runs, applies, fileOps, fileErrors, dismissFileOp, opStates, setPaused, plan, focusVault, setFocusVault, focusDrive, setFocusDrive, focusPath, setFocusPath, health, checkHealth, loading, refresh, refreshPlan, toast, prompt: pushPrompt, go: setPage };
+  const store: Store = { locations, jobs, scans, runs, applies, fileOps, fileErrors, dismissFileOp, opStates, setPaused, plan, focusVault, setFocusVault, focusDrive, setFocusDrive, focusPath, setFocusPath, focusRoutine, setFocusRoutine, health, checkHealth, loading, refresh, refreshPlan, toast, prompt: pushPrompt, go: setPage };
   const busy =
     Object.values(scans).filter((s) => !s.done).length +
     Object.values(runs).filter((r) => !r.done).length +
@@ -403,7 +404,7 @@ export default function App() {
         {page === "dashboard" && <Dashboard store={store} />}
         {page === "locations" && <Locations store={store} />}
         {page === "pending" && <Pending store={store} />}
-        {page === "rules" && <Rules store={store} />}
+        {page === "routines" && <Routines store={store} />}
         {page === "library" && <Library store={store} />}
         {(page === "activity" || page === "sessions" || page === "changes") && <History store={store} page={page} />}
         {page === "settings" && <Settings store={store} />}

@@ -135,7 +135,7 @@ export default function Settings({ store }: { store: Store }) {
 
       <div className="settings-cols">
       <div className="panel">
-        <div className="row"><h3 style={{ margin: 0 }}>Backing up</h3><Help>How copies are made. Backup days and rules live under <b>Back up → Rules</b>. Copies go through Windows' own copy routine; small files run several at a time, large files one at a time and without filling the system cache. Every copy is size-checked and flushed to the disk before the old file is moved to the trash.</Help></div>
+        <div className="row"><h3 style={{ margin: 0 }}>Backing up</h3><Help>How copies are made. Backup days and routines live under <b>Back up → Routines</b>. Copies go through Windows' own copy routine; small files run several at a time, large files one at a time and without filling the system cache. Every copy is size-checked and flushed to the disk before the old file is moved to the trash.</Help></div>
         <label className="field check" title="Reads both sides again after the copy; catches bad cables and failing drives">
           <input type="checkbox" disabled={busy} checked={settings.verify_copies} onChange={(e) => save({ ...settings, verify_copies: e.target.checked })} />
           <span>Verify every copy with a checksum</span>
@@ -161,7 +161,7 @@ export default function Settings({ store }: { store: Store }) {
             <span title="Back up always shows you a conflict instead">{CONFLICT_POLICIES.find((p) => p.value === settings.default_conflict)?.help}</span>
           </label>
         </div>
-        <label className="field check" title="The days are chosen under Back up → Rules">
+        <label className="field check" title="The days are chosen under Back up → Routines">
           <input type="checkbox" disabled={busy} checked={settings.notifications} onChange={(e) => save({ ...settings, notifications: e.target.checked })} />
           <span>Windows notifications on backup days</span>
         </label>

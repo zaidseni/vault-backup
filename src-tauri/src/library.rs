@@ -300,7 +300,7 @@ pub fn folder_view(conn: &Connection, path: &str, limit: usize) -> Result<Folder
 }
 
 /// Search by name or folder across every drive; one row per distinct path.
-pub fn search(conn: &Connection, query: &str, limit: usize) -> Result<Vec<LibNode>> {
+pub fn search(conn: &Connection, query: &str, filter: &SearchFilter, limit: usize) -> Result<Vec<LibNode>> {
     let mut sql = String::from(
         "SELECT f.rel_path, f.location_id, l.kind, f.size, f.mtime, f.hash FROM files f JOIN locations l ON l.id = f.location_id
          WHERE l.kind IN ('vault','staging','device','cloud')",
@@ -310,14 +310,49 @@ pub fn search(conn: &Connection, query: &str, limit: usize) -> Result<Vec<LibNod
         sql.push_str(" AND f.rel_path LIKE ? ESCAPE '\\'");
         args.push(Box::new(format!("%{}%", like_escape(term))));
     }
-    sql.push_str(" ORDER BY f.rel_path LIMIT ?");
-    args.push(Box::new((limit * 4) as i64));
+    if let Some(folder) = filter.folder.as_deref().filter(|f| !f.is_empty()) {
+        sql.push_str(" AND f.rel_path LIKE ? ESCAPE '\\'");
+        args.push(Box::new(format!("{}/%", like_escape(folder))));
+    }
+    if !filter.location_ids.is_empty() {
+        sql.push_str(" AND f.location_id IN (");
+        sql.push_str(&vec!["?"; filter.location_ids.len()].join(","));
+        sql.push(')');
+        for id in &filter.location_ids {
+            args.push(Box::new(id.clone()));
+        }
+    }
+    if let Some(d) = filter.modified_days {
+        sql.push_str(" AND f.mtime >= ?");
+        args.push(Box::new(chrono::Utc::now().timestamp() - d * 86_400));
+    }
+    if let Some(b) = filter.min_bytes {
+        sql.push_str(" AND f.size >= ?");
+        args.push(Box::new(b));
+    }
+    if let Some(b) = filter.max_bytes {
+        sql.push_str(" AND f.size <= ?");
+        args.push(Box::new(b));
+    }
+    sql.push_str(" ORDER BY f.rel_path");
     let mut st = conn.prepare(&sql)?;
-    let rows = st
-        .query_map(rusqlite::params_from_iter(args.iter().map(|a| a.as_ref())), |r| {
-            Ok(Raw { rel: r.get(0)?, location_id: r.get(1)?, kind: r.get(2)?, size: r.get(3)?, mtime: r.get(4)?, hash: r.get(5)? })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    // The kind is read off the name, so it is checked here; rows are read
+    // until enough matched (every copy of a path counts towards the cap).
+    let cap = limit * 4;
+    let mut rows: Vec<Raw> = Vec::new();
+    let mut it = st.query_map(rusqlite::params_from_iter(args.iter().map(|a| a.as_ref())), |r| {
+        Ok(Raw { rel: r.get(0)?, location_id: r.get(1)?, kind: r.get(2)?, size: r.get(3)?, mtime: r.get(4)?, hash: r.get(5)? })
+    })?;
+    while let Some(row) = it.next() {
+        let row = row?;
+        if !filter.families.is_empty() && !filter.families.iter().any(|f| f == family(leaf(&row.rel))) {
+            continue;
+        }
+        rows.push(row);
+        if rows.len() >= cap {
+            break;
+        }
+    }
     let by_path = aggregate(rows);
     let mut nodes: Vec<LibNode> = by_path
         .values()

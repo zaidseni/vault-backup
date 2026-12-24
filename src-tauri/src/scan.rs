@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use std::fs::{File, Metadata};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
@@ -28,6 +28,9 @@ pub trait Sink: Sync {
     }
     /// Files Windows refused to write; the app offers a retry as administrator.
     fn denied(&self, _d: &DeniedFiles) {}
+    /// A scan has written what it found (checksums may still follow): the
+    /// plan can be rebuilt from the record as it stands.
+    fn catalog_changed(&self, _loc: &Location) {}
 }
 
 impl Sink for AppHandle {
@@ -42,6 +45,14 @@ impl Sink for AppHandle {
     }
     fn denied(&self, d: &DeniedFiles) {
         let _ = self.emit("denied-files", d);
+    }
+    fn catalog_changed(&self, loc: &Location) {
+        crate::ops::rebuild_plan(self);
+        // A device's report and its unattended routines follow the walk,
+        // not the checksums; not while the drive is being disconnected.
+        if loc.kind == crate::roles::DEVICE && !crate::ops::is_running(self, &format!("disconnect:{}", loc.id)) {
+            crate::rules::after_device_scan(self, loc);
+        }
     }
     fn ask_conflict(&self, q: &ConflictQuestion, cancel: &AtomicBool) -> ConflictAnswer {
         use tauri::Manager;
@@ -105,14 +116,13 @@ pub const DEFAULT_EXCLUDES: &[&str] = &[
 ];
 
 const EMIT_EVERY: Duration = Duration::from_millis(400);
-/// Files hashed side by side during a deep scan, and how many go to the
-/// pool at a time between two progress reports.
+/// Files hashed side by side during a deep scan when the drive's kind is unknown.
 const HASH_THREADS: usize = 4;
-const HASH_BATCH: usize = 64;
 
-/// Scans run one at a time: reading several USB drives flat out in parallel
-/// is no faster and has been seen to reset the whole bus.
-static SCAN_SLOT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Walks run side by side (they read little), checksums one drive at a
+/// time: reading several USB drives flat out in parallel is no faster and
+/// has been seen to reset the whole bus.
+static HASH_SLOT: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn wait_for_slot(app: &impl Sink, prog: &mut ScanProgress, cancel: &AtomicBool) -> Result<std::sync::MutexGuard<'static, ()>> {
     let mut announced = false;
@@ -120,7 +130,7 @@ fn wait_for_slot(app: &impl Sink, prog: &mut ScanProgress, cancel: &AtomicBool) 
         if cancel.load(Ordering::Relaxed) {
             return Err(Cancelled.into());
         }
-        match SCAN_SLOT.try_lock() {
+        match HASH_SLOT.try_lock() {
             Ok(guard) => {
                 prog.current.clear();
                 return Ok(guard);
@@ -131,7 +141,8 @@ fn wait_for_slot(app: &impl Sink, prog: &mut ScanProgress, cancel: &AtomicBool) 
             }
             Err(std::sync::TryLockError::WouldBlock) => {
                 if !announced {
-                    prog.current = "Waiting for another scan to finish…".to_string();
+                    prog.phase = "waiting".to_string();
+                    prog.current = "Waiting for another drive's checksums to finish…".to_string();
                     app.scan(prog);
                     announced = true;
                 }
@@ -293,6 +304,93 @@ pub fn hash_file_cancellable(path: &Path, cancel: &AtomicBool) -> Result<String>
     Ok(hasher.finalize().to_hex().to_string())
 }
 
+/// `hash_file_cancellable` that adds every chunk read to `counter`, so a
+/// progress report can move inside a large file.
+fn hash_file_counting(path: &Path, cancel: &AtomicBool, counter: &AtomicI64) -> Result<String> {
+    let mut file = File::open(path)?;
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let big = len >= 8 << 20;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; if big { 8 << 20 } else { (len as usize).clamp(4096, 1 << 20) }];
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Cancelled.into());
+        }
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        if big {
+            hasher.update_rayon(&buf[..n]);
+        } else {
+            hasher.update(&buf[..n]);
+        }
+        counter.fetch_add(n as i64, Ordering::Relaxed);
+    }
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
+/// Hashes `files` on the pool, a few at a time, calling `tick` every
+/// `EMIT_EVERY` with the files finished, the bytes read so far (on the
+/// shared counter) and the file last started. Stops handing out files
+/// once `cancel` is raised; the result then holds what was done.
+fn hash_many(pool: &rayon::ThreadPool, files: Arc<[Walked]>, cancel: &Arc<AtomicBool>, bytes: &Arc<AtomicI64>, tick: &mut dyn FnMut(usize, &str)) -> Vec<Option<String>> {
+    let mut out: Vec<Option<String>> = vec![None; files.len()];
+    if files.is_empty() {
+        return out;
+    }
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, Option<String>)>();
+    let current = Arc::new(std::sync::Mutex::new(String::new()));
+    let in_flight_max = pool.current_num_threads() * 2;
+    let mut next = 0usize;
+    let mut in_flight = 0usize;
+    let mut done = 0usize;
+    let mut last_emit = Instant::now();
+    let submit = |i: usize, in_flight: &mut usize| {
+        let files = files.clone();
+        let tx = tx.clone();
+        let cancel = cancel.clone();
+        let bytes = bytes.clone();
+        let current = current.clone();
+        *in_flight += 1;
+        pool.spawn(move || {
+            let w = &files[i];
+            if let Ok(mut c) = current.lock() {
+                *c = w.rel.clone();
+            }
+            let h = if cancel.load(Ordering::Relaxed) { None } else { hash_file_counting(&w.path, &cancel, &bytes).ok() };
+            let _ = tx.send((i, h));
+        });
+    };
+    while next < files.len() && in_flight < in_flight_max {
+        submit(next, &mut in_flight);
+        next += 1;
+    }
+    while done < files.len() {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok((i, h)) => {
+                out[i] = h;
+                done += 1;
+                in_flight -= 1;
+                if next < files.len() && !cancel.load(Ordering::Relaxed) {
+                    submit(next, &mut in_flight);
+                    next += 1;
+                } else if in_flight == 0 {
+                    break;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+        if last_emit.elapsed() > EMIT_EVERY {
+            let cur = current.lock().map(|c| c.clone()).unwrap_or_default();
+            tick(done, &cur);
+            last_emit = Instant::now();
+        }
+    }
+    out
+}
+
 /// How much of a drive a scan reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScanMode {
@@ -346,7 +444,7 @@ pub fn scan_location_mode(
         location_id: loc.id.clone(),
         ..Default::default()
     };
-    let result = wait_for_slot(app, &mut prog, &cancel).and_then(|_guard| scan_inner(db, app, loc, mode, &cancel, &mut prog));
+    let result = scan_inner(db, app, loc, mode, &cancel, &mut prog);
     prog.done = true;
     prog.current.clear();
     if let Err(e) = result {
@@ -364,7 +462,7 @@ fn scan_inner(
     app: &impl Sink,
     loc: &Location,
     mode: ScanMode,
-    cancel: &AtomicBool,
+    cancel: &Arc<AtomicBool>,
     prog: &mut ScanProgress,
 ) -> Result<()> {
     let deep = mode.deep();
@@ -374,7 +472,10 @@ fn scan_inner(
     let started = db::now();
     let (previous_count, _, _) = db::location_stats(&conn, &loc.id)?;
     prog.expected_files = previous_count;
-    let scan_id = db::insert_scan(&conn, &loc.id, &started, deep)?;
+    // The walk is one scan row, closed as soon as the record is written; a
+    // deep scan's checksums are a second row, so the drive counts as scanned
+    // while they run (hours, on a first scan).
+    let scan_id = db::insert_scan(&conn, &loc.id, &started, false)?;
     // Unique per scan, so two scans in the same second cannot be confused.
     let seen_stamp = format!("{started}#{scan_id}");
     if !root.is_dir() {
@@ -411,6 +512,7 @@ fn scan_inner(
         }
         seen.insert(key);
         if last_emit.elapsed() > EMIT_EVERY {
+            prog.phase = "looking".to_string();
             prog.current = format!("Looking: {} files", prog.files);
             app.scan(prog);
             last_emit = Instant::now();
@@ -467,47 +569,114 @@ fn scan_inner(
         anyhow::bail!(msg);
     }
 
-    // 2. Checksums (deep scans): only files that are new, changed or never
-    //    hashed, read outside any catalog transaction.
-    let mut changed_hashes: Vec<Option<String>> = Vec::new();
-    let mut unhashed_hashes: Vec<Option<String>> = Vec::new();
+    // 2. The record first: new and changed files (without checksums yet),
+    //    gone files forgotten (only after a complete walk), the rest
+    //    stamped as seen. The plan is rebuilt from here; the checksums of a
+    //    deep scan follow and are added as they come.
+    prog.phase = "writing".to_string();
+    prog.current = "Updating the record…".to_string();
+    app.scan(prog);
+    write(&changed, &[], &[], &[])?;
+    if skipped == 0 {
+        conn.execute_batch("BEGIN")?;
+        let mut gone = 0usize;
+        for (key, f) in &index {
+            if !seen.contains(key) {
+                db::delete_file(&conn, &loc.id, &f.rel)?;
+                gone += 1;
+                if gone % 5000 == 0 {
+                    conn.execute_batch("COMMIT; BEGIN")?;
+                }
+            }
+        }
+        db::touch_files(&conn, &loc.id, &seen_stamp)?;
+        // Forgotten files are no longer mismatches either.
+        conn.execute("DELETE FROM mismatches WHERE location_id=?1 AND rel_path NOT IN (SELECT rel_path FROM files WHERE location_id=?1)", rusqlite::params![loc.id])?;
+        conn.execute_batch("COMMIT")?;
+    }
+    app.catalog_changed(loc);
+    if skipped > 0 {
+        // Folders that could not be read: what was found is kept, but
+        // nothing is forgotten on the strength of an incomplete walk, and
+        // no checksums are read for it.
+        let msg = format!(
+            "{}: {} folder{} or file{} could not be read, so the scan is incomplete. New files were recorded; nothing was removed from the record.",
+            loc.name,
+            skipped,
+            if skipped == 1 { "" } else { "s" },
+            if skipped == 1 { "" } else { "s" }
+        );
+        db::finish_scan(&conn, scan_id, "incomplete", prog.files, prog.bytes, Some(&msg))?;
+        anyhow::bail!(msg);
+    }
+    db::finish_scan(&conn, scan_id, "done", prog.files, prog.bytes, None)?;
+
+    // 3. Checksums (deep scans): only files that are new, changed or never
+    //    hashed, one drive at a time, read outside any catalog transaction.
+    //    Progress moves per file and inside large files, with the rate and
+    //    the time left.
     if deep {
-        let total = changed.len() + unhashed.len() + to_verify.len();
-        let mut done = 0usize;
-        // A few files at a time, sized to the drive: flash answers several
-        // reads at once, a spinning disk seeks between them.
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(hash_threads_for(loc)).build()?;
-        let mut hash_batch = |batch: &[Walked], out: &mut Vec<Option<String>>| -> Result<()> {
+        let verify_files: Arc<[Walked]> = to_verify.iter().map(|(w, _)| w.clone()).collect::<Vec<_>>().into();
+        let changed_arc: Arc<[Walked]> = changed.clone().into();
+        let unhashed_arc: Arc<[Walked]> = unhashed.clone().into();
+        let total = changed.len() + unhashed.len() + verify_files.len();
+        let total_bytes: i64 = changed.iter().chain(unhashed.iter()).chain(verify_files.iter()).map(|w| w.size).sum();
+        let mut changed_hashes: Vec<Option<String>> = Vec::new();
+        let mut unhashed_hashes: Vec<Option<String>> = Vec::new();
+        let mut verify_hashes: Vec<Option<String>> = Vec::new();
+        if total == 0 {
+            return Ok(());
+        }
+        let hash_id = db::insert_scan(&conn, &loc.id, &db::now(), true)?;
+        let hashed = (|| -> Result<()> {
+            let _slot = wait_for_slot(app, prog, cancel)?;
+            prog.phase = if verify { "verifying" } else { "checksumming" }.to_string();
+            prog.hash_total = total as i64;
+            prog.hash_bytes_total = total_bytes;
+            app.scan(prog);
+            // A few files at a time, sized to the drive: flash answers several
+            // reads at once, a spinning disk seeks between them.
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(hash_threads_for(loc)).build()?;
+            let bytes = Arc::new(AtomicI64::new(0));
+            let started = Instant::now();
+            let mut base = 0usize;
+            let mut run = |files: Arc<[Walked]>, prog: &mut ScanProgress| -> Vec<Option<String>> {
+                let n = files.len();
+                let out = hash_many(&pool, files, cancel, &bytes, &mut |done, cur| {
+                    prog.hash_done = (base + done) as i64;
+                    prog.hash_bytes_done = bytes.load(Ordering::Relaxed).min(total_bytes);
+                    let secs = started.elapsed().as_secs_f64();
+                    if secs >= 5.0 && prog.hash_bytes_done > 0 {
+                        prog.rate = (prog.hash_bytes_done as f64 / secs) as i64;
+                        prog.eta_secs = Some(((total_bytes - prog.hash_bytes_done) as f64 / (prog.rate.max(1) as f64)) as i64);
+                    }
+                    prog.current = cur.to_string();
+                    app.scan(prog);
+                });
+                base += n;
+                out
+            };
+            changed_hashes = run(changed_arc, prog);
+            if !cancel.load(Ordering::Relaxed) {
+                unhashed_hashes = run(unhashed_arc, prog);
+            }
+            if !cancel.load(Ordering::Relaxed) {
+                verify_hashes = run(verify_files, prog);
+            }
             if cancel.load(Ordering::Relaxed) {
                 return Err(Cancelled.into());
             }
-            let hashes: Vec<Option<String>> = pool.install(|| {
-                use rayon::prelude::*;
-                batch.par_iter().map(|w| if cancel.load(Ordering::Relaxed) { None } else { hash_file_cancellable(&w.path, cancel).ok() }).collect()
-            });
-            out.extend(hashes);
-            done += batch.len();
-            if last_emit.elapsed() > EMIT_EVERY {
-                prog.current = format!("{} {done} of {total}: {}", if verify { "Verifying" } else { "Checksumming" }, batch.last().map(|w| w.rel.as_str()).unwrap_or(""));
-                app.scan(prog);
-                last_emit = Instant::now();
-            }
-            Ok(())
-        };
-        let mut verify_hashes: Vec<Option<String>> = Vec::new();
-        let verify_files: Vec<Walked> = to_verify.iter().map(|(w, _)| w.clone()).collect();
-        let hashed = (|| -> Result<()> {
-            for batch in changed.chunks(HASH_BATCH) {
-                hash_batch(batch, &mut changed_hashes)?;
-            }
-            for batch in unhashed.chunks(HASH_BATCH) {
-                hash_batch(batch, &mut unhashed_hashes)?;
-            }
-            for batch in verify_files.chunks(HASH_BATCH) {
-                hash_batch(batch, &mut verify_hashes)?;
-            }
             Ok(())
         })();
+        prog.current.clear();
+        prog.eta_secs = None;
+        if let Err(e) = hashed {
+            // Keep the checksums done so far; the next deep scan picks up the rest.
+            let _ = write(&changed, &changed_hashes, &unhashed, &unhashed_hashes);
+            let status = if e.is::<Cancelled>() { "cancelled" } else { "failed" };
+            let _ = db::finish_scan(&conn, hash_id, status, prog.files, prog.bytes, Some(&e.to_string()));
+            return Err(e);
+        }
         // Compare what was read back with the record; a file that read fine
         // and matches clears any earlier mismatch, a differing one is noted
         // and its stored checksum kept (that is the content to restore to).
@@ -531,52 +700,13 @@ fn scan_inner(
             prog.verified += changed_hashes.iter().flatten().count() as i64 + unhashed_hashes.iter().flatten().count() as i64;
             conn.execute_batch("COMMIT")?;
         }
-        if let Err(e) = hashed {
-            // Record what was walked and the checksums done so far; the
-            // next deep scan picks up the rest.
-            let _ = write(&changed, &changed_hashes, &unhashed, &unhashed_hashes);
-            let status = if e.is::<Cancelled>() { "cancelled" } else { "failed" };
-            let _ = db::finish_scan(&conn, scan_id, status, prog.files, prog.bytes, Some(&e.to_string()));
-            return Err(e);
+        prog.phase = "writing".to_string();
+        app.scan(prog);
+        write(&changed, &changed_hashes, &unhashed, &unhashed_hashes)?;
+        db::finish_scan(&conn, hash_id, "done", prog.files, prog.bytes, None)?;
+        if verify {
+            db::set_scan_verified(&conn, hash_id, prog.verified, prog.mismatches)?;
         }
-    }
-
-    // 3. Write the differences, forget what is gone (only after a complete
-    //    walk), stamp the rest as seen.
-    prog.current = "Updating the record…".to_string();
-    app.scan(prog);
-    write(&changed, &changed_hashes, &unhashed, &unhashed_hashes)?;
-    if skipped > 0 {
-        // Folders that could not be read: what was found is kept, but
-        // nothing is forgotten on the strength of an incomplete walk.
-        let msg = format!(
-            "{}: {} folder{} or file{} could not be read, so the scan is incomplete. New files were recorded; nothing was removed from the record.",
-            loc.name,
-            skipped,
-            if skipped == 1 { "" } else { "s" },
-            if skipped == 1 { "" } else { "s" }
-        );
-        db::finish_scan(&conn, scan_id, "incomplete", prog.files, prog.bytes, Some(&msg))?;
-        anyhow::bail!(msg);
-    }
-    conn.execute_batch("BEGIN")?;
-    let mut gone = 0usize;
-    for (key, f) in &index {
-        if !seen.contains(key) {
-            db::delete_file(&conn, &loc.id, &f.rel)?;
-            gone += 1;
-            if gone % 5000 == 0 {
-                conn.execute_batch("COMMIT; BEGIN")?;
-            }
-        }
-    }
-    db::touch_files(&conn, &loc.id, &seen_stamp)?;
-    // Forgotten files are no longer mismatches either.
-    conn.execute("DELETE FROM mismatches WHERE location_id=?1 AND rel_path NOT IN (SELECT rel_path FROM files WHERE location_id=?1)", rusqlite::params![loc.id])?;
-    conn.execute_batch("COMMIT")?;
-    db::finish_scan(&conn, scan_id, "done", prog.files, prog.bytes, None)?;
-    if verify {
-        db::set_scan_verified(&conn, scan_id, prog.verified, prog.mismatches)?;
     }
     Ok(())
 }
@@ -730,6 +860,55 @@ mod tests {
         let err = walk_files(&dir, &ex, &AtomicBool::new(true), |_| Ok(true)).unwrap_err();
         assert!(err.is::<Cancelled>());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn record_is_written_and_announced_before_the_checksums() {
+        use std::sync::Mutex;
+        struct Recorder(Mutex<Vec<String>>);
+        impl Sink for Recorder {
+            fn scan(&self, p: &ScanProgress) {
+                self.0.lock().unwrap().push(format!("scan:{}:{}:{}", p.phase, p.hash_done, p.done));
+            }
+            fn job(&self, _p: &JobProgress) {}
+            fn apply(&self, _p: &JobProgress) {}
+            fn catalog_changed(&self, loc: &Location) {
+                self.0.lock().unwrap().push(format!("changed:{}", loc.id));
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("vault-backup-order-{}", uuid::Uuid::new_v4()));
+        let db = Db::open(&dir.join("data")).unwrap();
+        let c = db.conn().unwrap();
+        let root = dir.join("drive");
+        std::fs::create_dir_all(&root).unwrap();
+        for i in 0..40 {
+            std::fs::write(root.join(format!("f{i}.bin")), vec![i as u8; 9 << 20]).unwrap(); // 9 MB: the large-file path
+        }
+        let loc = Location { id: "v".into(), name: "V".into(), kind: "vault".into(), root_path: root.to_string_lossy().into(), created_at: db::now(), online: true, ..Default::default() };
+        db::insert_location(&c, &loc).unwrap();
+        let sink = Recorder(Mutex::new(Vec::new()));
+        scan_location_mode(&db, &sink, "scan:v", &loc, ScanMode::Deep, Arc::new(AtomicBool::new(false)));
+        let events = sink.0.lock().unwrap().clone();
+        let changed_at = events.iter().position(|e| e == "changed:v").expect("the record was announced");
+        let first_hash = events.iter().position(|e| e.starts_with("scan:checksumming")).expect("checksums were reported");
+        assert!(changed_at < first_hash, "{events:?}");
+        assert_eq!(events.iter().filter(|e| e.starts_with("changed:")).count(), 1);
+        let last = events.last().unwrap();
+        assert!(last.ends_with(":true"), "{last}");
+        let (n, hashed): (i64, i64) = c.query_row("SELECT COUNT(*), SUM(hash IS NOT NULL) FROM files WHERE location_id = 'v'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!((n, hashed), (40, 40));
+        // Two scan rows: the walk (done at once) and the checksums.
+        let rows: Vec<(i64, String)> = c.prepare("SELECT deep, status FROM scans WHERE location_id = 'v' ORDER BY id").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+        assert_eq!(rows, vec![(0, "done".to_string()), (1, "done".to_string())]);
+        // A second deep scan: nothing to hash, the record is still announced once.
+        let sink = Recorder(Mutex::new(Vec::new()));
+        scan_location_mode(&db, &sink, "scan:v", &loc, ScanMode::Deep, Arc::new(AtomicBool::new(false)));
+        let events = sink.0.lock().unwrap().clone();
+        assert_eq!(events.iter().filter(|e| e.starts_with("changed:")).count(), 1);
+        assert!(!events.iter().any(|e| e.starts_with("scan:checksumming")), "{events:?}");
+        drop(c);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

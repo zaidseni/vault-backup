@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from "react";
-import { api, errorText, type Action, type ActionStatus, type FolderVault, type Recommendation, type Settings as SettingsData, type TargetPlan } from "../api";
+import { Fragment, useCallback, useEffect, useState } from "react";
+import { api, errorText, type Action, type ActionStatus, type FolderVault, type Recommendation, type Routine, type Settings as SettingsData, type TargetPlan } from "../api";
 import { actionLabel, actionStatusLabel, dayLabel, formatBytes, formatCount, formatDate, timeAgo } from "../format";
 import { askDisconnect, locationById, PauseButton, type Store } from "../store";
 import { Empty, Help, KindBadge, OnlineDot, PageHead, Progress, ScanBar } from "../components/ui";
@@ -32,6 +32,23 @@ function list(names: string[]): string {
   return `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
 }
 
+/** The review table in routine order: the planner's own changes first (no heading), then one group per routine with its sentence. */
+function groupByRoutine(actions: Action[], lookup: (id: string | null | undefined) => Routine | undefined): { key: string; routine: Routine | null | undefined; rows: Action[] }[] {
+  const plain = actions.filter((a) => !a.routine_id);
+  const groups: { key: string; routine: Routine | null | undefined; rows: Action[] }[] = plain.length > 0 ? [{ key: "plan", routine: undefined, rows: plain }] : [];
+  const seen = new Map<string, Action[]>();
+  for (const a of actions) {
+    if (!a.routine_id) continue;
+    const rows = seen.get(a.routine_id) ?? [];
+    rows.push(a);
+    seen.set(a.routine_id, rows);
+  }
+  for (const [id, rows] of seen) {
+    groups.push({ key: `r:${id}`, routine: lookup(id) ?? null, rows });
+  }
+  return groups;
+}
+
 function plural(n: number, one: string, many = `${one}s`): string {
   return `${formatCount(n)} ${n === 1 ? one : many}`;
 }
@@ -54,7 +71,9 @@ export default function Pending({ store }: { store: Store }) {
   const [rec, setRec] = useState<Recommendation | null>(null);
   const [settings, setSettings] = useState<SettingsData | null>(null);
   const [assignments, setAssignments] = useState<FolderVault[]>([]);
-  const [proposedRules, setProposedRules] = useState(0);
+  const [routines, setRoutines] = useState<Routine[]>([]);
+  const suggested = routines.filter((r) => r.status === "suggested").length;
+  const routineById = (id: string | null | undefined) => (id ? routines.find((r) => r.id === id) : undefined);
   const [busy, setBusy] = useState(false);
   const realVaults = store.locations.filter((l) => l.kind === "vault");
 
@@ -62,11 +81,7 @@ export default function Pending({ store }: { store: Store }) {
   useEffect(() => {
     api.recommendation().then(setRec).catch(() => setRec(null));
     api.folderVaults().then(setAssignments).catch(() => setAssignments([]));
-    if (store.locations.some((l) => l.kind === "device")) {
-      api.listRules().then((rs) => setProposedRules(rs.filter((r) => r.status === "proposed").length)).catch(() => setProposedRules(0));
-    } else {
-      setProposedRules(0);
-    }
+    api.listRoutines().then(setRoutines).catch(() => setRoutines([]));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key]);
   useEffect(() => {
@@ -164,14 +179,14 @@ export default function Pending({ store }: { store: Store }) {
   const needAssign = unassigned.length > 0 && realVaults.length > 1;
   const recTarget = (id: string) => rec?.targets.find((t) => t.location_id === id);
   const nextToConnect = rec?.targets.filter((t) => !t.online) ?? [];
-  const dayLine = rec?.backup_day ? "Today is a backup day." : rec?.next_backup_day ? `Next backup day: ${dayLabel(rec.next_backup_day)}.` : "No backup day chosen (Rules tab).";
+  const dayLine = rec?.backup_day ? "Today is a backup day." : rec?.next_backup_day ? `Next backup day: ${dayLabel(rec.next_backup_day)}.` : "No backup day chosen (Routines tab).";
 
   // --- one line per step, for the rail and the folded sections
   const summary: Record<StepId, string> = {
     connect: targets.length === 0 ? "No vault registered yet" : online.length === 0 ? (nextToConnect.length ? `Connect ${list(nextToConnect.map((t) => t.name))}` : "No vault connected") : `${online.length} of ${targets.length} connected`,
     scan: scanning.length > 0 ? `Scanning ${list(scanning.map(([id]) => (id === "candidates" ? "duplicate candidates" : locationById(store, id)?.name ?? id)))}` : online.length === 0 ? "Waits for a drive" : "Nothing scanning",
     decide: decideTargets.length > 0 ? `${plural(decideTargets.reduce((s, t) => s + t.pending, 0), "change")} wait for you on ${list(decideTargets.map((t) => t.name))}` : waitingOffline.length > 0 && online.length === 0 ? `${plural(waitingOffline.reduce((s, t) => s + t.pending, 0), "change")} wait on drives that are not connected` : "Nothing to decide",
-    copy: applying.length > 0 ? `Applying on ${list(applying.map((t) => t.name))}` : ruleRuns.length > 0 ? `${plural(ruleRuns.length, "backup rule")} copying` : applyReady.length > 0 ? `${plural(applyReady.reduce((s, t) => s + t.approved, 0), "approved change")} ready to apply` : "Nothing to copy",
+    copy: applying.length > 0 ? `Applying on ${list(applying.map((t) => t.name))}` : ruleRuns.length > 0 ? `${plural(ruleRuns.length, "manual job")} copying` : applyReady.length > 0 ? `${plural(applyReady.reduce((s, t) => s + t.approved, 0), "approved change")} ready to apply` : "Nothing to copy",
     eject: online.filter((t) => t.kind !== "cloud").length > 0 ? `${plural(online.filter((t) => t.kind !== "cloud").length, "drive")} connected` : waitingOffline.length > 0 ? "Waits for the next drive" : "Done for today",
   };
 
@@ -250,21 +265,20 @@ export default function Pending({ store }: { store: Store }) {
           {section("scan", (
             <>
               {scanning.map(([id, s]) => (
-                <div key={id} className="target-row">
-                  <b>{id === "candidates" ? "Duplicate candidates" : locationById(store, id)?.name ?? id}</b>
+                <div key={id} className="scan-row">
+                  <span className="row nowrap"><span className="name">{id === "candidates" ? "Duplicate candidates" : locationById(store, id)?.name ?? id}</span></span>
                   <ScanBar live={s} className="grow" />
-                  <button className="btn btn-sm btn-danger" onClick={() => stop(s.op_id)}>Stop</button>
+                  <span className="row-end"><button className="btn btn-sm btn-danger" onClick={() => stop(s.op_id)}>Stop</button></span>
                 </div>
               ))}
               {store.locations.filter((l) => l.online && l.kind !== "ignored" && !(store.scans[l.id] && !store.scans[l.id].done)).map((l) => (
-                <div key={l.id} className="target-row">
-                  <OnlineDot online />
-                  <b>{l.name}</b>
-                  <KindBadge kind={l.kind} />
+                <div key={l.id} className="scan-row">
+                  <span className="row nowrap"><OnlineDot online /> <span className="name" title={l.name}>{l.name}</span> <KindBadge kind={l.kind} /></span>
                   <span className="small muted ellipsis">{l.last_scan ? `scanned ${timeAgo(l.last_scan)} · ${formatCount(l.file_count)} files` : "never scanned"}</span>
-                  <span className="grow" />
-                  <button className="btn btn-sm" disabled={!!runningOn(l.id)} title="Names, sizes and dates; changes only after the first time" onClick={() => scan(l.id, false)}>Scan now</button>
-                  <button className="btn btn-sm btn-ghost" disabled={!!runningOn(l.id)} title="Also reads every file and checks it against its stored checksum: slow, catches silent corruption" onClick={() => scan(l.id, true)}>Deep scan</button>
+                  <span className="row-end">
+                    <button className="btn btn-sm" disabled={!!runningOn(l.id)} title="Names, sizes and dates; changes only after the first time" onClick={() => scan(l.id, false)}>Scan now</button>
+                    <button className="btn btn-sm btn-ghost" disabled={!!runningOn(l.id)} title="Also reads every file and checks it against its stored checksum: slow, catches silent corruption" onClick={() => scan(l.id, true)}>Deep scan</button>
+                  </span>
                 </div>
               ))}
               {scanning.length === 0 && !store.locations.some((l) => l.online && l.kind !== "ignored") && <div className="small muted">Connect a drive first.</div>}
@@ -289,11 +303,11 @@ export default function Pending({ store }: { store: Store }) {
                   </div>
                 </div>
               )}
-              {proposedRules > 0 && (
+              {suggested > 0 && (
                 <div className="target-row">
-                  <span className="small">{plural(proposedRules, "folder")} on your devices {proposedRules === 1 ? "has" : "have"} no backup rule yet.</span>
+                  <span className="small">{plural(suggested, "folder")} on your devices {suggested === 1 ? "waits" : "wait"} for a routine.</span>
                   <span className="grow" />
-                  <button className="btn btn-sm" onClick={() => store.go("rules")}>Rules</button>
+                  <button className="btn btn-sm" onClick={() => store.go("routines")}>Routines</button>
                 </div>
               )}
               {online.filter((t) => t.pending + t.approved > 0).map((t) => {
@@ -349,7 +363,31 @@ export default function Pending({ store }: { store: Store }) {
                         </tr>
                       </thead>
                       <tbody>
-                        {actions.map((a) => (
+                        {groupByRoutine(actions, routineById).map((g) => (
+                          <Fragment key={g.key}>
+                            {g.routine !== undefined && (
+                              <tr className="routine-group">
+                                <td colSpan={6}>
+                                  <div className="row-between">
+                                    <span className="ellipsis" title={g.routine?.sentence ?? ""}>
+                                      <b>{g.routine ? g.routine.name : "No longer in a routine"}</b>
+                                      {g.routine && <span className="muted"> · {g.routine.sentence}</span>}
+                                      <span className="muted"> · {g.rows.length} change{g.rows.length === 1 ? "" : "s"}</span>
+                                    </span>
+                                    <span className="row nowrap">
+                                      {g.rows.some((a) => a.status === "pending") && (
+                                        <>
+                                          <button className="btn btn-sm" disabled={busy} title="Approve this routine's changes on this drive" onClick={() => act(() => api.setActionsStatus(g.rows.filter((a) => a.status === "pending").map((a) => a.id), "approved"))}>Approve all</button>
+                                          <button className="btn btn-sm btn-ghost" disabled={busy} title="Reject them this time; the routine stays and proposes again after the next scan" onClick={() => act(() => api.setActionsStatus(g.rows.filter((a) => a.status === "pending").map((a) => a.id), "rejected"))}>Skip this time</button>
+                                        </>
+                                      )}
+                                      {g.routine && <button className="btn btn-sm btn-ghost" onClick={() => { store.setFocusRoutine(g.routine!.id); store.go("routines"); }}>Edit routine</button>}
+                                    </span>
+                                  </div>
+                                </td>
+                              </tr>
+                            )}
+                            {g.rows.map((a) => (
                           <tr key={a.id} className={a.status === "rejected" ? "muted" : ""}>
                             <td className="nowrap"><span className={`tag tag-${a.kind}`}>{actionLabel(a.kind)}</span></td>
                             <td className="path-cell">
@@ -380,6 +418,8 @@ export default function Pending({ store }: { store: Store }) {
                               )}
                             </td>
                           </tr>
+                            ))}
+                          </Fragment>
                         ))}
                       </tbody>
                     </table>
@@ -411,7 +451,7 @@ export default function Pending({ store }: { store: Store }) {
               {ruleRuns.map(([id, p]) => (
                 <div key={id} className="run-live">
                   <div className="row-between small">
-                    <span className="accent">Backup rule: {store.jobs.find((j) => j.id === id)?.name ?? id} · {formatCount(p.files_done)} / {formatCount(p.files_total)} files</span>
+                    <span className="accent">Manual job: {store.jobs.find((j) => j.id === id)?.name ?? id} · {formatCount(p.files_done)} / {formatCount(p.files_total)} files</span>
                     <span className="row">
                       <span className="muted">{formatBytes(p.bytes_done)} / {formatBytes(p.bytes_total)}</span>
                       <PauseButton opId={`job:${id}`} store={store} />

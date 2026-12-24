@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { DriveHealth, Location, LocationKind, ScanProgress } from "../api";
-import { formatBytes, formatCount, percent } from "../format";
+import { percent, scanPhaseText } from "../format";
 
 export const ROLE_LABEL: Record<LocationKind, string> = {
   device: "Device",
@@ -29,20 +29,20 @@ export function OnlineDot({ online }: { online: boolean }) {
   );
 }
 
-/** Live scan progress: a bar with a percentage against the last scan's count, or a moving bar on a first scan. */
+/** Live scan progress: while looking, a bar against the last scan's count (moving when there is none); while checksumming, a bar by bytes with the rate and the time left. */
 export function ScanBar({ live, compact = false, className = "" }: { live: ScanProgress; compact?: boolean; className?: string }) {
-  const known = live.expected_files > 0;
-  const pct = known ? Math.min(99, Math.floor((live.files / live.expected_files) * 100)) : 0;
-  const waiting = live.current.startsWith("Waiting");
+  const hashing = live.phase === "checksumming" || live.phase === "verifying";
+  const known = hashing ? live.hash_bytes_total > 0 : live.expected_files > 0;
+  const pct = hashing
+    ? (known ? Math.min(99, Math.floor((live.hash_bytes_done / live.hash_bytes_total) * 100)) : 0)
+    : (known ? Math.min(99, Math.floor((live.files / live.expected_files) * 100)) : 0);
+  const waiting = live.phase === "waiting";
   return (
     <div className={`scan-bar ${className}`} title={live.current}>
       <div className={`progress ${known || waiting ? "" : "indeterminate"}`}>
-        <div className="progress-bar" style={known ? { width: `${pct}%` } : undefined} />
+        <div className="progress-bar" style={waiting ? { width: 0 } : known ? { width: `${pct}%` } : undefined} />
       </div>
-      <span className="small nowrap">
-        {waiting ? <span className="muted">queued</span> : known ? <><b>{pct}%</b> · {formatCount(live.files)} files</> : <>{formatCount(live.files)} files</>}
-        {!compact && !waiting && <span className="muted"> · {formatBytes(live.bytes)}</span>}
-      </span>
+      <span className={`small nowrap scan-text ${waiting ? "muted" : ""}`} title={scanPhaseText(live, compact)}>{scanPhaseText(live, compact)}</span>
     </div>
   );
 }

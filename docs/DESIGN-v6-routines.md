@@ -324,3 +324,54 @@ What exists in the code after M18, and where it departs from the draft:
   the router with old rules riding along, preview counts and warnings,
   templates compiling, and a planner test covering skip, keep, prefer,
   cloud and erase with and without the copy condition.
+
+## 13. Built as M19 (2026-12-23)
+
+The Routines tab replaces Rules; the old rules are gone as a thing of their
+own.
+
+- **Migration.** `routines::migrate_rules` runs at catalog open: an active
+  rule becomes a Keep on its device folder (asking first unless it ran by
+  itself), a dismissed rule a Skip, a proposed rule a suggestion; the
+  exclusions carry over, the rows are deleted. The router no longer reads
+  the `rules` table. Manual jobs stay a collapsible section at the foot of
+  the tab (question 2 of section 11, decided: kept, not folded in).
+- **Suggestions.** `routines::sync_suggestions` suggests one Keep per
+  standard folder found on a device that no Keep or Skip covers, with the
+  vault the hierarchy picks (assignment, neighbours, free space) and the
+  reason; it runs after every device scan and when the tab opens. Accept
+  turns it active; **Leave out** turns it into an active Skip; Edit opens
+  the editor with it. The device report, Home and the Back up page count
+  suggestions where they counted proposed rules.
+- **Built-in cloud routine.** The Documents mirror that was hard-coded in
+  the planner (`vault_to_cloud`) is now a routine the app seeds once a cloud
+  folder exists ("Documents also in the cloud", id `builtin:documents-cloud`).
+  Removing it dismisses it rather than deleting it, so it does not come
+  back; Restore brings it back.
+- **The tab.** Suggested cards; the ordered table (switch, name and
+  sentence, matches, waiting, when it runs, last change; Run now, Edit, ⋯
+  and the same commands on right-click, Move up/down, Duplicate, Remove);
+  removed routines in a collapsed group with Restore; Manual jobs; Backup
+  days aside. `routine_stats` counts each routine's matches and what still
+  has no vault copy, off the list request so the list opens at once.
+- **Editor.** A sheet with the four clause rows (Where, Which, Do, When),
+  a name, a live preview (sentence, count, bytes, lone copies, warnings,
+  the heaviest matches) that follows every change, Enter saves, Esc closes.
+  **+ Routine** opens the template picker (section 6) with a Blank entry.
+- **Changes.** The Decide table groups a drive's changes by routine, with
+  the sentence as the heading and Approve all / Skip this time / Edit
+  routine on the group; the planner's own changes stay first, unheaded.
+- **Find.** The Search chip bar: Drive, Kind, Changed (today, week, month,
+  year), Size (over 10 MB, 100 MB, 1 GB), Folder; the chips work without a
+  typed query (`library_search` takes a `SearchFilter`), the columns sort,
+  and **Save as routine** turns the search into a Keep draft the editor
+  opens with.
+- **Scanner (same milestone).** A scan writes what it found and rebuilds
+  the plan *before* the checksums of a deep scan; the walks of several
+  drives run side by side and only the checksum phase takes turns (one
+  drive at a time, "waiting for another drive's checksums"). Progress moves
+  per file and inside large files, by bytes, with the rate and the time
+  left; the Back up → Scan rows are aligned columns. The walk is its own
+  scan row, closed when the record is written, so the drive counts as
+  scanned while the checksums (a second, deep row) run; an incomplete walk
+  skips the checksums.

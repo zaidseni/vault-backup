@@ -1,7 +1,7 @@
 import type { DriveHealth, Job, JobProgress, Location, OpState, PlanSummary, ScanProgress } from "./api";
 import type { PromptInput } from "./components/Prompts";
 
-export type Page = "dashboard" | "locations" | "pending" | "rules" | "library" | "sessions" | "changes" | "settings" | "activity";
+export type Page = "dashboard" | "locations" | "pending" | "routines" | "library" | "sessions" | "changes" | "settings" | "activity";
 
 export interface Toast {
   id: number;
@@ -37,6 +37,9 @@ export interface Store {
   /** Folder the Library should open on (empty string for everything). */
   focusPath: string | null;
   setFocusPath: (path: string | null) => void;
+  /** Routine the Routines page should open in its editor. */
+  focusRoutine: string | null;
+  setFocusRoutine: (id: string | null) => void;
   /** Last health reading per location (Windows' flag and the app's own evidence; SMART when read). */
   health: Record<string, DriveHealth>;
   /** Re-read a drive's health; `smart` also runs smartctl as administrator. */

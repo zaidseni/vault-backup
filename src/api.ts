@@ -578,42 +578,6 @@ export interface SpaceReport {
   drives: DriveSpace[];
 }
 
-export type RuleStatus = "proposed" | "active" | "dismissed";
-
-/** "Folder X of device D goes to vault V". */
-export interface Rule {
-  id: string;
-  device_location_id: string;
-  device_name: string;
-  device_online: boolean;
-  folder: string;
-  vault_location_id: string | null;
-  vault_name: string | null;
-  vault_online: boolean;
-  mode: string;
-  excludes: string[];
-  auto_run: boolean;
-  status: RuleStatus;
-  reason: string;
-  created_at: string;
-  updated_at: string;
-  files: number;
-  bytes: number;
-  waiting_files: number;
-  waiting_bytes: number;
-  last_copy: string | null;
-}
-
-export interface RuleInput {
-  id?: string | null;
-  device_location_id: string;
-  folder: string;
-  vault_location_id?: string | null;
-  excludes: string[];
-  auto_run: boolean;
-  status?: RuleStatus;
-}
-
 // ------------------------------------------------------------- routines
 
 /** Where a routine looks (design v6 §3.1). */
@@ -717,6 +681,26 @@ export interface RoutinePreview {
   warnings: string[];
 }
 
+/** What a routine matches right now (asked for apart from the list: it reads the catalog). */
+export interface RoutineStats {
+  id: string;
+  files: number;
+  bytes: number;
+  waiting_files: number;
+  waiting_bytes: number;
+  last_change: string | null;
+}
+
+/** Find → Search narrowing; every field optional. */
+export interface SearchFilter {
+  families?: Family[];
+  folder?: string | null;
+  location_ids?: string[];
+  modified_days?: number | null;
+  min_bytes?: number | null;
+  max_bytes?: number | null;
+}
+
 export interface RoutineTemplate {
   key: string;
   name: string;
@@ -730,7 +714,8 @@ export interface DeviceFolder {
   bytes: number;
   waiting_files: number;
   waiting_bytes: number;
-  rule_status: RuleStatus | "none";
+  /** proposed (a suggested routine), active, dismissed (a Skip) or none. */
+  rule_status: "proposed" | "active" | "dismissed" | "none";
   reason: string;
   target_location_id: string | null;
   target_name: string | null;
@@ -850,6 +835,15 @@ export interface ScanProgress {
   /** Verify scans: files read back against their checksum, and how many differed. */
   verified: number;
   mismatches: number;
+  /** "looking" | "writing" | "waiting" | "checksumming" | "verifying"; empty until the first report. */
+  phase: string;
+  /** The checksum phase: files and bytes done of those to read, the rate and the time left. */
+  hash_done: number;
+  hash_total: number;
+  hash_bytes_done: number;
+  hash_bytes_total: number;
+  rate: number;
+  eta_secs: number | null;
 }
 
 export interface JobProgress {
@@ -914,15 +908,11 @@ export const api = {
       limit,
     }),
   libraryFolder: (path: string, limit = 2000) => invoke<FolderView>("library_folder", { path, limit }),
-  librarySearch: (query: string, limit = 500) => invoke<LibNode[]>("library_search", { query, limit }),
+  librarySearch: (query: string, filter: SearchFilter = {}, limit = 500) => invoke<LibNode[]>("library_search", { query, filter, limit }),
   spaceReport: () => invoke<SpaceReport>("space_report"),
   dedupPairs: (opts: DedupOptions, limit = 300) => invoke<DupReport>("dedup_pairs", { opts, limit }),
   dedupErase: (opts: DedupOptions, key: string) => invoke<number>("dedup_erase", { opts, key }),
 
-  listRules: () => invoke<Rule[]>("list_rules"),
-  saveRule: (rule: RuleInput) => invoke<Rule>("save_rule", { rule }),
-  setRuleStatus: (id: string, status: RuleStatus) => invoke<void>("set_rule_status", { id, status }),
-  runRule: (id: string) => invoke<RuleRun>("run_rule", { id }),
 
   listRoutines: () => invoke<Routine[]>("list_routines"),
   saveRoutine: (routine: RoutineInput) => invoke<Routine>("save_routine", { routine }),
@@ -931,6 +921,8 @@ export const api = {
   reorderRoutines: (ids: string[]) => invoke<void>("reorder_routines", { ids }),
   previewRoutine: (routine: RoutineInput, limit = 200) => invoke<RoutinePreview>("preview_routine", { routine, limit }),
   routineTemplates: () => invoke<RoutineTemplate[]>("routine_templates"),
+  routineStats: () => invoke<RoutineStats[]>("routine_stats"),
+  dismissSuggestion: (id: string) => invoke<void>("dismiss_suggestion", { id }),
   runRoutine: (id: string) => invoke<RuleRun>("run_routine", { id }),
   approveDevice: (deviceId: string, targetId: string) => invoke<RuleRun>("approve_device", { deviceId, targetId }),
   deviceReport: (deviceId: string) => invoke<DeviceReport>("device_report", { deviceId }),

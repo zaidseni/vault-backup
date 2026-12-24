@@ -816,3 +816,42 @@ th.sortable.on { color: var(--text); }
 .fhints button { display: flex; align-items: center; gap: 8px; padding: 5px 8px; border-radius: 6px; text-align: left; }
 .fhints button.on, .fhints button:hover { background: var(--bg-3); }
 .fhints kbd { margin-left: auto; font: inherit; font-size: 10.5px; color: var(--muted); border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; }
+
+/* Review: one row per folder; everything on one line, details on hover. */
+.review { outline: none; }
+.rv-top { display: flex; align-items: center; gap: 12px; }
+.rv-top .findbar { flex: 1; min-width: 0; }
+.rv-pick { display: flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--muted); white-space: nowrap; }
+.rv-bar { position: sticky; top: 0; z-index: 5; display: flex; align-items: center; justify-content: space-between; gap: 12px; height: 34px; padding: 0 8px 0 10px; border: 1px solid transparent; border-radius: 8px; background: var(--bg); }
+.rv-bar.on { border-color: var(--accent-2); background: var(--bg-2); }
+.rv-bulk { display: flex; gap: 6px; }
+.review-table { table-layout: fixed; }
+.review-table th:nth-child(2) { width: 92px; }
+.review-table th:nth-child(5) { width: 78px; }
+.review-table th:nth-child(6) { width: 78px; }
+.review-table th:nth-child(7) { width: 160px; }
+.review-table .sel-col { width: 32px; padding-right: 0; }
+.review-table td { vertical-align: middle; height: 24px; }
+.review-table input[type="checkbox"] { margin: 0; display: block; }
+.rv-row { cursor: default; }
+.rv-row:hover td, .rv-file:hover td { background: var(--bg-3); }
+.review-table tr.sel td { background: rgba(92,200,255,.12); }
+.rv-cell { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.rv-chev { flex: none; width: 16px; padding: 0; border: 0; background: none; color: var(--muted); cursor: pointer; }
+.rv-gap { flex: none; width: 16px; }
+.rv-path { flex: 1 1 0; display: flex; align-items: baseline; gap: 8px; min-width: 0; white-space: nowrap; }
+.rv-path b { font-weight: 600; flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+/* The end of a long path says more than its start: cut it on the left. */
+.rv-dim { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; direction: rtl; text-align: left; font-size: 11.5px; color: var(--muted); }
+.rv-drive { flex: none; width: 72px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11.5px; color: var(--muted); }
+.rv-mark { flex: none; font-size: 11px; color: var(--muted); }
+.rv-mark.same { color: var(--ok); }
+.rv-open { flex: none; display: inline-flex; padding: 3px; border: 0; border-radius: 5px; background: none; color: var(--muted); cursor: pointer; }
+.rv-cell > .ellipsis { flex: 1 1 0; }
+.rv-open:hover:not(:disabled) { color: var(--accent); background: var(--bg-2); }
+.rv-open:disabled { opacity: .35; cursor: default; }
+.rv-act { text-align: right !important; white-space: nowrap; }
+.rv-act .btn { box-sizing: border-box; min-width: 72px; padding-left: 4px; padding-right: 4px; text-align: center; }
+.rv-act .btn + .btn { margin-left: 4px; min-width: 62px; }
+.rv-file .rv-act .btn { visibility: hidden; }
+.rv-file:hover .rv-act .btn, .rv-file:focus-within .rv-act .btn { visibility: visible; }

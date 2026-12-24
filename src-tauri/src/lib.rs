@@ -14,6 +14,7 @@ mod models;
 mod ops;
 mod plan;
 mod power;
+mod review;
 mod roles;
 mod routines;
 mod rules;
@@ -147,6 +148,9 @@ pub fn run() {
             commands::drive_history,
             commands::start_hash_candidates,
             commands::list_actions,
+            commands::review_folders,
+            commands::swap_actions,
+            commands::reveal_in,
             commands::set_actions_status,
             commands::decide_all,
             commands::apply_actions,

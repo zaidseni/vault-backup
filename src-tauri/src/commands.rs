@@ -295,6 +295,17 @@ pub fn reveal_path(app: AppHandle, path: String) -> CmdResult<()> {
     crate::files::reveal(&app, &path).map_err(err)
 }
 
+/// Show a file or folder of a registered drive in Explorer; one that is not
+/// there yet opens the nearest folder that is.
+#[tauri::command]
+pub fn reveal_in(app: AppHandle, state: State<AppState>, location_id: String, rel: String) -> CmdResult<()> {
+    let conn = state.db.conn().map_err(err)?;
+    let loc = load_location(&conn, &location_id)?;
+    drop(conn);
+    let path = crate::files::nearest(std::path::Path::new(&loc.root_path), &rel).ok_or_else(|| format!("{} is not connected", loc.name))?;
+    crate::files::reveal(&app, &path.to_string_lossy()).map_err(err)
+}
+
 // --------------------------------------------------------------- administrator
 
 /// Retry files Windows refused, as administrator (one prompt). The touched
@@ -691,6 +702,32 @@ pub fn set_actions_status(app: AppHandle, state: State<AppState>, ids: Vec<i64>,
     }
     let conn = state.db.conn().map_err(err)?;
     let n = db::set_actions_status(&conn, &ids, &status).map_err(err)?;
+    drop(conn);
+    if let Some(summary) = ops::current_plan(&app) {
+        use tauri::Emitter;
+        let _ = app.emit("plan-updated", &summary);
+    }
+    Ok(n)
+}
+
+/// The changes of one drive as folders, for the review.
+#[tauri::command]
+pub async fn review_folders(state: State<'_, AppState>, location_id: String, status: Option<String>) -> CmdResult<Vec<ReviewFolder>> {
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = db.conn().map_err(err)?;
+        crate::review::folders(&conn, &location_id, status.as_deref().filter(|s| !s.is_empty())).map_err(err)
+    })
+    .await
+    .map_err(err)?
+}
+
+/// Keep the copies these erases would remove and erase the other ones.
+#[tauri::command]
+pub fn swap_actions(app: AppHandle, state: State<AppState>, ids: Vec<i64>) -> CmdResult<usize> {
+    let conn = state.db.conn().map_err(err)?;
+    let locs = resolved_locations(&conn).map_err(err)?;
+    let n = crate::review::swap(&conn, &ids, &locs).map_err(err)?;
     drop(conn);
     if let Some(summary) = ops::current_plan(&app) {
         use tauri::Emitter;

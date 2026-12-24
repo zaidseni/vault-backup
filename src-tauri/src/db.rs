@@ -1181,7 +1181,28 @@ pub fn approved_actions_for(c: &Connection, vault_id: &str) -> Result<Vec<Action
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
+pub fn get_action(c: &Connection, id: i64) -> Result<Option<Action>> {
+    let mut st = c.prepare_cached(&format!("SELECT {ACTION_COLS} {ACTION_FROM} WHERE a.id = ?1"))?;
+    Ok(st.query_row(params![id], row_action).optional()?)
+}
+
+/// One decision for many changes: all of them or none.
 pub fn set_actions_status(c: &Connection, ids: &[i64], status: &str) -> Result<usize> {
+    c.execute_batch("BEGIN")?;
+    match mark_actions(c, ids, status) {
+        Ok(n) => {
+            c.execute_batch("COMMIT")?;
+            Ok(n)
+        }
+        Err(e) => {
+            let _ = c.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
+}
+
+/// `set_actions_status` for a caller that holds the transaction.
+pub fn mark_actions(c: &Connection, ids: &[i64], status: &str) -> Result<usize> {
     let mut n = 0;
     let mut st = c.prepare("UPDATE actions SET status = ?1, updated_at = ?2, note = NULL WHERE id = ?3 AND status <> 'done'")?;
     let ts = now();
@@ -1193,11 +1214,12 @@ pub fn set_actions_status(c: &Connection, ids: &[i64], status: &str) -> Result<u
 
 /// Bulk decision for one drive. Approving everything never approves a
 /// conflict (the vault's copy is newer) nor an erase of a copy that is not
-/// identical to the one kept: those take an explicit choice per row.
+/// identical to the one kept (see `review::careful`): those take an explicit
+/// choice.
 pub fn set_actions_status_for_vault(c: &Connection, vault_id: &str, from: &str, to: &str) -> Result<usize> {
     Ok(c.execute(
         "UPDATE actions SET status = ?1, updated_at = ?2 WHERE target_location_id = ?3 AND status = ?4
-         AND NOT (?1 = 'approved' AND (kind = 'conflict' OR (kind = 'delete' AND reason NOT LIKE 'Identical copy%')))",
+         AND NOT (?1 = 'approved' AND (kind = 'conflict' OR (kind = 'delete' AND reason NOT LIKE 'Identical copy%' AND reason NOT LIKE 'Same content as%')))",
         params![to, now(), vault_id, from],
     )?)
 }

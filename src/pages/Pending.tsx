@@ -1,7 +1,8 @@
-import { Fragment, useCallback, useEffect, useState } from "react";
-import { api, errorText, type Action, type ActionStatus, type FolderVault, type Recommendation, type Routine, type Settings as SettingsData, type TargetPlan } from "../api";
-import { actionLabel, actionStatusLabel, dayLabel, formatBytes, formatCount, formatDate, timeAgo } from "../format";
+import { useEffect, useState } from "react";
+import { api, errorText, type ActionStatus, type FolderVault, type Recommendation, type Routine, type Settings as SettingsData, type TargetPlan } from "../api";
+import { dayLabel, formatBytes, formatCount, timeAgo } from "../format";
 import { askDisconnect, locationById, PauseButton, type Store } from "../store";
+import Review from "../components/Review";
 import { Empty, Help, KindBadge, OnlineDot, PageHead, Progress, ScanBar } from "../components/ui";
 
 /// The Back up page is the loop as a sequence: Connect → Scan → Decide →
@@ -18,45 +19,19 @@ const STEPS: { id: StepId; label: string }[] = [
   { id: "eject", label: "Eject" },
 ];
 
-const FILTERS: { value: ActionStatus | ""; label: string }[] = [
-  { value: "pending", label: "Waiting for decision" },
-  { value: "scheduled", label: "Scheduled" },
-  { value: "approved", label: "Approved" },
-  { value: "rejected", label: "Rejected" },
-  { value: "failed", label: "Failed" },
-  { value: "done", label: "Done" },
-  { value: "", label: "Everything" },
-];
-
 function list(names: string[]): string {
   if (names.length <= 1) return names.join("");
   return `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
 }
 
-/** The review table in routine order: the planner's own changes first (no heading), then one group per routine with its sentence. */
-function groupByRoutine(actions: Action[], lookup: (id: string | null | undefined) => Routine | undefined): { key: string; routine: Routine | null | undefined; rows: Action[] }[] {
-  const plain = actions.filter((a) => !a.routine_id);
-  const groups: { key: string; routine: Routine | null | undefined; rows: Action[] }[] = plain.length > 0 ? [{ key: "plan", routine: undefined, rows: plain }] : [];
-  const seen = new Map<string, Action[]>();
-  for (const a of actions) {
-    if (!a.routine_id) continue;
-    const rows = seen.get(a.routine_id) ?? [];
-    rows.push(a);
-    seen.set(a.routine_id, rows);
-  }
-  for (const [id, rows] of seen) {
-    groups.push({ key: `r:${id}`, routine: lookup(id) ?? null, rows });
-  }
-  return groups;
-}
-
-/** Still open: waiting for the owner, or for its routine's moment. */
-function undecided(a: Action): boolean {
-  return a.status === "pending" || a.status === "scheduled";
-}
-
 function plural(n: number, one: string, many = `${one}s`): string {
   return `${formatCount(n)} ${n === 1 ? one : many}`;
+}
+
+/** What "Approve all" did, and what it left on purpose. */
+function approvedText(n: number, of: number): string {
+  const left = of - n;
+  return left > 0 ? `${plural(n, "change")} approved; ${formatCount(left)} left for you to look at` : `${plural(n, "change")} approved`;
 }
 
 /** "312 files to copy (4.1 GB), 2 to update, 7 to erase": what waits on one drive. */
@@ -79,7 +54,6 @@ export default function Pending({ store }: { store: Store }) {
   const [assignments, setAssignments] = useState<FolderVault[]>([]);
   const [routines, setRoutines] = useState<Routine[]>([]);
   const suggested = routines.filter((r) => r.status === "suggested").length;
-  const routineById = (id: string | null | undefined) => (id ? routines.find((r) => r.id === id) : undefined);
   const [busy, setBusy] = useState(false);
   const realVaults = store.locations.filter((l) => l.kind === "vault");
 
@@ -123,10 +97,12 @@ export default function Pending({ store }: { store: Store }) {
   }, [step]);
   const toggle = (id: StepId) => setOpen((o) => ({ ...o, [id]: !o[id] }));
 
-  // Review table: which drive, which filter.
-  const [reviewVault, setReviewVault] = useState<string | null>(null);
+  // Review table: which drive, which filter. The
+  // list of the first drive with decisions opens by itself; undefined = not
+  // chosen yet, null = hidden.
+  const [chosenVault, setReviewVault] = useState<string | null | undefined>(undefined);
+  const reviewVault = chosenVault === undefined ? decideTargets[0]?.location_id ?? null : chosenVault;
   const [filter, setFilter] = useState<ActionStatus | "">("pending");
-  const [actions, setActions] = useState<Action[]>([]);
   useEffect(() => {
     if (store.focusVault) {
       setReviewVault(store.focusVault);
@@ -136,26 +112,12 @@ export default function Pending({ store }: { store: Store }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [store.focusVault]);
 
-  const load = useCallback(async () => {
-    if (!reviewVault) return setActions([]);
-    try {
-      setActions(await api.listActions(filter, reviewVault));
-    } catch (e) {
-      store.toast(errorText(e), "error");
-    }
-  }, [reviewVault, filter, store]);
-  useEffect(() => {
-    void load();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [reviewVault, filter, plan]);
-
-  const act = async (fn: () => Promise<unknown>, after?: string) => {
+  const act = async (fn: () => Promise<unknown>, after?: string | ((result: unknown) => string)) => {
     setBusy(true);
     try {
-      await fn();
-      if (after) store.toast(after, "success");
+      const result = await fn();
+      if (after) store.toast(typeof after === "string" ? after : after(result), "success");
       await store.refreshPlan();
-      await load();
     } catch (e) {
       store.toast(errorText(e), "error");
     } finally {
@@ -326,8 +288,8 @@ export default function Pending({ store }: { store: Store }) {
                       <span><b>On {t.name}:</b> {changesSentence(t)}{t.approved > 0 && t.pending > 0 ? ` · ${formatCount(t.approved)} already approved` : t.pending === 0 ? " · all approved" : ""}</span>
                       <span className="row" style={{ marginLeft: "auto" }}>
                         <button className="btn btn-sm btn-ghost" disabled={busy} onClick={() => setReviewVault(isReview ? null : t.location_id)}>{isReview ? "Hide list" : "Review"}</button>
-                        {t.pending > 0 && <button className="btn btn-sm btn-ghost" disabled={busy} onClick={() => act(() => api.decideAll(t.location_id, "rejected"), "All proposals rejected")}>Reject all</button>}
-                        {t.pending > 0 && <button className="btn btn-sm btn-primary" disabled={busy} title={t.conflicts ? "Files whose vault copy is newer are left for you to decide one by one" : ""} onClick={() => act(() => api.decideAll(t.location_id, "approved"), t.conflicts ? "Approved; the newer-on-vault files are left for you" : "All proposals approved")}>Approve all</button>}
+                        {t.pending > 0 && <button className="btn btn-sm btn-ghost" disabled={busy} onClick={() => act(() => api.decideAll(t.location_id, "rejected"), (n) => `${plural(Number(n), "change")} rejected`)}>Reject all</button>}
+                        {t.pending > 0 && <button className="btn btn-sm btn-primary" disabled={busy} title="All but the careful ones: a newer copy on the vault, or an erase that is not of an identical copy" onClick={() => act(() => api.decideAll(t.location_id, "approved"), (n) => approvedText(Number(n), t.pending))}>Approve all</button>}
                       </span>
                     </div>
                   </div>
@@ -354,92 +316,7 @@ export default function Pending({ store }: { store: Store }) {
               )}
 
               {reviewTarget && (
-                <div className="subpanel">
-                  <div className="row-between">
-                    <div className="segmented">
-                      {FILTERS.map((f) => (
-                        <button key={f.value} className={filter === f.value ? "active" : ""} onClick={() => setFilter(f.value)}>{f.label}</button>
-                      ))}
-                    </div>
-                    <span className="small muted">{actions.length} shown on {reviewTarget.name}</span>
-                  </div>
-                  {actions.length === 0 ? (
-                    <Empty title={filter === "pending" ? "Nothing waiting for this drive" : "Nothing here"} />
-                  ) : (
-                    <table className="table compact">
-                      <thead>
-                        <tr>
-                          <th>Change</th>
-                          <th>File on {reviewTarget.name}</th>
-                          <th>Why</th>
-                          <th className="right">Size</th>
-                          <th>Status</th>
-                          <th />
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {groupByRoutine(actions, routineById).map((g) => (
-                          <Fragment key={g.key}>
-                            {g.routine !== undefined && (
-                              <tr className="routine-group">
-                                <td colSpan={6}>
-                                  <div className="row-between">
-                                    <span className="ellipsis" title={g.routine?.sentence ?? ""}>
-                                      <b>{g.routine ? g.routine.name : "No longer in a routine"}</b>
-                                      {g.routine && <span className="muted"> · {g.routine.sentence}</span>}
-                                      <span className="muted"> · {g.rows.length} change{g.rows.length === 1 ? "" : "s"}</span>
-                                    </span>
-                                    <span className="row nowrap">
-                                      {g.rows.some(undecided) && (
-                                        <>
-                                          <button className="btn btn-sm" disabled={busy} title="Approve this routine's changes on this drive" onClick={() => act(() => api.setActionsStatus(g.rows.filter(undecided).map((a) => a.id), "approved"))}>Approve all</button>
-                                          <button className="btn btn-sm btn-ghost" disabled={busy} title="Reject them this time; the routine stays and proposes again after the next scan" onClick={() => act(() => api.setActionsStatus(g.rows.filter(undecided).map((a) => a.id), "rejected"))}>Skip this time</button>
-                                        </>
-                                      )}
-                                      {g.routine && <button className="btn btn-sm btn-ghost" onClick={() => { store.setFocusRoutine(g.routine!.id); store.go("routines"); }}>Edit routine</button>}
-                                    </span>
-                                  </div>
-                                </td>
-                              </tr>
-                            )}
-                            {g.rows.map((a) => (
-                          <tr key={a.id} className={a.status === "rejected" ? "muted" : ""}>
-                            <td className="nowrap"><span className={`tag tag-${a.kind}`}>{actionLabel(a.kind)}</span></td>
-                            <td className="path-cell">
-                              {a.target_rel}
-                              {a.kind !== "delete" && a.kind !== "release" && a.source_name && <div className="small muted">from {a.source_name}: {a.source_rel}</div>}
-                            </td>
-                            <td className="small">{a.reason}{a.note && <div className="muted">{a.note}</div>}</td>
-                            <td className="right nowrap">{formatBytes(a.size)}</td>
-                            <td className="nowrap small">
-                              <span className={`status status-${a.status}`}>{actionStatusLabel(a.status)}</span>
-                              {a.status === "done" && <div className="muted">{formatDate(a.updated_at)}</div>}
-                            </td>
-                            <td className="right nowrap">
-                              {a.status === "pending" && a.kind === "conflict" && (
-                                <>
-                                  <button className="btn btn-sm" disabled={busy} title="Leave the vault's newer copy as it is" onClick={() => act(() => api.setActionsStatus([a.id], "rejected"))}>Keep vault's</button>{" "}
-                                  <button className="btn btn-sm btn-ghost danger" disabled={busy} title="Replace the vault's copy with this one; the vault's copy goes to the trash first" onClick={() => act(() => api.setActionsStatus([a.id], "approved"))}>Replace anyway</button>
-                                </>
-                              )}
-                              {undecided(a) && a.kind !== "conflict" && (
-                                <>
-                                  <button className="btn btn-sm" disabled={busy} onClick={() => act(() => api.setActionsStatus([a.id], "approved"))}>Approve</button>{" "}
-                                  <button className="btn btn-sm btn-ghost" disabled={busy} onClick={() => act(() => api.setActionsStatus([a.id], "rejected"))}>Reject</button>
-                                </>
-                              )}
-                              {(a.status === "approved" || a.status === "rejected" || a.status === "failed") && (
-                                <button className="btn btn-sm btn-ghost" disabled={busy} onClick={() => act(() => api.setActionsStatus([a.id], "pending"))}>Undo</button>
-                              )}
-                            </td>
-                          </tr>
-                            ))}
-                          </Fragment>
-                        ))}
-                      </tbody>
-                    </table>
-                  )}
-                </div>
+                <Review store={store} locationId={reviewTarget.location_id} name={reviewTarget.name} status={filter} setStatus={setFilter} routines={routines} busy={busy} act={act} />
               )}
             </>
           ))}

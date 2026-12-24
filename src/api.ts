@@ -306,6 +306,41 @@ export interface TargetPlan {
   scheduled_bytes: number;
 }
 
+export interface ReviewFile {
+  id: number;
+  /** Path below the row's folder. */
+  name: string;
+  /** Its path below the other folder, when that differs. */
+  other: string | null;
+  size: number;
+  family: Family;
+  status: ActionStatus;
+  note: string | null;
+  reason: string | null;
+  updated_at: string;
+}
+
+export interface ReviewFolder {
+  key: string;
+  kind: string;
+  /** Takes its own click: never part of a bulk approval. */
+  careful: boolean;
+  routine_id: string | null;
+  folder: string;
+  /** For erases, how many files that folder holds in all (else 0). */
+  folder_files: number;
+  other_location_id: string;
+  other_name: string;
+  other_folder: string;
+  /** Every file of the folder goes. */
+  whole: boolean;
+  /** Both folders hold exactly the same files under the same names. */
+  same: boolean;
+  reason: string;
+  bytes: number;
+  files: ReviewFile[];
+}
+
 export interface PlanSummary {
   targets: TargetPlan[];
   pending: number;
@@ -977,6 +1012,10 @@ export const api = {
     invoke<DisconnectStart>("prepare_disconnect", { locationId, refresh, writing }),
   /** End a program the app just named as blocking an eject. */
   endBlocker: (pid: number) => invoke<string>("end_blocker", { pid }),
+  /** One drive's changes as folders. */
+  reviewFolders: (locationId: string, status?: ActionStatus | "") => invoke<ReviewFolder[]>("review_folders", { locationId, status: status || null }),
+  /** Keep the copies these erases would remove; erase the other ones instead. */
+  swapActions: (ids: number[]) => invoke<number>("swap_actions", { ids }),
   listActions: (status?: ActionStatus | "", locationId?: string | null, limit = 2000) =>
     invoke<Action[]>("list_actions", { status: status || null, locationId: locationId ?? null, limit }),
   setActionsStatus: (ids: number[], status: "pending" | "approved" | "rejected") =>
@@ -1007,6 +1046,8 @@ export const api = {
   startTransfer: (sources: string[], destDir: string, isMove: boolean, policy?: ConflictPolicy) =>
     invoke<string>("start_transfer", { sources, destDir, isMove, policy: policy ?? null }),
   revealPath: (path: string) => invoke<void>("reveal_path", { path }),
+  /** A path on a registered drive, in Explorer; one not there yet opens the nearest folder above it. */
+  revealIn: (locationId: string, rel: string) => invoke<void>("reveal_in", { locationId, rel }),
   retryElevated: (d: DeniedFiles) => invoke<WorkerResult>("retry_elevated", { items: d.items, isMove: d.is_move, verify: d.verify, trashRoot: d.trash_root }),
   driveInfo: (drive: string) => invoke<DriveToolsInfo>("drive_info", { drive }),
   driveTool: (op: DriveOp, typed?: string) => invoke<string>("drive_tool", { op, typed: typed ?? null }),

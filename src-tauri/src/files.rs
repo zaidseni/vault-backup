@@ -578,6 +578,17 @@ pub fn rescan_paths(app: &AppHandle, touched: &[String]) {
     }
 }
 
+/// `rel` under `root`, or the closest folder above it that exists. None when
+/// the root itself is away or `rel` would leave it.
+pub fn nearest(root: &Path, rel: &str) -> Option<PathBuf> {
+    let rel = PathBuf::from(rel.replace('/', "\\"));
+    if !rel.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
+        return None;
+    }
+    let full = if rel.as_os_str().is_empty() { root.to_path_buf() } else { root.join(rel) };
+    full.ancestors().take_while(|p| p.starts_with(root)).find(|p| p.exists()).map(|p| p.to_path_buf())
+}
+
 /// Reveal a path in Explorer.
 pub fn reveal(app: &AppHandle, path: &str) -> Result<()> {
     use tauri_plugin_opener::OpenerExt;
@@ -592,6 +603,18 @@ pub fn reveal(app: &AppHandle, path: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nearest_stays_inside_the_drive() {
+        let dir = std::env::temp_dir().join(format!("vault-backup-near-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(dir.join("a\\b")).unwrap();
+        assert_eq!(nearest(&dir, "a/b/new/x.txt"), Some(dir.join("a\\b")));
+        assert_eq!(nearest(&dir, ""), Some(dir.clone()));
+        assert_eq!(nearest(&dir, "../other"), None);
+        assert_eq!(nearest(&dir, "C:/Windows"), None);
+        assert_eq!(nearest(&dir.join("gone"), "a"), None);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn drive_roots_and_trash_delete() {

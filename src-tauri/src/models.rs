@@ -724,6 +724,46 @@ pub struct PlanSummary {
     pub done: i64,
 }
 
+/// One row of the review: the changes between two folders (docs/DESIGN-v5-draft.md, M21).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ReviewFolder {
+    pub key: String,
+    pub kind: String,
+    /// Takes its own click: never part of a bulk approval.
+    pub careful: bool,
+    pub routine_id: Option<String>,
+    /// On the reviewed drive; empty for files at its top.
+    pub folder: String,
+    /// For erases, how many files that folder holds in all (else 0).
+    pub folder_files: i64,
+    pub other_location_id: String,
+    pub other_name: String,
+    pub other_folder: String,
+    /// Every file of the folder goes.
+    pub whole: bool,
+    /// Both folders hold exactly the same files under the same names.
+    pub same: bool,
+    /// Why, when it is the same for every file.
+    pub reason: String,
+    pub bytes: i64,
+    pub files: Vec<ReviewFile>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ReviewFile {
+    pub id: i64,
+    /// Path below the row's folder.
+    pub name: String,
+    /// Its path below the other folder, when that differs.
+    pub other: Option<String>,
+    pub size: i64,
+    pub family: String,
+    pub status: String,
+    pub note: Option<String>,
+    pub reason: Option<String>,
+    pub updated_at: String,
+}
+
 /// Which vault a standard folder's files go to (None: suggested by free space).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FolderVault {

@@ -675,3 +675,28 @@ USB hard drive (60,117 files, version 1.0.4, before the two changes above):
 opened before, batches took 15.5 ms a file against 18.4 (`batch_bench`), with
 no pause over 0.3 s. `cargo test scan_bench -- --ignored --nocapture` and
 `ends_bench` repeat it with `VB_BENCH_DIR` set.
+
+## Review by folder (M21, 2026-12-24)
+
+The owner's list held 726 erases in 224 folders, none over 1 MB, and asked for
+one click each: "Approve all" silently skipped them, because its rule knew
+same-path copies only.
+
+- `review.rs` groups a drive's changes into folder pairs (`review_folders`).
+  A folder that goes completely is one row, as high up as that holds; the rest
+  gathers where the two sides stop mirroring each other. Every change is in
+  exactly one row, and there is no 2,000-row limit any more.
+- **identical**: both folders hold exactly the same files. **whole folder**:
+  every file is also on the other side, which holds more or other names.
+- A row opens to its subfolders and files. With some of them ticked, the
+  row's buttons act on those ("Approve 15"). Shift ticks a range, Ctrl+A all,
+  Esc none; right-click carries the same commands.
+- Folders under a chosen size (1 MB to start with) share one row.
+- The arrow button opens a folder in Explorer, on either side. The swap
+  button keeps this copy and erases the other: this change is rejected and
+  the opposite one, approved, goes on the other drive's list.
+- Bulk approvals now include copies with the same checksum under another
+  name. They still leave out a vault copy that is newer, older versions and
+  what a routine erases; those are approved on their own row.
+- Unchanged: nothing is written before Copy, an erase compares both files in
+  full first, and erased files go to the drive's trash.

@@ -628,3 +628,42 @@ Now (`src-tauri/src/eject.rs`, `ops::start_disconnect`):
 Not built: a forced dismount (it cuts off programs that are writing).
 `cargo test real_drives -- --ignored --nocapture` lists which letters leave
 together and who blocked them lately, without ejecting anything.
+
+## Scan in stages (2026-12-24)
+
+Listing a drive takes 1-2 s. The hours went into reading every byte of every
+file each time a vault connected (5,042 GB left to do on the owner's three
+vaults), and the results were only written at the end of the pass, so closing
+the app lost them.
+
+Now (`src-tauri/src/scan.rs`), when a vault connects or on **Scan now**:
+
+1. **List** names, sizes and dates; the plan is rebuilt from that.
+2. **Size.** A size no other vault file has means no duplicate: not opened.
+3. **Both ends.** For the rest, the first and last 64 KB (files up to 128 KB
+   whole, which gives their checksum). About 2.4 GB on those three vaults.
+4. **In full, on request.** Files that still match are *likely duplicates*;
+   Find > Duplicates > **Confirm** reads just those.
+
+- Matching ends are not proof: 15 groups on the owner's PC matched and
+  differed. Erasing a duplicate (and releasing a staged copy) therefore
+  compares full checksums first, reading what has none. When the other drive
+  is away and has no checksum on record, the change waits for it. Before, an
+  "identical copy" went on name, size and date.
+- Results are saved every 2 s or 500 files. A stopped deep scan goes on from
+  there; a stopped verify starts over.
+- Spinning disks (and drives of unknown kind) are read in disk order
+  (`FSCTL_GET_RETRIEVAL_POINTERS`, no administrator rights), four files at a
+  time, those from 8 MB one by one. Opening a file costs about 10 ms here,
+  most likely the virus scanner; side by side those waits overlap.
+- **Deep scan** (a checksum for every file) and **Verify** run when asked or
+  on the schedule in Settings. They are what finds files gone bad.
+
+Looked at and left out: reading the NTFS file table (needs administrator
+rights) and the change journal (works without, but gives no names). Both speed
+up the listing, which is already the fast part.
+
+Measured on the PC's SSD only, debug build, 9,514 files / 425 MB: listing
+0.4 s, staged scan the first time 12 s, after that 0.5 s. Not yet timed on the
+USB hard drives. `cargo test scan_bench -- --ignored --nocapture` and
+`ends_bench` repeat it with `VB_BENCH_DIR` set.

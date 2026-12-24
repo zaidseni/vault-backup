@@ -433,7 +433,8 @@ pub fn start_scan(app: AppHandle, state: State<AppState>, location_id: String, d
     let conn = state.db.conn().map_err(err)?;
     let loc = load_location(&conn, &location_id)?;
     drop(conn);
-    ops::start_scan_mode(&app, loc, crate::scan::ScanMode::from_flags(deep, verify.unwrap_or(false)))
+    let mode = crate::scan::ScanMode::for_kind(&loc.kind, deep, verify.unwrap_or(false));
+    ops::start_scan_mode(&app, loc, mode)
 }
 
 #[tauri::command]

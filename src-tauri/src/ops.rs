@@ -138,7 +138,8 @@ pub fn current_plan(app: &AppHandle) -> Option<PlanSummary> {
 }
 
 pub fn start_scan(app: &AppHandle, loc: Location, deep: bool) -> Result<String, String> {
-    start_scan_mode(app, loc, scan::ScanMode::from_flags(deep, false))
+    let mode = scan::ScanMode::for_kind(&loc.kind, deep, false);
+    start_scan_mode(app, loc, mode)
 }
 
 pub fn start_scan_mode(app: &AppHandle, loc: Location, mode: scan::ScanMode) -> Result<String, String> {
@@ -398,17 +399,17 @@ pub fn on_attached(app: &AppHandle, loc: &Location) -> Option<LayoutReport> {
     if settings.as_ref().is_some_and(|s| s.pause_auto_scans) {
         return report;
     }
-    if let Some(deep) = crate::roles::auto_scan(&loc.kind) {
+    if crate::roles::auto_scan(&loc.kind) {
         // A vault whose full verification is overdue gets it now, on the
-        // schedule from Settings, instead of the usual deep scan.
-        let verify = deep
+        // schedule from Settings, instead of the usual scan.
+        let verify = loc.kind == crate::roles::VAULT
             && settings.as_ref().is_some_and(|s| s.verify_months > 0)
             && app
                 .try_state::<AppState>()
                 .and_then(|s| s.db.conn().ok())
                 .map(|c| crate::health::verify_due(&crate::health::evidence_for(&c, &loc, settings.as_ref().map(|s| s.verify_months).unwrap_or(0))))
                 .unwrap_or(false);
-        let _ = start_scan_mode(app, loc.clone(), scan::ScanMode::from_flags(deep, verify));
+        let _ = start_scan_mode(app, loc.clone(), scan::ScanMode::for_kind(&loc.kind, false, verify));
     }
     report
 }

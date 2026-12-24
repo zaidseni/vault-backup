@@ -143,6 +143,11 @@ export function formatEta(secs: number | null | undefined): string {
   return `${h} h${rest ? ` ${rest} min` : ""} left`;
 }
 
+/** Whether a scan is past the listing and reading files, so its bar goes by bytes. */
+export function scanReads(phase: string): boolean {
+  return phase === "comparing" || phase === "checksumming" || phase === "verifying";
+}
+
 /** What a scan is doing right now, in a few words, from its progress report. */
 export function scanPhaseText(s: { phase: string; files: number; bytes: number; expected_files: number; hash_done: number; hash_total: number; hash_bytes_done: number; hash_bytes_total: number; rate: number; eta_secs: number | null }, compact = false): string {
   switch (s.phase) {
@@ -152,6 +157,11 @@ export function scanPhaseText(s: { phase: string; files: number; bytes: number; 
       const eta = formatEta(s.eta_secs);
       if (compact) return `${s.phase === "verifying" ? "verify" : "checksums"} ${pct}%${eta ? ` · ${eta}` : ""}`;
       return `${s.phase === "verifying" ? "Verifying" : "Checksums"} ${pct}% · ${formatBytes(s.hash_bytes_done)} of ${formatBytes(s.hash_bytes_total)}${s.rate > 0 ? ` · ${formatBytes(s.rate)}/s` : ""}${eta ? ` · ${eta}` : ""}`;
+    }
+    case "comparing": {
+      const pct = s.hash_bytes_total > 0 ? Math.min(99, Math.floor((s.hash_bytes_done / s.hash_bytes_total) * 100)) : 0;
+      const eta = formatEta(s.eta_secs);
+      return `${compact ? "duplicates" : "Looking for duplicates"} ${pct}%${eta ? ` · ${eta}` : ""}`;
     }
     case "waiting": return compact ? "waiting to checksum" : "Recorded · waiting its turn to checksum";
     case "writing": return "Updating the record";

@@ -73,10 +73,10 @@ vault B:\Pictures\x.jpg          <- copied in a backup session, verified by chec
 ## 5. Rules the app never breaks
 
 1. **Approval first.** No copy, replace, erase or move on a vault or staging drive without the user approving that change (individually or "approve all" for a listed set).
-2. **No silent deletion.** Erase = move to the drive's trash folder. Devices are never deleted from.
+2. **No silent deletion.** Erase = move to the drive's trash folder. Devices are never deleted from. A duplicate goes only after both copies were read in full and match.
 3. **Verify before trusting.** A copy is complete only when the destination's checksum matches the source. Until then the source copy is not released.
 4. **Never prune on a bad scan.** A scan that finds nothing, or far fewer files than the record (less than half), is treated as a drive problem: the record is kept and the scan is flagged.
-5. **One scan at a time.** Parallel deep scans over USB have already caused Windows timeouts.
+5. **One full read at a time.** Parallel deep scans over USB have already caused Windows timeouts. A drive that connects gets the light scan only; full checksums are asked for or scheduled.
 6. **Eject at once, safely.** Eject stops the app's own work on the drive and asks Windows until it lets go; it never forces. Updating the record first is a choice (Drives, right-click), since every connection starts with a scan anyway.
 7. **Minimal vault traffic.** New files go to staging first; a vault is written in sessions, in batches, as rarely as the user chooses. Direct device-to-vault copies are the exception, never the default.
 8. **The catalog is a cache.** If it is lost or damaged, drives are recognised again from their markers and rescanned. Nothing on any drive depends on the catalog.
@@ -142,7 +142,7 @@ proposed --approve--> approved --apply (both drives online, verified)--> done
 | `watch` | Detects drives appearing / disappearing, watches connected `to Backup` folders, runs the periodic catalog health check. |
 | `locations` | Drive identity: markers, drive letter resolution, eject. |
 | `layout` | Standard folders; sweep inside `to Backup`; untouchable system files. |
-| `scan` | Walks a drive, records files, hashes on deep scans. One at a time; never prunes on a suspicious result. |
+| `scan` | Walks a drive, records files, looks for likely duplicates by size and both ends, checksums on deep scans. Never prunes on a suspicious result. |
 | `plan` | The planner above. Pure function of the catalog, fully unit-tested. |
 | `apply` | Executes approved changes with temp-file copy, checksum verification and trash moves. |
 | `schedule` (new) | Computes the next recommendation date, builds the recommendation, raises notifications. |
@@ -169,7 +169,7 @@ Prompts (modal, one at a time): new drive role, scan now, vault changes waiting,
 ## 10. Data model (SQLite)
 
 - `locations`: id, name, role, root path, online, free space, last seen, created. Plus `role_history` (new): location, old role, new role, date.
-- `files`: location, relative path, size, modified time, checksum (optional), first seen, last seen.
+- `files`: location, relative path, size, modified time, checksum (optional), fingerprint of both ends (optional), first seen, last seen.
 - `scans`: location, started, finished, files, bytes, deep, status, error.
 - `actions` (pending changes): kind, target location, target path, source location, source path, reason, status, decided at, result, error.
 - `sessions` (new): vault, started, finished, copied, replaced, erased, bytes, failures.

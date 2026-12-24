@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useMemo, useState } from "react";
 import { confirm } from "@tauri-apps/plugin-dialog";
 import { api, errorText, type Change, type JobProgress, type ScanProgress, type Session } from "../api";
-import { actionLabel, formatBytes, formatCount, formatDate, scanPhaseText } from "../format";
+import { actionLabel, formatBytes, formatCount, formatDate, scanPhaseText, scanReads } from "../format";
 import { locationById, type Page, type Store } from "../store";
 import { Empty, Help, PageHead, Progress } from "../components/ui";
 import { sortBy, Th, useContextMenu, useSort, type MenuItem } from "../components/desk";
@@ -43,10 +43,10 @@ function RunningNow({ store }: { store: Store }) {
   for (const [id, s] of Object.entries(store.scans) as [string, ScanProgress][]) {
     if (s.done) continue;
     const loc = locationById(store, id);
-    const hashing = s.phase === "checksumming" || s.phase === "verifying";
+    const hashing = scanReads(s.phase);
     rows.push({
       key: id === "candidates" ? "hash-candidates" : `scan:${id}`,
-      title: id === "candidates" ? "Checksumming duplicate candidates" : `Scanning ${loc?.name ?? id}`,
+      title: id === "candidates" ? "Checksumming likely duplicates" : `Scanning ${loc?.name ?? id}`,
       detail: hashing ? `${scanPhaseText(s)} · ${formatCount(s.hash_done)} of ${formatCount(s.hash_total)} files` : scanPhaseText(s),
       value: hashing ? s.hash_bytes_done : s.files,
       total: hashing ? s.hash_bytes_total : s.expected_files > 0 ? Math.max(s.expected_files, s.files + 1) : 0,

@@ -823,7 +823,10 @@ export interface DupReport {
   pairs: DupPair[];
   groups: number;
   total_wasted: number;
-  unhashed_candidates: number;
+  /** Files whose size, start and end match another vault file, not read in full yet: all, and those on vaults connected now. */
+  likely: number;
+  likely_here: number;
+  likely_here_bytes: number;
   truncated: boolean;
 }
 
@@ -867,7 +870,7 @@ export interface ScanProgress {
   /** Verify scans: files read back against their checksum, and how many differed. */
   verified: number;
   mismatches: number;
-  /** "looking" | "writing" | "waiting" | "checksumming" | "verifying"; empty until the first report. */
+  /** "looking" | "writing" | "comparing" | "waiting" | "checksumming" | "verifying"; empty until the first report. */
   phase: string;
   /** The checksum phase: files and bytes done of those to read, the rate and the time left. */
   hash_done: number;

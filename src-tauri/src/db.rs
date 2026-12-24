@@ -397,6 +397,11 @@ fn migrate(c: &Connection) -> Result<()> {
         )?;
         eprintln!("catalog: file paths are now compared without regard to case");
     }
+    // The start and end of a file, read by the staged scan (see scan.rs).
+    if !has_column(c, "files", "fingerprint")? {
+        c.execute_batch("ALTER TABLE files ADD COLUMN fingerprint TEXT")?;
+    }
+    c.execute_batch("CREATE INDEX IF NOT EXISTS idx_files_fingerprint ON files(fingerprint)")?;
     Ok(())
 }
 
@@ -669,6 +674,9 @@ pub fn upsert_file(
                 WHEN excluded.hash IS NOT NULL THEN excluded.hash
                 WHEN files.size = excluded.size AND files.mtime = excluded.mtime THEN files.hash
                 ELSE NULL END,
+            fingerprint = CASE
+                WHEN files.size = excluded.size AND files.mtime = excluded.mtime THEN files.fingerprint
+                ELSE NULL END,
             size = excluded.size,
             mtime = excluded.mtime,
             last_seen = excluded.last_seen",
@@ -691,11 +699,14 @@ pub fn get_file(
     .optional()?)
 }
 
-pub fn set_hash(c: &Connection, location_id: &str, rel_path: &str, hash: &str) -> Result<()> {
-    c.execute(
-        "UPDATE files SET hash=?1 WHERE location_id=?2 AND rel_path=?3",
-        params![hash, location_id, rel_path],
-    )?;
+/// Keep what was read of a file. Only while the record still describes the
+/// same file (size and date): a row rewritten meanwhile is left alone.
+pub fn save_sums(c: &Connection, location_id: &str, rel_path: &str, size: i64, mtime: i64, hash: Option<&str>, fingerprint: Option<&str>) -> Result<()> {
+    c.prepare_cached(
+        "UPDATE files SET hash=COALESCE(?1, hash), fingerprint=COALESCE(?2, fingerprint)
+         WHERE location_id=?3 AND rel_path=?4 AND size=?5 AND mtime=?6",
+    )?
+    .execute(params![hash, fingerprint, location_id, rel_path, size, mtime])?;
     Ok(())
 }
 
@@ -835,6 +846,11 @@ pub fn list_mismatches(c: &Connection, location_id: &str) -> Result<Vec<Mismatch
     let mut st = c.prepare("SELECT rel_path, found_at, expected, actual FROM mismatches WHERE location_id=?1 ORDER BY rel_path")?;
     let rows = st.query_map(params![location_id], |r| Ok(Mismatch { rel_path: r.get(0)?, found_at: r.get(1)?, expected: r.get(2)?, actual: r.get(3)? }))?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// Whether a verify found this file different from its checksum on record.
+pub fn has_mismatch(c: &Connection, location_id: &str, rel_path: &str) -> Result<bool> {
+    Ok(c.prepare_cached("SELECT 1 FROM mismatches WHERE location_id=?1 AND rel_path=?2")?.exists(params![location_id, rel_path])?)
 }
 
 pub fn count_mismatches(c: &Connection, location_id: &str) -> Result<i64> {
@@ -999,17 +1015,36 @@ pub fn search_files(
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
-/// Files without a hash that share their size with another file in the same
-/// location: the only ones worth hashing to confirm duplicates.
-pub fn unhashed_candidates(c: &Connection) -> Result<Vec<(String, String, i64)>> {
+/// Files of a vault worth a look at their start and end: another vault file
+/// has the same size, and at least one of that size has no checksum yet.
+/// Files up to `whole` bytes are read entirely, so those need a checksum;
+/// larger ones need a fingerprint. Returns (path, size, date).
+pub fn fingerprint_candidates(c: &Connection, location_id: &str, whole: i64) -> Result<Vec<(String, i64, i64)>> {
     let mut st = c.prepare(
-        "SELECT f.location_id, f.rel_path, f.size FROM files f
-         WHERE f.hash IS NULL AND f.size > 0 AND f.size IN (
-            SELECT size FROM files g WHERE g.location_id = f.location_id AND g.size > 0
-            GROUP BY size HAVING COUNT(*) > 1)
-         ORDER BY f.location_id, f.size DESC",
+        "SELECT f.rel_path, f.size, f.mtime FROM files f
+         WHERE f.location_id = ?1 AND f.size > 0
+           AND ((f.size <= ?2 AND f.hash IS NULL) OR (f.size > ?2 AND f.fingerprint IS NULL))
+           AND f.size IN (
+            SELECT g.size FROM files g JOIN locations l ON l.id = g.location_id
+            WHERE l.kind = 'vault' AND g.size > 0
+            GROUP BY g.size HAVING COUNT(*) > 1 AND SUM(g.hash IS NULL) > 0)",
     )?;
-    let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    let rows = st.query_map(params![location_id, whole], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// Vault files without a checksum whose size, start and end match another
+/// vault file: likely duplicates, the only ones worth reading in full.
+/// Returns (location, path, size, date).
+pub fn likely_duplicates(c: &Connection) -> Result<Vec<(String, String, i64, i64)>> {
+    let mut st = c.prepare(
+        "SELECT f.location_id, f.rel_path, f.size, f.mtime FROM files f JOIN locations l ON l.id = f.location_id
+         WHERE l.kind = 'vault' AND f.hash IS NULL AND f.fingerprint IN (
+            SELECT g.fingerprint FROM files g JOIN locations k ON k.id = g.location_id
+            WHERE k.kind = 'vault' AND g.fingerprint IS NOT NULL
+            GROUP BY g.fingerprint HAVING COUNT(*) > 1)",
+    )?;
+    let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
@@ -1525,8 +1560,6 @@ mod tests {
         assert_eq!(search_files(&c, "x copy", None, 50).unwrap().len(), 1);
         assert_eq!(search_files(&c, "100%", None, 50).unwrap().len(), 1, "LIKE wildcards are escaped");
         assert_eq!(search_files(&c, "", Some("two"), 50).unwrap().len(), 1);
-        // duplicate candidates (grouping itself lives in library.rs)
-        assert_eq!(unhashed_candidates(&c).unwrap().len(), 2);
         // stats
         let (count, bytes, last) = location_stats(&c, "one").unwrap();
         assert_eq!((count, bytes), (5, 31));
@@ -1536,6 +1569,16 @@ mod tests {
         assert_eq!(get_file(&c, "one", "a/x.bin").unwrap().unwrap().2.as_deref(), Some("H"));
         upsert_file(&c, "one", "a/x.bin", 11, 1000, None, "t2").unwrap();
         assert_eq!(get_file(&c, "one", "a/x.bin").unwrap().unwrap().2, None);
+        // the fingerprint follows the same rule, and is only kept for the file that was read
+        save_sums(&c, "one", "a/x.bin", 11, 1000, None, Some("F")).unwrap();
+        save_sums(&c, "one", "a/x.bin", 10, 1000, Some("stale"), Some("stale")).unwrap();
+        let fp = |c: &Connection| c.query_row("SELECT fingerprint FROM files WHERE location_id='one' AND rel_path='a/x.bin'", [], |r| r.get::<_, Option<String>>(0)).unwrap();
+        assert_eq!(fp(&c).as_deref(), Some("F"));
+        assert_eq!(get_file(&c, "one", "a/x.bin").unwrap().unwrap().2, None);
+        upsert_file(&c, "one", "a/x.bin", 11, 1000, None, "t2").unwrap();
+        assert_eq!(fp(&c).as_deref(), Some("F"));
+        upsert_file(&c, "one", "a/x.bin", 11, 2000, None, "t2").unwrap();
+        assert_eq!(fp(&c), None);
         // prune removes what the last scan did not see
         assert_eq!(prune_files(&c, "one", "t2").unwrap(), 4);
         assert_eq!(location_stats(&c, "one").unwrap().0, 1);

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { DriveHealth, Location, LocationKind, ScanProgress } from "../api";
-import { percent, scanPhaseText } from "../format";
+import { percent, scanPhaseText, scanReads } from "../format";
 
 export const ROLE_LABEL: Record<LocationKind, string> = {
   device: "Device",
@@ -29,9 +29,9 @@ export function OnlineDot({ online }: { online: boolean }) {
   );
 }
 
-/** Live scan progress: while looking, a bar against the last scan's count (moving when there is none); while checksumming, a bar by bytes with the rate and the time left. */
+/** Live scan progress: while looking, a bar against the last scan's count (moving when there is none); while reading files, a bar by bytes with the rate and the time left. */
 export function ScanBar({ live, compact = false, className = "" }: { live: ScanProgress; compact?: boolean; className?: string }) {
-  const hashing = live.phase === "checksumming" || live.phase === "verifying";
+  const hashing = scanReads(live.phase);
   const known = hashing ? live.hash_bytes_total > 0 : live.expected_files > 0;
   const pct = hashing
     ? (known ? Math.min(99, Math.floor((live.hash_bytes_done / live.hash_bytes_total) * 100)) : 0)

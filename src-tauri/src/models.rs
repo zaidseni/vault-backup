@@ -562,7 +562,11 @@ pub struct DupReport {
     /// Duplicate groups behind the pairs.
     pub groups: i64,
     pub total_wasted: i64,
-    pub unhashed_candidates: i64,
+    /// Files whose size, start and end match another vault file, not read in
+    /// full yet: all of them, and those on vaults connected now.
+    pub likely: i64,
+    pub likely_here: i64,
+    pub likely_here_bytes: i64,
     pub truncated: bool,
 }
 
@@ -606,7 +610,7 @@ pub struct ScanProgress {
     pub verified: i64,
     #[serde(default)]
     pub mismatches: i64,
-    /// "looking" | "writing" | "waiting" | "checksumming" | "verifying"; empty until the first report.
+    /// "looking" | "writing" | "comparing" | "waiting" | "checksumming" | "verifying"; empty until the first report.
     #[serde(default)]
     pub phase: String,
     /// The checksum phase: files and bytes done of those to read.

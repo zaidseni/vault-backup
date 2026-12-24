@@ -57,7 +57,8 @@ where erased and released files wait.
   drawer; see what each vault holds and find duplicate folders across vaults.
 - **Safety**: the computer is kept awake while a backup runs (the screen may
   still turn off). Nothing is ever deleted outright. Erases go to the drive's trash,
-  listed and restorable. Copies are verified with BLAKE3 checksums. Files
+  listed and restorable. Copies are verified with BLAKE3 checksums, and a
+  duplicate is erased only when both copies match byte for byte. Files
   changed on a vault after the source are reported, never overwritten silently.
 - **Drive identity and health**: drives are recognised by their marker, not the
   letter; the health light uses Windows' own reliability data plus SMART

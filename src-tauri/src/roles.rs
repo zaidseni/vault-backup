@@ -25,14 +25,11 @@ pub fn normalise(kind: &str) -> &str {
     if kind == "source" { DEVICE } else { kind }
 }
 
-/// Roles the app scans by itself when the drive connects: `Some(deep)`.
-/// Devices are asked first, ignored drives never.
-pub fn auto_scan(kind: &str) -> Option<bool> {
-    match kind {
-        VAULT => Some(true),
-        STAGING | CLOUD => Some(false),
-        _ => None,
-    }
+/// Roles the app scans by itself when the drive connects, never with full
+/// checksums: those take hours and are asked for or scheduled. Devices are
+/// asked first, ignored drives never.
+pub fn auto_scan(kind: &str) -> bool {
+    matches!(kind, VAULT | STAGING | CLOUD)
 }
 
 /// Roles whose folder is watched for changes while connected.

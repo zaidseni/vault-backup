@@ -123,8 +123,8 @@ export default function Locations({ store }: { store: Store }) {
   const rowItems = (l: Location): MenuItem[] => {
     const running = !!store.scans[l.id] && !store.scans[l.id].done;
     return [
-      { label: "Scan now", key: "F5", primary: true, disabled: !l.online || running, title: "Names, sizes and dates; only the changes after the first time", onClick: () => scanRow(l, false) },
-      { label: "Deep scan", disabled: !l.online || running, title: "Checksums every file that has none yet", onClick: () => scanRow(l, true) },
+      { label: "Scan now", key: "F5", primary: true, disabled: !l.online || running, title: "Names, sizes and dates, then a quick look for duplicates; only the changes after the first time", onClick: () => scanRow(l, false) },
+      { label: "Deep scan", disabled: !l.online || running, title: "Reads every file that has no checksum yet, so a later verify can tell if it went bad. Can take hours; stop and go on any time", onClick: () => scanRow(l, true) },
       { label: "Eject", disabled: !canEject(l), title: "Stop the app's work on it and make it safe to unplug", onClick: () => void askDisconnect(store, l) },
       { label: "Update record, then eject", disabled: !canEject(l), title: "Notes what changed on it since the last scan first", onClick: () => void askDisconnect(store, l, true) },
       "-",
@@ -569,7 +569,7 @@ function DrivePanel({ l, store }: { l: Location; store: Store }) {
             {running ? (
               <button className="btn btn-sm btn-danger" onClick={cancel}>Stop scan</button>
             ) : (
-              <button className="btn btn-sm btn-primary" disabled={!l.online} title="Names, sizes and dates; only the changes after the first time" onClick={() => scan(false)}>Scan now</button>
+              <button className="btn btn-sm btn-primary" disabled={!l.online} title="Names, sizes and dates, then a quick look for duplicates; only the changes after the first time" onClick={() => scan(false)}>Scan now</button>
             )}
             {canEject(l) && (
               <button className="btn btn-sm" disabled={ejectBlocked} title="Stop the app's work on it and make it safe to unplug" onClick={disconnect}>Eject</button>
@@ -642,7 +642,7 @@ function DrivePanel({ l, store }: { l: Location; store: Store }) {
               {health?.smartctl_available && l.online && health.smart_error && (
                 <button className="btn btn-sm btn-ghost" disabled={reading} title="Some USB enclosures need the SAT pass-through named explicitly" onClick={() => readSmart("sat")}>Retry as SATA bridge</button>
               )}
-              <button className="btn btn-sm" disabled={!l.online || running} title="Checksums every file that has none yet; needed for duplicates" onClick={() => scan(true)}>Deep scan</button>
+              <button className="btn btn-sm" disabled={!l.online || running} title="Reads every file that has no checksum yet, so a later verify can tell if it went bad. Can take hours; stop and go on any time" onClick={() => scan(true)}>Deep scan</button>
               {l.kind === "vault" && <button className="btn btn-sm" disabled={!l.online || running} title="Reads every file back and compares it with its checksum: slow, catches silent corruption" onClick={() => scan(true, true)}>Verify now</button>}
               {health?.smartctl_available && l.online && health.disk && (
                 <>

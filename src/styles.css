@@ -428,6 +428,10 @@ tr.muted td { opacity: .6; }
 .scan-bar { display: inline-flex; align-items: center; gap: 8px; min-width: 140px; }
 .scan-bar .progress { width: 90px; flex: none; }
 .scan-bar.right { justify-content: flex-end; }
+/* In the Drives list: the bar over its text, inside the Last scan column. */
+.drives .scan-bar { display: flex; flex-direction: column; align-items: stretch; gap: 4px; width: 104px; min-width: 0; }
+.drives .scan-bar .progress { width: auto; }
+.drives .scan-bar .scan-text { overflow: hidden; text-overflow: ellipsis; }
 /* In a list of drives the bar fills the middle and the text sits in a fixed
    right-aligned column, so every row's bar starts and ends on the same line. */
 .scan-bar.grow { display: flex; min-width: 0; }
@@ -623,10 +627,10 @@ input, select, textarea { padding: 5px 8px; border-radius: 6px; }
 .prot-bar { height: 10px; }
 .drive-list { display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; background: var(--bg-2); }
 .drive-line { display: grid; grid-template-columns: 12px minmax(0, 1fr) auto; gap: 10px; align-items: center; padding: 6px 10px; border: 0; border-bottom: 1px solid var(--line); background: transparent; color: var(--text); cursor: pointer; text-align: left; font: inherit; min-width: 0; }
-.drive-row { display: flex; align-items: center; border-bottom: 1px solid var(--line); }
-.drive-row:last-child { border-bottom: 0; }
-.drive-row .drive-line { flex: 1; border-bottom: 0; }
-.drive-row > .btn { margin-right: 6px; }
+.home-drive { display: flex; align-items: center; border-bottom: 1px solid var(--line); }
+.home-drive:last-child { border-bottom: 0; }
+.home-drive .drive-line { flex: 1; border-bottom: 0; }
+.home-drive > .btn { margin-right: 6px; }
 .eject-ok { color: var(--ok); }
 .blockers { list-style: none; margin: 0; padding: 0; }
 .blockers li { display: flex; align-items: center; gap: 10px; padding: 6px 0; border-top: 1px solid var(--line); }

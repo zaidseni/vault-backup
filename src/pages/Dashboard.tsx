@@ -71,13 +71,13 @@ export default function Dashboard({ store }: { store: Store }) {
       action: { label: "Open the drive", go: () => { store.setFocusDrive(l.id); store.go("locations"); } },
     };
   } else if (copying.length > 0 || scanning.length > 0) {
-    const names = scanning.map(([id]) => (id === "candidates" ? "duplicate candidates" : locations.find((l) => l.id === id)?.name ?? id));
+    const names = scanning.map(([id]) => (id === "candidates" ? "likely duplicates" : locations.find((l) => l.id === id)?.name ?? id));
     head = {
       state: "busy",
       word: copying.length > 0 ? "Backing up" : "Scanning",
       text: copying.length > 0
         ? `${copying.length === 1 ? "A copy is" : `${copying.length} copies are`} running${scanning.length ? `, and ${list(names)} ${scanning.length === 1 ? "is" : "are"} being scanned` : ""}. The computer stays awake until it is done.`
-        : `Scanning ${list(names)}. Changes are proposed as soon as the files are recorded; checksums follow.`,
+        : `Scanning ${list(names)}. Changes are proposed as soon as the files are recorded.`,
       action: { label: "Watch", go: () => store.go("activity") },
     };
   } else if (onlineTargets.length > 0) {
@@ -200,7 +200,7 @@ export default function Dashboard({ store }: { store: Store }) {
         ) : (
           <div className="drive-list">
             {drives.map((l) => (
-              <div key={l.id} className="drive-row">
+              <div key={l.id} className="home-drive">
               <button className={`drive-line ${l.online ? "" : "off"}`} title={l.online ? `${whereNow(l)} · ${formatBytes((l.total_bytes ?? 0) - (l.free_bytes ?? 0))} used of ${formatBytes(l.total_bytes)}` : `Last seen ${formatDate(l.last_seen)}`} onClick={() => { store.setFocusDrive(l.id); store.go("locations"); }}>
                 <HealthLight health={store.health[l.id]} online={l.online} />
                 <span className="drive-line-main">

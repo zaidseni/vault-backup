@@ -574,13 +574,16 @@ pub fn dedup_pairs(conn: &Connection, opts: &DedupOptions, locs: &[Location], li
     pairs.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| b.files.cmp(&a.files)));
     let truncated = pairs.len() > limit;
     pairs.truncate(limit);
-    let unhashed_candidates: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM files f JOIN locations l ON l.id = f.location_id WHERE l.kind = 'vault' AND f.hash IS NULL AND f.size > 0 AND f.size IN (
-            SELECT size FROM files g WHERE g.location_id = f.location_id AND g.size > 0 GROUP BY size HAVING COUNT(*) > 1)",
-        [],
-        |r| r.get(0),
-    )?;
-    Ok(DupReport { pairs, groups, total_wasted, unhashed_candidates, truncated })
+    let likely = db::likely_duplicates(conn)?;
+    let here = |id: &str| locs.iter().any(|l| l.id == id && l.online);
+    let (mut likely_here, mut likely_here_bytes) = (0, 0);
+    for (id, _, size, _) in &likely {
+        if here(id) {
+            likely_here += 1;
+            likely_here_bytes += size;
+        }
+    }
+    Ok(DupReport { pairs, groups, total_wasted, likely: likely.len() as i64, likely_here, likely_here_bytes, truncated })
 }
 
 /// Ask for the extra copies of one pair to be erased: pending changes with

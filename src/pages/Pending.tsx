@@ -191,7 +191,7 @@ export default function Pending({ store }: { store: Store }) {
   const toDecide = decideTargets.reduce((s, t) => s + t.pending, 0);
   const summary: Record<StepId, string> = {
     connect: targets.length === 0 ? "No vault registered yet" : online.length === 0 ? (nextToConnect.length ? `Connect ${list(nextToConnect.map((t) => t.name))}` : "No vault connected") : `${online.length} of ${targets.length} connected`,
-    scan: scanning.length > 0 ? `Scanning ${list(scanning.map(([id]) => (id === "candidates" ? "duplicate candidates" : locationById(store, id)?.name ?? id)))}` : online.length === 0 ? "Waits for a drive" : "Nothing scanning",
+    scan: scanning.length > 0 ? `Scanning ${list(scanning.map(([id]) => (id === "candidates" ? "likely duplicates" : locationById(store, id)?.name ?? id)))}` : online.length === 0 ? "Waits for a drive" : "Nothing scanning",
     decide: decideTargets.length > 0 ? `${plural(toDecide, "change")} ${toDecide === 1 ? "waits" : "wait"} for you on ${list(decideTargets.map((t) => t.name))}` : waitingOffline.length > 0 && online.length === 0 ? `${plural(waitingOffline.reduce((s, t) => s + t.pending, 0), "change")} wait on drives that are not connected` : "Nothing to decide",
     copy: applying.length > 0 ? `Applying on ${list(applying.map((t) => t.name))}` : ruleRuns.length > 0 ? `${plural(ruleRuns.length, "manual job")} copying` : applyReady.length > 0 ? `${plural(applyReady.reduce((s, t) => s + t.approved, 0), "approved change")} ready to apply` : "Nothing to copy",
     eject: online.filter((t) => t.kind !== "cloud").length > 0 ? `${plural(online.filter((t) => t.kind !== "cloud").length, "drive")} connected` : waitingOffline.length > 0 ? "Waits for the next drive" : "Done for today",
@@ -273,7 +273,7 @@ export default function Pending({ store }: { store: Store }) {
             <>
               {scanning.map(([id, s]) => (
                 <div key={id} className="scan-row">
-                  <span className="row nowrap"><span className="name">{id === "candidates" ? "Duplicate candidates" : locationById(store, id)?.name ?? id}</span></span>
+                  <span className="row nowrap"><span className="name">{id === "candidates" ? "Likely duplicates" : locationById(store, id)?.name ?? id}</span></span>
                   <ScanBar live={s} className="grow" />
                   <span className="row-end"><button className="btn btn-sm btn-danger" onClick={() => stop(s.op_id)}>Stop</button></span>
                 </div>
@@ -284,7 +284,7 @@ export default function Pending({ store }: { store: Store }) {
                   <span className="small muted ellipsis">{l.last_scan ? `scanned ${timeAgo(l.last_scan)} · ${formatCount(l.file_count)} files` : "never scanned"}</span>
                   <span className="row-end">
                     <button className="btn btn-sm" disabled={!!runningOn(l.id)} title="Names, sizes and dates; changes only after the first time" onClick={() => scan(l.id, false)}>Scan now</button>
-                    <button className="btn btn-sm btn-ghost" disabled={!!runningOn(l.id)} title="Also reads every file and checks it against its stored checksum: slow, catches silent corruption" onClick={() => scan(l.id, true)}>Deep scan</button>
+                    <button className="btn btn-sm btn-ghost" disabled={!!runningOn(l.id)} title="Reads every file that has no checksum yet, so a later verify can tell if it went bad. Can take hours; stop and go on any time" onClick={() => scan(l.id, true)}>Deep scan</button>
                   </span>
                 </div>
               ))}

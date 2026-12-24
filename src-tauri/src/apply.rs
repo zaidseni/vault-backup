@@ -108,6 +108,59 @@ fn check_keeper(a: &Action, locs: &[Location]) -> Result<()> {
     }
 }
 
+/// The checksum of a file as it is now: the one on record while size and
+/// date still match and no verify has disputed it, else a full read (which
+/// then goes into the record).
+fn checksum_now(conn: &rusqlite::Connection, loc: &Location, rel: &str, cancel: &AtomicBool, pause: &AtomicBool) -> Result<String> {
+    let path = Path::new(&loc.root_path).join(rel);
+    let md = fs::metadata(&path)?;
+    let (size, mtime) = (md.len() as i64, mtime_secs(&md));
+    let record = db::get_file(conn, &loc.id, rel)?.filter(|(s, m, _)| *s == size && (m - mtime).abs() <= engine::MTIME_TOLERANCE);
+    let disputed = db::has_mismatch(conn, &loc.id, rel)?;
+    if let Some((_, _, Some(hash))) = &record {
+        if !disputed {
+            return Ok(hash.clone());
+        }
+    }
+    let hash = engine::hash_path_cancellable(&path, cancel, pause)?;
+    if let Some((s, m, None)) = record {
+        db::save_sums(conn, &loc.id, rel, s, m, Some(&hash), None)?;
+    }
+    Ok(hash)
+}
+
+/// The last question before a duplicate is erased: is the copy that stays
+/// really the same, byte for byte? Same name, size and date (or the same
+/// start and end) are how it was found, not proof.
+fn check_same_content(conn: &rusqlite::Connection, a: &Action, target: &Location, locs: &[Location], cancel: &AtomicBool, pause: &AtomicBool) -> Result<()> {
+    // An older version is meant to differ, and a routine may erase a file
+    // that has no other copy: neither claims to be a duplicate.
+    let itself = a.source_location_id == a.target_location_id && a.source_rel.eq_ignore_ascii_case(&a.target_rel);
+    if itself || a.reason.starts_with("Older version") {
+        return Ok(());
+    }
+    let Some(keeper) = locs.iter().find(|l| l.id == a.source_location_id) else {
+        anyhow::bail!("the drive that holds the other copy is no longer registered; nothing erased");
+    };
+    let kept = if keeper.online {
+        let len = |l: &Location, rel: &str| fs::metadata(Path::new(&l.root_path).join(rel)).map(|m| m.len());
+        if len(keeper, &a.source_rel)? != len(target, &a.target_rel)? {
+            anyhow::bail!("the copy on {} is not the same size any more; nothing erased", keeper.name);
+        }
+        checksum_now(conn, keeper, &a.source_rel, cancel, pause)?
+    } else {
+        let on_record = db::get_file(conn, &keeper.id, &a.source_rel)?.and_then(|(_, _, h)| h);
+        match on_record {
+            Some(h) if !db::has_mismatch(conn, &keeper.id, &a.source_rel)? => h,
+            _ => return Err(Waiting(format!("{}, to compare the two copies in full", keeper.name)).into()),
+        }
+    };
+    if checksum_now(conn, target, &a.target_rel, cancel, pause)? != kept {
+        anyhow::bail!("not a duplicate: the copy on {} has different content; nothing erased", keeper.name);
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_inner(
     db: &Db,
@@ -168,6 +221,8 @@ fn apply_inner(
                 // Re-check that copy on disk when its drive is here; when it
                 // is away, its record must be recent.
                 check_keeper(&a, &locs)?;
+                app.apply(prog);
+                check_same_content(&conn, &a, vault, &locs, cancel, pause)?;
                 if !planner_batch_marked {
                     crate::trash::mark_planner_batch(root, &stamp);
                     planner_batch_marked = true;
@@ -218,6 +273,8 @@ fn apply_inner(
         match outcome {
             Ok(None) => continue,
             Ok(Some(note)) => db::set_action_result(&conn, a.id, "done", Some(note))?,
+            // Stopped while comparing: the change stays approved.
+            Err(e) if e.is::<Cancelled>() => break,
             Err(e) if e.is::<Waiting>() => {
                 prog.skipped += 1;
                 db::set_action_result(&conn, a.id, "approved", Some(&e.to_string()))?;
@@ -332,6 +389,82 @@ mod tests {
 
     fn no_flags() -> (Arc<AtomicBool>, Arc<AtomicBool>) {
         (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)))
+    }
+
+    /// Same name, size and date is not enough: an erase reads both copies.
+    #[test]
+    fn a_duplicate_is_erased_only_when_every_byte_matches() {
+        let dir = std::env::temp_dir().join(format!("vault-backup-same-{}", uuid::Uuid::new_v4()));
+        let db = Db::open(&dir.join("data")).unwrap();
+        let c = db.conn().unwrap();
+        let (vault, keeper) = (dir.join("vault"), dir.join("keeper"));
+        let away = dir.join("away");
+        let when = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let put = |root: &Path, id: &str, rel: &str, bytes: &[u8], hash: Option<&str>| {
+            fs::create_dir_all(root).unwrap();
+            fs::write(root.join(rel), bytes).unwrap();
+            fs::File::options().write(true).open(root.join(rel)).unwrap().set_modified(when).unwrap();
+            db::upsert_file(&c, id, rel, bytes.len() as i64, 1_700_000_000, hash, "s").unwrap();
+        };
+        // The middle byte differs: size, date, start and end all agree.
+        let mut other = vec![7u8; 400_000];
+        let same = other.clone();
+        other[200_000] = 8;
+        put(&vault, "vault", "same.bin", &same, None);
+        put(&keeper, "keeper", "same.bin", &same, None);
+        put(&vault, "vault", "middle.bin", &same, None);
+        put(&keeper, "keeper", "middle.bin", &other, None);
+        put(&vault, "vault", "older.bin", &same, None);
+        put(&keeper, "keeper", "older.bin", &other[..300_000], None);
+        put(&vault, "vault", "rotten.bin", &same, None);
+        put(&keeper, "keeper", "rotten.bin", &other, Some(blake3::hash(&same).to_hex().as_str()));
+        put(&vault, "vault", "unread.bin", &same, None);
+        put(&vault, "vault", "known.bin", &same, None);
+        for (id, root) in [("vault", &vault), ("keeper", &keeper), ("away", &away)] {
+            let mut l = mk(id, "vault", root);
+            l.last_seen = Some(db::now());
+            db::insert_location(&c, &l).unwrap();
+        }
+        // A drive that is away: one copy has a checksum on record, one not.
+        db::upsert_file(&c, "away", "unread.bin", 400_000, 1_700_000_000, None, "s").unwrap();
+        db::upsert_file(&c, "away", "known.bin", 400_000, 1_700_000_000, Some(blake3::hash(&same).to_hex().as_str()), "s").unwrap();
+        // A verify has read the kept copy back and found it changed.
+        db::upsert_mismatch(&c, "keeper", "rotten.bin", "a", "b").unwrap();
+        let erase = |rel: &str, from: &str, reason: &str| {
+            let mut a = act("delete", "vault", rel, from, 400_000);
+            a.reason = reason.into();
+            a
+        };
+        db::replace_pending_actions(
+            &c,
+            &[
+                erase("same.bin", "keeper", "Identical copy also on KEEPER"),
+                erase("middle.bin", "keeper", "Identical copy also on KEEPER"),
+                erase("older.bin", "keeper", "Older version; KEEPER has the most recent one"),
+                erase("rotten.bin", "keeper", "Same content as KEEPER: rotten.bin"),
+                erase("unread.bin", "away", "Identical copy also on AWAY"),
+                erase("known.bin", "away", "Identical copy also on AWAY"),
+            ],
+        )
+        .unwrap();
+        let ids: Vec<i64> = db::list_actions(&c, Some("pending"), None, 10).unwrap().iter().map(|a| a.id).collect();
+        db::set_actions_status(&c, &ids, "approved").unwrap();
+        let mut v = mk("vault", "vault", &vault);
+        v.online = true;
+        let (cancel, pause) = no_flags();
+        apply(&db, &NoSink, &v, cancel, pause, &EngineOptions::default());
+        let actions = db::list_actions(&c, None, Some("vault"), 10).unwrap();
+        let result = |rel: &str| actions.iter().find(|a| a.target_rel == rel).map(|a| (a.status.clone(), a.note.clone().unwrap_or_default())).unwrap();
+        for (rel, erased) in [("same.bin", true), ("older.bin", true), ("known.bin", true), ("middle.bin", false), ("rotten.bin", false), ("unread.bin", false)] {
+            assert_eq!(!vault.join(rel).exists(), erased, "{rel}: {:?}", result(rel));
+        }
+        assert!(result("middle.bin").1.contains("different content"), "{:?}", result("middle.bin"));
+        assert_eq!(result("rotten.bin").0, "failed");
+        assert_eq!(result("unread.bin").0, "approved", "waits for the other drive");
+        assert!(result("unread.bin").1.contains("waiting for AWAY"));
+        drop(c);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { api, errorText, type DedupOptions, type DedupScope, type DriveSpace, type DupPair, type DupReport, type FolderView, type LibNode, type LocationKind, type RoutineInput, type SearchFilter, type SpaceReport } from "../api";
-import { formatBytes, formatCount, formatMtime } from "../format";
+import { formatBytes, formatCount, formatMtime, scanPhaseText } from "../format";
 import { locationById, type Store } from "../store";
 import { Empty, Help, KindBadge, OnlineDot, PageHead, Stat } from "../components/ui";
 import Files from "./Files";
@@ -614,6 +614,8 @@ function Dups({ store, filter, setFilter }: { store: Store; filter: DupFilter; s
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [opts, hashing?.done, store.plan]);
 
+  const confirmLikely = () => api.startHashCandidates().catch((e) => store.toast(errorText(e), "error"));
+
   const erase = async (p: DupPair) => {
     try {
       const n = await api.dedupErase(opts, p.key);
@@ -642,7 +644,7 @@ function Dups({ store, filter, setFilter }: { store: Store; filter: DupFilter; s
           {filterLoc && <button className="chip chip-active" onClick={() => setFilter({})} title="Remove this filter">on {filterLoc.name} ✕</button>}
         </div>
         <Help wide>
-          Files are matched by checksum, so only files from a deep scan (or checksummed below) can be found. Devices and the staging drive are left out: their copies are the sources of what the vaults hold.
+          A scan finds likely duplicates by size, then by the start and end of each file. Confirming reads those in full; only then are they listed here. Before anything is erased, both copies must match byte for byte. Devices and the staging drive are left out: their copies are the sources of what the vaults hold.
           <br /><br />
           <b>Keep rule.</b> In each group the app keeps the copy on the folder's assigned vault; else the one outside Unprocessed; else the shortest path; else the {prefs.newest ? "newest" : "oldest"}. Identical folders are shown as one row. Nothing is erased here: each request becomes pending changes with the kept copy recorded, which you approve under Back up, and the files land in the drive's trash folder.
         </Help>
@@ -653,17 +655,17 @@ function Dups({ store, filter, setFilter }: { store: Store; filter: DupFilter; s
           <Stat label="Folder pairs" value={formatCount(report.pairs.length)} sub={`${formatCount(report.groups)} duplicate groups${report.truncated ? ", largest pairs shown" : ""}`} />
           <Stat label="Space you could free" value={formatBytes(report.total_wasted)} sub="keeping one copy of each" />
           <Stat
-            label="Unconfirmed candidates"
-            value={formatCount(report.unhashed_candidates)}
+            label="Likely duplicates"
+            value={formatCount(report.likely)}
             sub={
-              report.unhashed_candidates > 0 ? (
-                hashingLive ? (
-                  <span className="accent">Hashing… {formatCount(hashing.files)} done ({formatBytes(hashing.bytes)}) <button className="btn btn-sm btn-ghost" onClick={() => api.cancelOp("hash-candidates")}>Stop</button></span>
-                ) : (
-                  <button className="btn btn-sm" onClick={() => api.startHashCandidates().catch((e) => store.toast(errorText(e), "error"))}>Checksum them now</button>
-                )
+              hashingLive ? (
+                <span className="accent">{scanPhaseText(hashing, true)} <button className="btn btn-sm btn-ghost" onClick={() => api.cancelOp("hash-candidates")}>Stop</button></span>
+              ) : report.likely_here > 0 ? (
+                <button className="btn btn-sm" title={`Reads ${formatCount(report.likely_here)} files in full (${formatBytes(report.likely_here_bytes)}). Stop and go on any time.`} onClick={confirmLikely}>Confirm {formatBytes(report.likely_here_bytes)}</button>
+              ) : report.likely > 0 ? (
+                "connect their vaults to confirm"
               ) : (
-                "same-size files without a checksum"
+                "none left to confirm"
               )
             }
           />
@@ -680,9 +682,9 @@ function Dups({ store, filter, setFilter }: { store: Store; filter: DupFilter; s
         <div className="muted">Loading…</div>
       ) : report && report.pairs.length === 0 ? (
         <Empty title="No duplicates found">
-          {report.unhashed_candidates > 0
-            ? `${formatCount(report.unhashed_candidates)} files share a size with another file but have no checksum yet. Checksum them to find out.`
-            : prefs.scope === "within" ? "No vault holds the same content twice (among checksummed files)." : "No file sits on two vaults (among checksummed files)."}
+          {report.likely > 0
+            ? `${formatCount(report.likely)} likely duplicates are waiting to be confirmed.`
+            : prefs.scope === "within" ? "No vault holds the same content twice." : "No file sits on two vaults."}
         </Empty>
       ) : (
         report && (

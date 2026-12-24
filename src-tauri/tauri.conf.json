@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Vault Backup",
-  "version": "1.0.5",
+  "version": "1.0.6",
   "identifier": "com.zaidseni.vaultbackup",
   "build": {
     "beforeDevCommand": "npm run dev",

@@ -313,7 +313,7 @@ function ChangeLog({ store }: { store: Store }) {
             <option value="release">Releases</option>
             <option value="mismatch">Changed on the drive</option>
           </select>
-          <label className="check"><input type="checkbox" checked={onlyUndoable} onChange={(e) => setOnlyUndoable(e.target.checked)} /> Still undoable</label>
+          <label className="check nowrap"><input type="checkbox" checked={onlyUndoable} onChange={(e) => setOnlyUndoable(e.target.checked)} /> Still undoable</label>
           {session != null && <button className="btn btn-sm btn-ghost" onClick={() => setSession(null)}>Session {session} × </button>}
           <Help>Every change the app made to a file, newest first. Undo puts back what a replace or erase displaced (from the drive's trash) or moves a copied file to the trash. An undo is itself a change in the log. "Gone" means the trash that held the file was emptied; "Changed on the drive" rows are verification mismatches, which the drive made and only another copy can undo.</Help>
         </div>

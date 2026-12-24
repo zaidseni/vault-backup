@@ -401,7 +401,7 @@ pub fn space_report(conn: &Connection, locs: &[Location]) -> Result<SpaceReport>
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         let (pending_files, pending_bytes): (i64, i64) = conn.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(size), 0) FROM actions WHERE kind IN ('delete','release') AND target_location_id = ?1 AND status IN ('pending','approved')",
+            "SELECT COUNT(*), COALESCE(SUM(size), 0) FROM actions WHERE kind IN ('delete','release') AND target_location_id = ?1 AND status IN ('pending','scheduled','approved')",
             params![l.id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
@@ -534,7 +534,7 @@ fn pair_matches(opts: &DedupOptions, keep: &Copy, other: &Copy) -> bool {
 pub fn dedup_pairs(conn: &Connection, opts: &DedupOptions, locs: &[Location], limit: usize) -> Result<DupReport> {
     let name_of = |id: &str| locs.iter().find(|l| l.id == id).map(|l| l.name.clone()).unwrap_or_else(|| id.to_string());
     let mut proposed: HashSet<(String, String)> = HashSet::new();
-    let mut pst = conn.prepare("SELECT target_location_id, target_rel FROM actions WHERE kind = 'delete' AND status IN ('pending','approved')")?;
+    let mut pst = conn.prepare("SELECT target_location_id, target_rel FROM actions WHERE kind = 'delete' AND status IN ('pending','scheduled','approved')")?;
     for row in pst.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
         let (l, rel) = row?;
         proposed.insert((l, norm(&rel).to_lowercase()));

@@ -128,7 +128,8 @@ CREATE TABLE IF NOT EXISTS routines (
     reason TEXT NOT NULL DEFAULT '',
     last_run TEXT,
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    last_fired TEXT
 );
 CREATE TABLE IF NOT EXISTS folder_vaults (
     folder TEXT PRIMARY KEY,
@@ -355,6 +356,10 @@ fn migrate(c: &Connection) -> Result<()> {
         if !has_column(c, "actions", col)? {
             c.execute_batch(&format!("ALTER TABLE actions ADD COLUMN {col} TEXT"))?;
         }
+    }
+    // When a routine's trigger last opened (v6, M20).
+    if !has_column(c, "routines", "last_fired")? {
+        c.execute_batch("ALTER TABLE routines ADD COLUMN last_fired TEXT")?;
     }
     // The old backup rules become routines (v6, M19).
     match crate::routines::migrate_rules(c) {
@@ -607,7 +612,7 @@ pub fn reset_records(c: &Connection, id: &str) -> Result<()> {
     c.execute("DELETE FROM mismatches WHERE location_id=?1", params![id])?;
     // The change log keeps its rows: they say what happened, the drive name becomes "a removed drive".
     c.execute(
-        "DELETE FROM actions WHERE (target_location_id=?1 OR source_location_id=?1) AND status IN ('pending','approved')",
+        "DELETE FROM actions WHERE (target_location_id=?1 OR source_location_id=?1) AND status IN ('pending','scheduled','approved')",
         params![id],
     )?;
     Ok(())
@@ -1198,11 +1203,16 @@ pub fn plan_summary(c: &Connection, locs: &[Location]) -> Result<PlanSummary> {
         .collect();
     targets.sort_by_key(|l| (order(&l.kind), l.name.to_lowercase()));
     for l in targets {
-        let mut vp = TargetPlan { location_id: l.id.clone(), name: l.name.clone(), kind: l.kind.clone(), online: l.online, pending: 0, approved: 0, bytes: 0, copies: 0, copy_bytes: 0, replaces: 0, erases: 0, releases: 0, conflicts: 0 };
+        let mut vp = TargetPlan { location_id: l.id.clone(), name: l.name.clone(), kind: l.kind.clone(), online: l.online, pending: 0, approved: 0, bytes: 0, copies: 0, copy_bytes: 0, replaces: 0, erases: 0, releases: 0, conflicts: 0, scheduled: 0, scheduled_bytes: 0 };
         for (_, status, kind, n, bytes) in rows.iter().filter(|r| r.0 == l.id) {
             match status.as_str() {
                 "pending" => { vp.pending += n; vp.bytes += bytes; }
                 "approved" => { vp.approved += n; vp.bytes += bytes; }
+                "scheduled" => {
+                    vp.scheduled += n;
+                    vp.scheduled_bytes += bytes;
+                    continue;
+                }
                 _ => continue,
             }
             match kind.as_str() {
@@ -1216,6 +1226,7 @@ pub fn plan_summary(c: &Connection, locs: &[Location]) -> Result<PlanSummary> {
         }
         summary.pending += vp.pending;
         summary.approved += vp.approved;
+        summary.scheduled += vp.scheduled;
         summary.targets.push(vp);
     }
     summary.done = rows.iter().filter(|r| r.1 == "done").map(|r| r.3).sum();

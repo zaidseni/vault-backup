@@ -20,6 +20,7 @@ const STEPS: { id: StepId; label: string }[] = [
 
 const FILTERS: { value: ActionStatus | ""; label: string }[] = [
   { value: "pending", label: "Waiting for decision" },
+  { value: "scheduled", label: "Scheduled" },
   { value: "approved", label: "Approved" },
   { value: "rejected", label: "Rejected" },
   { value: "failed", label: "Failed" },
@@ -47,6 +48,11 @@ function groupByRoutine(actions: Action[], lookup: (id: string | null | undefine
     groups.push({ key: `r:${id}`, routine: lookup(id) ?? null, rows });
   }
   return groups;
+}
+
+/** Still open: waiting for the owner, or for its routine's moment. */
+function undecided(a: Action): boolean {
+  return a.status === "pending" || a.status === "scheduled";
 }
 
 function plural(n: number, one: string, many = `${one}s`): string {
@@ -182,10 +188,11 @@ export default function Pending({ store }: { store: Store }) {
   const dayLine = rec?.backup_day ? "Today is a backup day." : rec?.next_backup_day ? `Next backup day: ${dayLabel(rec.next_backup_day)}.` : "No backup day chosen (Routines tab).";
 
   // --- one line per step, for the rail and the folded sections
+  const toDecide = decideTargets.reduce((s, t) => s + t.pending, 0);
   const summary: Record<StepId, string> = {
     connect: targets.length === 0 ? "No vault registered yet" : online.length === 0 ? (nextToConnect.length ? `Connect ${list(nextToConnect.map((t) => t.name))}` : "No vault connected") : `${online.length} of ${targets.length} connected`,
     scan: scanning.length > 0 ? `Scanning ${list(scanning.map(([id]) => (id === "candidates" ? "duplicate candidates" : locationById(store, id)?.name ?? id)))}` : online.length === 0 ? "Waits for a drive" : "Nothing scanning",
-    decide: decideTargets.length > 0 ? `${plural(decideTargets.reduce((s, t) => s + t.pending, 0), "change")} wait for you on ${list(decideTargets.map((t) => t.name))}` : waitingOffline.length > 0 && online.length === 0 ? `${plural(waitingOffline.reduce((s, t) => s + t.pending, 0), "change")} wait on drives that are not connected` : "Nothing to decide",
+    decide: decideTargets.length > 0 ? `${plural(toDecide, "change")} ${toDecide === 1 ? "waits" : "wait"} for you on ${list(decideTargets.map((t) => t.name))}` : waitingOffline.length > 0 && online.length === 0 ? `${plural(waitingOffline.reduce((s, t) => s + t.pending, 0), "change")} wait on drives that are not connected` : "Nothing to decide",
     copy: applying.length > 0 ? `Applying on ${list(applying.map((t) => t.name))}` : ruleRuns.length > 0 ? `${plural(ruleRuns.length, "manual job")} copying` : applyReady.length > 0 ? `${plural(applyReady.reduce((s, t) => s + t.approved, 0), "approved change")} ready to apply` : "Nothing to copy",
     eject: online.filter((t) => t.kind !== "cloud").length > 0 ? `${plural(online.filter((t) => t.kind !== "cloud").length, "drive")} connected` : waitingOffline.length > 0 ? "Waits for the next drive" : "Done for today",
   };
@@ -334,6 +341,14 @@ export default function Pending({ store }: { store: Store }) {
                   <button className="btn btn-sm btn-ghost" onClick={() => setReviewVault(reviewVault === t.location_id ? null : t.location_id)}>{reviewVault === t.location_id ? "Hide list" : "Look"}</button>
                 </div>
               ))}
+              {targets.filter((t) => t.scheduled > 0).map((t) => (
+                <div key={`s:${t.location_id}`} className="card"><div className="card-head">
+                  <OnlineDot online={t.online} />
+                  <span className="small muted" title="From routines that act without asking; each waits for its moment and its drives">{plural(t.scheduled, "change")} on <b>{t.name}</b> {t.scheduled === 1 ? "runs" : "run"} by {t.scheduled === 1 ? "itself" : "themselves"} ({formatBytes(t.scheduled_bytes)}).</span>
+                  <span className="grow" />
+                  <button className="btn btn-sm btn-ghost" onClick={() => { setFilter("scheduled"); setReviewVault(t.location_id); }}>Look</button>
+                </div></div>
+              ))}
               {decideTargets.length === 0 && applyReady.length === 0 && waitingOffline.length === 0 && (
                 <div className="small muted">Nothing to decide.</div>
               )}
@@ -375,10 +390,10 @@ export default function Pending({ store }: { store: Store }) {
                                       <span className="muted"> · {g.rows.length} change{g.rows.length === 1 ? "" : "s"}</span>
                                     </span>
                                     <span className="row nowrap">
-                                      {g.rows.some((a) => a.status === "pending") && (
+                                      {g.rows.some(undecided) && (
                                         <>
-                                          <button className="btn btn-sm" disabled={busy} title="Approve this routine's changes on this drive" onClick={() => act(() => api.setActionsStatus(g.rows.filter((a) => a.status === "pending").map((a) => a.id), "approved"))}>Approve all</button>
-                                          <button className="btn btn-sm btn-ghost" disabled={busy} title="Reject them this time; the routine stays and proposes again after the next scan" onClick={() => act(() => api.setActionsStatus(g.rows.filter((a) => a.status === "pending").map((a) => a.id), "rejected"))}>Skip this time</button>
+                                          <button className="btn btn-sm" disabled={busy} title="Approve this routine's changes on this drive" onClick={() => act(() => api.setActionsStatus(g.rows.filter(undecided).map((a) => a.id), "approved"))}>Approve all</button>
+                                          <button className="btn btn-sm btn-ghost" disabled={busy} title="Reject them this time; the routine stays and proposes again after the next scan" onClick={() => act(() => api.setActionsStatus(g.rows.filter(undecided).map((a) => a.id), "rejected"))}>Skip this time</button>
                                         </>
                                       )}
                                       {g.routine && <button className="btn btn-sm btn-ghost" onClick={() => { store.setFocusRoutine(g.routine!.id); store.go("routines"); }}>Edit routine</button>}
@@ -407,7 +422,7 @@ export default function Pending({ store }: { store: Store }) {
                                   <button className="btn btn-sm btn-ghost danger" disabled={busy} title="Replace the vault's copy with this one; the vault's copy goes to the trash first" onClick={() => act(() => api.setActionsStatus([a.id], "approved"))}>Replace anyway</button>
                                 </>
                               )}
-                              {a.status === "pending" && a.kind !== "conflict" && (
+                              {undecided(a) && a.kind !== "conflict" && (
                                 <>
                                   <button className="btn btn-sm" disabled={busy} onClick={() => act(() => api.setActionsStatus([a.id], "approved"))}>Approve</button>{" "}
                                   <button className="btn btn-sm btn-ghost" disabled={busy} onClick={() => act(() => api.setActionsStatus([a.id], "rejected"))}>Reject</button>
@@ -485,13 +500,13 @@ export default function Pending({ store }: { store: Store }) {
               {online.filter((t) => t.kind !== "cloud").map((t) => {
                 const blocked = ejectBlocked(t.location_id);
                 const scanningIt = store.scans[t.location_id] && !store.scans[t.location_id].done;
-                const undecided = t.pending > 0 || t.approved > 0;
+                const waits = t.pending > 0 || t.approved > 0;
                 return (
                   <div key={t.location_id} className="target-row">
                     <OnlineDot online />
                     <b>{t.name}</b>
                     <KindBadge kind={t.kind} />
-                    <span className="small muted ellipsis">{blocked ? "busy writing" : scanningIt ? "scanning" : undecided ? `${plural(t.pending + t.approved, "change")} still waiting` : "done"}</span>
+                    <span className="small muted ellipsis">{blocked ? "busy writing" : scanningIt ? "scanning" : waits ? `${plural(t.pending + t.approved, "change")} still waiting` : "done"}</span>
                     <span className="grow" />
                     <button className="btn btn-sm" disabled={!!blocked} title="Stop the app's work on it and eject it, with or without refreshing its record" onClick={() => disconnect(t)}>Safe disconnect</button>
                   </div>

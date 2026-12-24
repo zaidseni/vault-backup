@@ -1398,7 +1398,7 @@ pub fn run_routine(app: AppHandle, state: State<AppState>, id: String) -> CmdRes
     let now = db::now();
     let n = conn
         .execute(
-            "UPDATE actions SET status = 'approved', updated_at = ?2 WHERE status = 'pending' AND routine_id = ?1 AND kind <> 'conflict' AND (due_at IS NULL OR due_at <= ?2)",
+            "UPDATE actions SET status = 'approved', updated_at = ?2 WHERE status IN ('pending', 'scheduled') AND routine_id = ?1 AND kind <> 'conflict' AND (due_at IS NULL OR due_at <= ?2)",
             rusqlite::params![id, now],
         )
         .map_err(err)?;

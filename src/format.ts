@@ -117,6 +117,8 @@ export function actionStatusLabel(status: string): string {
   switch (status) {
     case "pending":
       return "Waiting for your decision";
+    case "scheduled":
+      return "Scheduled";
     case "approved":
       return "Approved";
     case "rejected":

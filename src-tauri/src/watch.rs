@@ -14,6 +14,8 @@ use tauri::{AppHandle, Emitter, Manager};
 
 const POLL: Duration = Duration::from_secs(2);
 const SETTLE: Duration = Duration::from_secs(6);
+/// Passes between two looks at the routines' triggers (about half a minute).
+const TRIGGER_TICKS: u64 = 15;
 
 /// Requests from other threads to the watcher loop.
 enum Cmd {
@@ -227,6 +229,7 @@ fn run(app: AppHandle) -> Result<()> {
             if l.online && !was {
                 plan_dirty = true;
                 online.insert(l.id.clone());
+                crate::triggers::forget_attempts();
                 let report = ops::on_attached(&app, l);
                 if crate::roles::is_watched(&l.kind) {
                     let root = PathBuf::from(&l.root_path);
@@ -301,6 +304,13 @@ fn run(app: AppHandle) -> Result<()> {
             // Online state changes what the planner proposes (direct copies
             // while the staging drive is away, suggested vaults).
             ops::rebuild_plan(&app);
+        }
+        // Routines whose moment has come, and released work whose drives are
+        // connected and free.
+        if plan_dirty || ticks % TRIGGER_TICKS == 0 {
+            if let Err(e) = crate::triggers::tick(&app, &locs) {
+                eprintln!("routine triggers: {e}");
+            }
         }
         known_mounts = mounts;
         first = false;

@@ -284,6 +284,7 @@ ul.plain { list-style: none; margin: 0; padding: 0; display: flex; flex-directio
 .assign-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 10px; margin-top: 10px; }
 .assign-grid label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
 .status-pending { color: var(--accent); }
+.status-scheduled { color: var(--muted); }
 .status-approved { color: var(--ok); }
 .status-rejected { color: var(--muted); }
 tr.muted td { opacity: .6; }
@@ -385,7 +386,7 @@ tr.muted td { opacity: .6; }
 .chip-static b { font-weight: 600; margin-left: 2px; }
 .lib-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: flex-end; }
 .lib-table td { vertical-align: middle; }
-.lib-table th:first-child { width: 40%; }
+.lib-table th:first-child:not(.sel-col), .lib-table .sel-col + th { width: 40%; }
 .lib-name { min-width: 220px; overflow-wrap: anywhere; }
 .lib-dir .lib-name { font-weight: 600; }
 .link-btn { background: none; border: 0; color: inherit; cursor: pointer; padding: 0; text-align: left; font: inherit; }
@@ -441,6 +442,7 @@ tr.muted td { opacity: .6; }
 /* ---- long names never stretch their box: clipping needs a shrinkable parent ---- */
 .ellipsis { display: block; min-width: 0; max-width: 100%; }
 span.ellipsis { display: inline-block; vertical-align: bottom; }
+td.ellipsis { display: table-cell; }
 .panel-grid > *, .op-row > *, .row > .grow, .card > *, .pair-text > * { min-width: 0; }
 .row.wrap { flex-wrap: wrap; }
 .mono.ellipsis, dd.mono { overflow-wrap: anywhere; }
@@ -506,7 +508,6 @@ span.ellipsis { display: inline-block; vertical-align: bottom; }
 
 /* ---- Find: search first; the copier as a sheet ---- */
 .find { display: flex; flex-direction: column; gap: 14px; }
-.find-input { font-size: 16px; padding: 12px 16px; border-radius: 12px; width: 100%; box-sizing: border-box; }
 .lib-table .sel-col { width: 28px; padding-right: 0; }
 .lib-table tr.sel td { background: rgba(92,200,255,.10); }
 .link-btn.ellipsis { display: inline-block; vertical-align: bottom; }
@@ -536,7 +537,8 @@ span.ellipsis { display: inline-block; vertical-align: bottom; }
 /* ---- Change log ---- */
 .table.changes { table-layout: fixed; }
 .table.changes td.ellipsis { max-width: 0; }
-.table.changes th:nth-child(4) { width: 32%; }
+.table.changes th:nth-child(1) { width: 128px; }
+.table.changes th:nth-child(4) { width: 30%; }
 .table.changes tr.muted td { color: var(--muted); }
 .nowrap { white-space: nowrap; }
 
@@ -652,7 +654,6 @@ input, select, textarea { padding: 5px 8px; border-radius: 6px; }
 
 /* Find */
 .find { gap: 10px; }
-.find-input { font-size: 14px; padding: 7px 12px; border-radius: 8px; }
 .lib { grid-template-columns: 210px minmax(0, 1fr); gap: 12px; }
 .tree { padding: 4px; max-height: calc(100vh - 160px); font-size: 12.5px; }
 .tree-tog { height: 22px; }
@@ -742,7 +743,12 @@ th.sortable.on { color: var(--text); }
 .ctx-sep { border-top: 1px solid var(--line); margin: 4px 6px; }
 
 /* ---- Routines (v6, M19) ---- */
+.table.routines { table-layout: fixed; }
 .table.routines td { vertical-align: middle; }
+.table.routines .col-matches { width: 128px; }
+.table.routines .col-runs { width: 156px; }
+.table.routines .col-act { width: 116px; }
+.routine-line { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .table.routines .sel-col { width: 28px; padding-right: 0; }
 .table.routines tr.muted td { color: var(--muted); }
 .table.routines tr.muted .name { color: var(--muted); }
@@ -754,6 +760,7 @@ th.sortable.on { color: var(--text); }
 .sheet.sheet-narrow { width: min(760px, 92vw); }
 .sheet.routine-editor { width: min(1100px, 96vw); gap: 14px; }
 .sheet kbd { font: inherit; font-size: 10.5px; color: var(--muted); border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; margin-left: 4px; }
+.sheet .btn-primary kbd { color: inherit; border-color: currentColor; opacity: .8; }
 .clauses { display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg-2); }
 .clause { display: grid; grid-template-columns: 150px minmax(0, 1fr); gap: 12px; padding: 10px 14px; border-top: 1px solid var(--line); align-items: start; }
 .clause:first-child { border-top: 0; }
@@ -766,11 +773,35 @@ th.sortable.on { color: var(--text); }
 .clause-body .chips { gap: 4px; }
 .clause-body .chip { padding: 3px 9px; font-size: 12px; }
 .preview { display: flex; flex-direction: column; gap: 8px; }
-.preview-table td.ellipsis { max-width: 0; }
+.preview-table td.ellipsis { display: table-cell; max-width: none; }
 .preview-table { table-layout: fixed; }
 .preview-table th:first-child { width: 48%; }
 .routine-group td { background: var(--bg-3); padding: 5px 10px; font-size: 12.5px; }
 .routine-group .ellipsis { min-width: 0; }
-.chip-rows { display: flex; flex-direction: column; gap: 6px; }
-.chip-label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; width: 56px; flex: none; }
-.chip-gap { width: 10px; flex: none; }
+
+/* Find: one box; filters in use sit in it as tokens, the rest behind Filter. */
+.findbar { position: relative; }
+.findbox { display: flex; align-items: center; gap: 6px; height: 36px; box-sizing: border-box; padding: 0 4px 0 8px; background: var(--bg-2); border: 1px solid var(--line); border-radius: 8px; cursor: text; }
+.findbox:focus-within { border-color: var(--accent-2); }
+.findbox input { flex: 1; min-width: 140px; height: 100%; padding: 0 4px; border: 0; outline: none; background: none; color: var(--text); font: inherit; font-size: 14px; }
+.ftoken { display: inline-flex; align-items: center; height: 24px; max-width: 220px; border-radius: 6px; background: var(--bg-3); font-size: 12.5px; flex: 0 1 auto; min-width: 48px; }
+.ftoken button, .findbox-btn, .fopt, .fhints button { font: inherit; font-size: 12.5px; color: var(--text); background: none; border: 0; cursor: pointer; }
+.ftoken-text { padding: 0 0 0 8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ftoken .ftoken-x { padding: 0 7px 0 5px; color: var(--muted); }
+.ftoken .ftoken-x:hover { color: var(--text); }
+.findbox-btn { height: 26px; padding: 0 10px; border-radius: 6px; color: var(--muted); flex: none; }
+.findbox-btn:hover, .findbox-btn.on { background: var(--bg-3); color: var(--text); }
+.findbox-btn.filter { color: var(--text); }
+.fpanel, .fhints { position: absolute; top: 40px; z-index: 30; background: var(--bg-2); border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 10px 28px var(--shadow); }
+.fpanel { right: 0; width: min(560px, 100%); box-sizing: border-box; padding: 12px 14px; display: grid; grid-template-columns: 64px minmax(0, 1fr); gap: 8px 10px; align-items: baseline; }
+.fpanel-l { font-size: 12.5px; color: var(--muted); }
+.fpanel > div { display: flex; flex-wrap: wrap; gap: 2px; }
+.fopt { padding: 3px 8px; border-radius: 6px; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fopt:hover { background: var(--bg-3); }
+.fopt.on { background: var(--accent-2); color: #fff; }
+.fopt.off:not(.on) { color: var(--muted); }
+.fopt-n { margin-left: 6px; font-size: 11.5px; opacity: .65; }
+.fhints { left: 0; min-width: 240px; padding: 4px; display: flex; flex-direction: column; }
+.fhints button { display: flex; align-items: center; gap: 8px; padding: 5px 8px; border-radius: 6px; text-align: left; }
+.fhints button.on, .fhints button:hover { background: var(--bg-3); }
+.fhints kbd { margin-left: auto; font: inherit; font-size: 10.5px; color: var(--muted); border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; }

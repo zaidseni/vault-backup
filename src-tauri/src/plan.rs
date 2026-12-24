@@ -188,12 +188,9 @@ pub fn rebuild_with(db: &Db, locs: Vec<Location>) -> Result<usize> {
     out.retain(|a| seen.insert((a.kind.clone(), a.target_location_id.clone(), a.target_rel.clone(), a.source_location_id.clone())));
     cap_fairly(&mut out, MAX_ACTIONS);
     let n = db::replace_pending_actions(&conn, &out)?;
-    // A routine set to act without asking has its changes approved as soon
-    // as they are planned; conflicts still wait for the owner.
-    let ts = db::now();
-    for id in ctx.router.unattended() {
-        conn.execute("UPDATE actions SET status = 'approved', updated_at = ?2 WHERE status = 'pending' AND routine_id = ?1 AND kind <> 'conflict'", params![id, ts])?;
-    }
+    // Routines that act without asking: their changes wait for the trigger,
+    // not for the owner.
+    crate::triggers::schedule_plan(&conn, &locs)?;
     Ok(n)
 }
 
@@ -930,7 +927,8 @@ mod tests {
         // pass (its keeper is the other copy, which the planner's own
         // duplicate erase already lists against this one).
         assert_eq!(erases.len(), 2, "{erases:?}");
-        assert!(erases.iter().all(|a| a.status == "approved" && a.due_at.is_none()));
+        // Not asking was refused: without the condition it may take the only copy.
+        assert!(erases.iter().all(|a| a.status == "pending" && a.due_at.is_none()));
         let lone = find(&actions, "delete", "vaulta", "Pictures/Screenshots/lone.png").unwrap();
         assert_eq!(lone.source_location_id, "vaulta", "stands for itself");
         assert!(lone.reason.contains("no other copy"));

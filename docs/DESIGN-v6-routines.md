@@ -1,6 +1,6 @@
 # Design v6 draft: Routines, the backup rule as a tool
 
-Date: 2026-12-23. Status: M18 (the model, matcher, planner routing, scheduled erasures and preview) built 2026-12-23; see section 12.
+Date: 2026-12-23. Status: M18 (the model), M19 (the tab, editor and templates) and M20 (triggers) are built; see sections 12 to 14.
 
 ## 0. What prompted it
 
@@ -375,3 +375,47 @@ own.
   scan row, closed when the record is written, so the drive counts as
   scanned while the checksums (a second, deep row) run; an incomplete walk
   skips the checksums.
+
+## 14. Built as M20 (2026-12-24)
+
+Triggers decide when a routine that acts without asking does its work
+(`src-tauri/src/triggers.rs`).
+
+- **Scheduled.** The planner lists such a routine's changes as `scheduled`,
+  a status of their own: not waiting for the owner, not yet approved. The
+  trigger releases them (`approved`), and the drives that hold released
+  work are started. Up to M19 every trigger but "asking first" was approved
+  at planning, "only when I run it" included. Changing a routine's trigger
+  or its asking takes back what the old setting released.
+- **When connected**: released at planning. **After every scan**: released
+  when a drive in the routine's scope has been scanned. **On backup days**:
+  all day on the day; a missed day is made up for within six days, once.
+  **Once a day, from HH:MM**: the first moment from then on that day at
+  which its drives are connected and something waits. **When free space is
+  under N GB** (erase only). **Only when I run it**: Run now.
+- **Starting.** The drive watcher looks every half minute, and at once when
+  a drive comes or goes, for released work whose drives are connected and
+  free (not being scanned, written to or ejected). So a vault plugged in
+  after the device, or busy with its checksums, still gets its copies. A
+  change that did not go through is not tried again for six hours, or until
+  a drive is connected.
+- **Asking first**: the changes wait in Changes whatever the trigger; a set
+  time or low space sends a reminder, once a day.
+- **Erasing without asking** needs the condition "already on a vault" (or
+  on two, or staged and on a vault); without it the routine asks first, and
+  the editor says why. An erase with no other copy to stand on is never
+  released by a trigger. Question 3 of section 11, decided that way. One
+  routine erases at most 5,000 files or 50 GB a day (constants, no setting).
+- **Low space** releases the longest-unchanged files first, and only as much
+  as is missing after counting the drive's trash: an erase moves files to
+  the trash of the same drive, so space comes back when that is emptied, and
+  the notice says so.
+- **Skip** has no moment and no asking; the editor hides the When row.
+- **Screen.** The list fits beside Backup days (Matches with what waits,
+  Runs with the next day; Edit moved into the row menu, double-click edits).
+  Changes has a Scheduled line and filter. Not built: a setting for the cap,
+  a pause per drive.
+- **Find.** The chip rows became one box: filters in use sit in it as
+  tokens, the others behind **Filter** (Alt+Down). A typed word that names a
+  filter (`photos`, `week`, `>500mb`, a drive) offers it, Tab takes it;
+  Backspace in the empty box drops the last one.

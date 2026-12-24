@@ -21,6 +21,7 @@ mod schedule;
 mod sync;
 mod trash;
 mod tray;
+mod triggers;
 mod undo;
 mod watch;
 mod worker;

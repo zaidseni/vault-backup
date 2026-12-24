@@ -1,11 +1,11 @@
 //! What a device needs after a scan (design v4 §8, v6): the vault the app
 //! would suggest for a folder, the report sent to the window, the approvals
-//! a "copy now" makes, and the routines that run unattended. The backup
+//! a "copy now" makes. The backup
 //! rules themselves live in `routines` since v6; `migrate_rules` moved the
 //! old `rules` rows there.
 
 use crate::models::*;
-use crate::{db, layout, library, ops, roles, routines, AppState};
+use crate::{db, layout, library, roles, routines, AppState};
 use anyhow::{anyhow, Result};
 use rusqlite::{params, Connection};
 use std::collections::HashMap;
@@ -89,7 +89,7 @@ pub fn device_folders(conn: &Connection, device_id: &str) -> Result<Vec<String>>
 pub fn approve_device_actions(conn: &Connection, device_id: &str, target_id: &str, folder: Option<&str>) -> Result<usize> {
     let prefix = folder.map(like_prefix);
     let n = conn.execute(
-        "UPDATE actions SET status = 'approved', updated_at = ?4 WHERE status = 'pending' AND kind IN ('copy','replace')
+        "UPDATE actions SET status = 'approved', updated_at = ?4 WHERE status IN ('pending','scheduled') AND kind IN ('copy','replace')
          AND source_location_id = ?1 AND target_location_id = ?2 AND (?3 IS NULL OR source_rel LIKE ?3 ESCAPE '\\')",
         params![device_id, target_id, prefix, db::now()],
     )?;
@@ -144,7 +144,7 @@ pub fn device_report(conn: &Connection, locs: &[Location], device_id: &str) -> R
     }
     let mut st = conn.prepare(
         "SELECT target_location_id, COUNT(*), COALESCE(SUM(size), 0) FROM actions
-         WHERE source_location_id = ?1 AND status IN ('pending','approved') AND kind IN ('copy','replace') GROUP BY target_location_id",
+         WHERE source_location_id = ?1 AND status IN ('pending','scheduled','approved') AND kind IN ('copy','replace') GROUP BY target_location_id",
     )?;
     let mut targets = Vec::new();
     for row in st.query_map(params![device_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))? {
@@ -177,36 +177,14 @@ pub fn resolved_locations(conn: &Connection) -> Result<Vec<Location>> {
 }
 
 /// After a device scan and the plan rebuild that follows it: suggest
-/// routines for new folders, start the drives that hold work approved for
-/// routines that run without asking, and tell the window what the device
-/// needs.
+/// routines for new folders and tell the window what the device needs.
+/// (`triggers::after_scan` starts the routines that act without asking.)
 pub fn after_device_scan(app: &AppHandle, device: &Location) {
     let Some(state) = app.try_state::<AppState>() else { return };
     let Ok(conn) = state.db.conn() else { return };
     let Ok(locs) = resolved_locations(&conn) else { return };
     if let Err(e) = routines::sync_suggestions(&conn, &locs) {
         eprintln!("routine suggestions failed: {e}");
-    }
-    // Routines that act without asking: their copies were approved when
-    // the plan was rebuilt; start the drives that hold work for them.
-    let mut started: Vec<(Location, usize)> = Vec::new();
-    if let Ok(mut st) = conn.prepare(
-        "SELECT a.target_location_id, COUNT(*) FROM actions a JOIN routines r ON r.id = a.routine_id
-         WHERE a.status = 'approved' AND r.ask_first = 0 AND a.source_location_id = ?1 GROUP BY a.target_location_id",
-    ) {
-        if let Ok(rows) = st.query_map(params![device.id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))) {
-            for (tid, n) in rows.flatten() {
-                let Some(t) = locs.iter().find(|l| l.id == tid && l.online) else { continue };
-                started.push((t.clone(), n as usize));
-            }
-        }
-    }
-    for (vault, files) in started {
-        let message = match ops::start_apply(app, vault.clone()) {
-            Ok(_) => format!("Routine: copying {files} files from {} to {}.", device.name, vault.name),
-            Err(e) => format!("Routine: {files} files from {} approved for {}; they will be copied when it is free ({e}).", device.name, vault.name),
-        };
-        let _ = app.emit("rule-run", &message);
     }
     match device_report(&conn, &locs, &device.id) {
         Ok(report) => {

@@ -177,9 +177,9 @@ export default function Routines({ store }: { store: Store }) {
   const dismissed = routines?.filter((r) => r.status === "dismissed") ?? [];
 
   const menuFor = (r: Routine): MenuItem[] => {
-    const canRun = r.status === "active" && r.enabled;
+    const canRun = r.status === "active" && r.enabled && r.action.kind !== "skip";
     return [
-      { label: "Run now", primary: true, disabled: busy || !canRun, title: canRun ? "Approve what it matches right now and start copying" : "Paused", onClick: () => run(r) },
+      { label: "Run now", primary: true, disabled: busy || !canRun, title: canRun ? "Approve what it matches right now and start copying" : r.action.kind === "skip" ? "A Skip is always on; there is nothing to run" : "Paused", onClick: () => run(r) },
       { label: "Edit", disabled: busy, onClick: () => setEditing(toInput(r)) },
       { label: r.status === "paused" ? "Resume" : "Pause", disabled: busy, onClick: () => pause(r) },
       { label: "Duplicate", disabled: busy, onClick: () => duplicate(r) },
@@ -239,7 +239,7 @@ export default function Routines({ store }: { store: Store }) {
                 ) : (
                   <table className="table compact routines">
                     <thead>
-                      <tr><th className="sel-col" title="On / paused"></th><th>Routine</th><th className="right">Matches</th><th className="right">Waiting</th><th>Runs</th><th>Last change</th><th></th></tr>
+                      <tr><th className="sel-col" title="On / paused"></th><th>Routine</th><th className="right col-matches">Matches</th><th className="col-runs">Runs</th><th className="col-act"></th></tr>
                     </thead>
                     <tbody>
                       {listed.map((r) => {
@@ -251,16 +251,19 @@ export default function Routines({ store }: { store: Store }) {
                             <td className="sel-col"><input type="checkbox" checked={r.status === "active" && r.enabled} disabled={busy} title={r.status === "paused" ? "Paused: switch on" : "On: switch off"} onChange={() => pause(r)} /></td>
                             <td>
                               <div className="row nowrap"><span className="name" title={r.name} style={{ "--name-w": "260px" } as React.CSSProperties}>{r.name}</span>{r.shadowed_by && <span className="badge badge-warn" title={`Never reached: "${r.shadowed_by}" above it matches the same files first`}>shadowed</span>}{r.paused_reason && <span className="badge badge-ignored" title={r.paused_reason}>waiting</span>}</div>
-                              <div className="small muted ellipsis routine-sentence" title={r.sentence}>{r.sentence}</div>
+                              <div className="small muted routine-line" title={r.sentence}>{r.sentence}</div>
                             </td>
-                            <td className="right nowrap small" title={st ? `${formatCount(st.files)} files on the last scans` : "counting…"}>{st ? <>{formatCount(st.files)} <span className="muted">· {formatBytes(st.bytes)}</span></> : <span className="muted">…</span>}</td>
-                            <td className="right nowrap small">{!counts ? <span className="muted">—</span> : !st ? <span className="muted">…</span> : st.waiting_files > 0 ? <><b>{formatCount(st.waiting_files)}</b> <span className="muted">· {formatBytes(st.waiting_bytes)}</span></> : <span className="muted">all on a vault</span>}</td>
-                            <td className="small muted nowrap">{triggerWords(r)}{r.ask_first ? "" : " · no asking"}</td>
-                            <td className="small muted nowrap">{st?.last_change ? timeAgo(st.last_change) : r.last_run ? timeAgo(r.last_run) : "never"}</td>
+                            <td className="right nowrap small" title={st ? `${formatCount(st.files)} files on the last scans` : "counting…"}>
+                              {st ? <>{formatCount(st.files)} <span className="muted">· {formatBytes(st.bytes)}</span></> : <span className="muted">…</span>}
+                              {counts && st && st.files > 0 && <div className="muted">{st.waiting_files > 0 ? <><b className="accent">{formatCount(st.waiting_files)}</b> waiting</> : "all on a vault"}</div>}
+                            </td>
+                            <td className="small muted" title={st?.last_change ? `Last change ${timeAgo(st.last_change)}` : r.last_run ? `Last run ${timeAgo(r.last_run)}` : "Has not changed anything yet"}>
+                              <div className="ellipsis">{triggerWords(r)}</div>
+                              {!off && r.next_run ? <div className="ellipsis">next {dayLabel(r.next_run)}</div> : (st?.last_change ?? r.last_run) ? <div className="ellipsis">last {timeAgo(st?.last_change ?? r.last_run)}</div> : null}
+                            </td>
                             <td className="nowrap right">
-                              <button className="btn btn-sm" disabled={busy || off} title="Approve what it matches right now and start copying" onClick={() => run(r)}>Run now</button>{" "}
-                              <button className="btn btn-sm btn-ghost" disabled={busy} onClick={() => setEditing(toInput(r))}>Edit</button>{" "}
-                              <button className="btn btn-sm btn-ghost" disabled={busy} title="More: pause, duplicate, move, remove" onClick={(e) => ctx.open(e, menuFor(r))}>⋯</button>
+                              {r.action.kind !== "skip" && <button className="btn btn-sm" disabled={busy || off} title="Approve what it matches right now and start copying" onClick={() => run(r)}>Run now</button>}{" "}
+                              <button className="btn btn-sm btn-ghost" disabled={busy} title="Edit, pause, duplicate, move, remove" onClick={(e) => ctx.open(e, menuFor(r))}>⋯</button>
                             </td>
                           </tr>
                         );
@@ -320,12 +323,13 @@ function waitingText(st: RoutineStats): string {
 }
 
 function triggerWords(r: Routine): string {
+  if (r.action.kind === "skip") return "always";
   switch (r.trigger.kind) {
     case "connected": return "when connected";
     case "backup_days": return "backup days";
     case "after_scan": return "after scans";
-    case "at_time": return r.trigger.time ? `at ${r.trigger.time}` : "at a time";
-    case "low_space": return "low space";
+    case "at_time": return `daily from ${r.trigger.time ?? "a set time"}`;
+    case "low_space": return `under ${r.trigger.under_gb ?? "?"} GB free`;
     default: return "by hand";
   }
 }
@@ -451,6 +455,9 @@ function Editor({ store, input, busy, close, save }: { store: Store; input: Rout
   const toggleKind = (k: Family) => setMatch({ kinds: kinds.includes(k) ? kinds.filter((x) => x !== k) : [...kinds, k] });
   const sizeMb = (b: number | null | undefined) => (b == null ? "" : String(Math.round(b / MB)));
   const needsTarget = d.action.kind === "keep" || d.action.kind === "prefer";
+  const erases = d.action.kind === "erase";
+  // An erase that may take the only copy always asks; the app enforces it too.
+  const mustAsk = erases && !["on_vault", "two_vaults", "staged_and_vault"].includes(d.match.copies ?? "");
   const targetValue = d.action.target_location_id ? `id:${d.action.target_location_id}` : d.action.target ?? "assigned";
 
   return (
@@ -568,6 +575,7 @@ function Editor({ store, input, busy, close, save }: { store: Store; input: Rout
             <div className="clause-body">
               <select className="inline" value={d.action.kind} onChange={(e) => {
                 const kind = e.target.value as Draft["action"]["kind"];
+                if (kind !== "erase" && d.trigger.kind === "low_space") setTrigger({ kind: "connected" });
                 setAction({ kind, after_days: kind === "erase" ? d.action.after_days ?? 30 : null, target: kind === "keep" || kind === "prefer" ? d.action.target ?? "assigned" : null, target_location_id: kind === "keep" || kind === "prefer" ? d.action.target_location_id : null });
               }}>
                 <option value="keep">Keep on a vault</option>
@@ -596,19 +604,26 @@ function Editor({ store, input, busy, close, save }: { store: Store; input: Rout
             </div>
           </div>
 
-          <div className="clause">
+          {d.action.kind !== "skip" && <div className="clause">
             <div className="clause-label"><b>When</b><span className="small muted">and whether it asks</span></div>
             <div className="clause-body">
-              <select className="inline" value={d.trigger.kind} onChange={(e) => setTrigger({ kind: e.target.value as Draft["trigger"]["kind"] })}>
+              <select className="inline" value={d.trigger.kind} onChange={(e) => {
+                const kind = e.target.value as Draft["trigger"]["kind"];
+                setTrigger({ kind, time: kind === "at_time" ? d.trigger.time ?? "02:00" : null, under_gb: kind === "low_space" ? d.trigger.under_gb ?? 100 : null });
+              }}>
                 <option value="connected">when the drives are connected</option>
                 <option value="backup_days">on backup days</option>
                 <option value="after_scan">after every scan</option>
+                <option value="at_time">once a day, from</option>
+                {erases && <option value="low_space">when free space is under</option>}
                 <option value="manual">only when I run it</option>
               </select>
-              <label className="row nowrap small"><input type="checkbox" checked={d.ask_first ?? true} onChange={(e) => set({ ask_first: e.target.checked })} /> ask first (its changes wait in Changes)</label>
-              <Help>Without asking, a Keep's copies start as soon as its drives are connected and scanned. Erases always wait for approval the first time a file falls due.</Help>
+              {d.trigger.kind === "at_time" && <input type="time" className="inline" value={d.trigger.time ?? "02:00"} onChange={(e) => setTrigger({ time: e.target.value })} />}
+              {d.trigger.kind === "low_space" && <span className="row nowrap small"><input className="inline num" value={d.trigger.under_gb ?? ""} onChange={(e) => setTrigger({ under_gb: Number(e.target.value.replace(/\D/g, "")) || null })} /><span className="muted">GB</span></span>}
+              <label className="row nowrap small" title={mustAsk ? "To erase without asking, set Which → copies to “already on a vault”" : undefined}><input type="checkbox" disabled={mustAsk} checked={mustAsk || (d.ask_first ?? true)} onChange={(e) => set({ ask_first: e.target.checked })} /> ask first {mustAsk ? "(needed: it may take the only copy)" : "(its changes wait in Changes)"}</label>
+              <Help>Without asking, the changes start by themselves at that moment, once the drives they need are connected and free. A backup day you miss is made up for within the week; a set time, later the same day. Asking first, they wait in Changes, and a set time or low space sends a reminder. Erased files go to the same drive's trash, so space comes back when you empty it; without asking, a routine erases at most 5,000 files or 50 GB a day.</Help>
             </div>
-          </div>
+          </div>}
         </div>
 
         <div className="preview">

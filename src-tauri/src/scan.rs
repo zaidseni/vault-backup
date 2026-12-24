@@ -48,9 +48,16 @@ impl Sink for AppHandle {
     }
     fn catalog_changed(&self, loc: &Location) {
         crate::ops::rebuild_plan(self);
-        // A device's report and its unattended routines follow the walk,
-        // not the checksums; not while the drive is being disconnected.
-        if loc.kind == crate::roles::DEVICE && !crate::ops::is_running(self, &format!("disconnect:{}", loc.id)) {
+        // A device's report and the routines that act by themselves follow
+        // the walk, not the checksums; not while the drive is being
+        // disconnected.
+        if crate::ops::is_running(self, &format!("disconnect:{}", loc.id)) {
+            return;
+        }
+        if let Err(e) = crate::triggers::after_scan(self, loc) {
+            eprintln!("routines after the scan of {}: {e}", loc.name);
+        }
+        if loc.kind == crate::roles::DEVICE {
             crate::rules::after_device_scan(self, loc);
         }
     }

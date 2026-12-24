@@ -706,6 +706,9 @@ pub struct TargetPlan {
     pub erases: i64,
     pub releases: i64,
     pub conflicts: i64,
+    /// Changes of routines that act without asking, waiting for their trigger.
+    pub scheduled: i64,
+    pub scheduled_bytes: i64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -713,6 +716,7 @@ pub struct PlanSummary {
     pub targets: Vec<TargetPlan>,
     pub pending: i64,
     pub approved: i64,
+    pub scheduled: i64,
     pub done: i64,
 }
 
@@ -1029,8 +1033,7 @@ pub struct RoutineAction {
     pub every_months: Option<i64>,
 }
 
-/// When it runs (design v6 §3.4). M18 stores it; the planner acts on
-/// "connected" and "manual" (via Run now); the rest come with M20.
+/// When it runs (design v6 §3.4); `triggers` carries it out.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Trigger {
     /// "connected" | "backup_days" | "after_scan" | "at_time" | "low_space" | "manual".
@@ -1057,6 +1060,9 @@ pub struct Routine {
     pub status: String,
     pub reason: String,
     pub last_run: Option<String>,
+    /// When its trigger last opened (or was set).
+    #[serde(default)]
+    pub last_fired: Option<String>,
     pub created_at: String,
     pub updated_at: String,
     // Derived at request time.
@@ -1072,6 +1078,9 @@ pub struct Routine {
     /// Why the routine cannot run: a drive removed, a target missing.
     #[serde(default)]
     pub paused_reason: Option<String>,
+    /// The next day a clock trigger opens (YYYY-MM-DD).
+    #[serde(default)]
+    pub next_run: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

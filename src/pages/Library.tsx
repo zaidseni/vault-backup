@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api, errorText, type DedupOptions, type DedupScope, type DriveSpace, type DupPair, type DupReport, type Family, type FolderView, type LibNode, type LocationKind, type RoutineInput, type SearchFilter, type SpaceReport } from "../api";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { api, errorText, type DedupOptions, type DedupScope, type DriveSpace, type DupPair, type DupReport, type FolderView, type LibNode, type LocationKind, type RoutineInput, type SearchFilter, type SpaceReport } from "../api";
 import { formatBytes, formatCount, formatMtime } from "../format";
 import { locationById, type Store } from "../store";
-import { Empty, HealthLight, Help, KindBadge, OnlineDot, PageHead, Stat } from "../components/ui";
+import { Empty, Help, KindBadge, OnlineDot, PageHead, Stat } from "../components/ui";
 import Files from "./Files";
+import FindBar, { activeCount, FAMILY_LABEL, NO_FILTERS, STANDARD, type Filters } from "../components/FindBar";
 import { onControl, pickRows, sortBy, Th, useContextMenu, useSort } from "../components/desk";
 import { DRAFT_KEY } from "./Routines";
 
@@ -18,8 +19,6 @@ function sourcePath(store: Store, n: LibNode): string | null {
   return null;
 }
 
-const FAMILY_LABEL: Record<Family, string> = { photos: "Photos", video: "Video", audio: "Audio", documents: "Documents", archives: "Archives", other: "Other" };
-const STANDARD = ["Music", "Documents", "Pictures", "Movies", "Videos", "Others", "Unprocessed"];
 
 interface DupFilter {
   prefix?: string;
@@ -92,24 +91,15 @@ function Search({ store, onOpen, onCopy }: { store: Store; onOpen: (folder: stri
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<LibNode[] | null>(null);
   const [searching, setSearching] = useState(false);
-  const [drives, setDrives] = useState<Set<string>>(new Set());
-  const [kinds, setKinds] = useState<Set<Family>>(new Set());
-  const [modified, setModified] = useState<number | null>(null);
-  const [minBytes, setMinBytes] = useState<number | null>(null);
-  const [folder, setFolder] = useState<string | null>(null);
+  const [filters, setFilters] = useState<Filters>(NO_FILTERS);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [anchor, setAnchor] = useState<string | null>(null);
-  const inputRef = useRef<HTMLInputElement>(null);
   const ctx = useContextMenu();
   const sorter = useSort("find", { col: "name", dir: 1 });
-  const filter: SearchFilter = { families: [...kinds], modified_days: modified, min_bytes: minBytes, folder, location_ids: [...drives] };
-  const filtering = kinds.size > 0 || modified != null || minBytes != null || !!folder || drives.size > 0;
+  const { drives, kinds, days, minBytes, folder } = filters;
+  const filter: SearchFilter = { families: kinds, modified_days: days, min_bytes: minBytes, folder, location_ids: drives };
+  const filtering = activeCount(filters) > 0;
   const filterKey = JSON.stringify(filter);
-  useEffect(() => {
-    const onFind = () => { inputRef.current?.focus(); inputRef.current?.select(); };
-    window.addEventListener("vb:find", onFind);
-    return () => window.removeEventListener("vb:find", onFind);
-  }, []);
   const catalogKey = store.locations.map((l) => `${l.id}:${l.file_count}:${l.last_scan ?? ""}`).join("|");
   const known = store.locations.filter((l) => l.kind !== "ignored");
 
@@ -135,17 +125,14 @@ function Search({ store, onOpen, onCopy }: { store: Store; onOpen: (folder: stri
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [query, filterKey, catalogKey]);
 
-  const toggleDrive = (id: string) => setDrives((d) => { const n = new Set(d); if (n.has(id)) n.delete(id); else n.add(id); return n; });
-  const toggleKind = (k: Family) => setKinds((d) => { const n = new Set(d); if (n.has(k)) n.delete(k); else n.add(k); return n; });
-  const clearFilters = () => { setDrives(new Set()); setKinds(new Set()); setModified(null); setMinBytes(null); setFolder(null); };
   const shown = sortBy(results ?? [], sorter.sort, { name: (n) => n.name.toLowerCase(), folder: (n) => parentOf(n.path).toLowerCase(), size: (n) => n.bytes, mtime: (n) => n.mtime, where: (n) => n.holders.map((h) => locationById(store, h.location_id)?.name ?? "").join(","), prot: (n) => n.on_vault + n.in_cloud * 2 });
-  // The search as a routine draft: the chips become the Where and Which clauses.
+  // The search as a routine draft: the filters become the Where and Which clauses.
   const saveAsRoutine = () => {
-    const oneDrive = drives.size === 1 ? [...drives][0] : null;
+    const oneDrive = drives.length === 1 ? drives[0] : null;
     const draft: RoutineInput = {
-      name: [folder, kinds.size > 0 ? [...kinds].map((k) => FAMILY_LABEL[k]).join("/") : "", query.trim()].filter(Boolean).join(" ") || "From a search",
+      name: [folder, kinds.map((k) => FAMILY_LABEL[k]).join("/"), query.trim()].filter(Boolean).join(" ") || "From a search",
       scope: { location_id: oneDrive, location_kind: oneDrive ? null : "device", folder_kind: folder ? "top" : "any", folder: folder ?? "", recursive: true },
-      match: { kinds: [...kinds], newer_than_days: modified, min_bytes: minBytes, name_op: query.trim() ? "contains" : null, name: query.trim() || undefined },
+      match: { kinds, newer_than_days: days, min_bytes: minBytes, name_op: query.trim() ? "contains" : null, name: query.trim() || undefined },
       action: { kind: "keep", target: "assigned" },
       trigger: { kind: "connected" },
       ask_first: true,
@@ -163,38 +150,9 @@ function Search({ store, onOpen, onCopy }: { store: Store; onOpen: (folder: stri
   return (
     <div className="find">
       {ctx.menu}
-      <input ref={inputRef} className="find-input" autoFocus title="Search (Ctrl+F)" value={query} placeholder={`Search ${formatCount(known.reduce((a, l) => a + l.file_count, 0))} files…`} onChange={(e) => setQuery(e.target.value)} />
-      <div className="chip-rows">
-        <div className="chips">
-          <span className="chip-label">Drive</span>
-          <button className={`chip ${drives.size === 0 ? "chip-active" : ""}`} onClick={() => setDrives(new Set())}>Everywhere</button>
-          {known.map((l) => (
-            <button key={l.id} className={`chip ${l.online ? "" : "off"} ${drives.has(l.id) ? "chip-active" : ""}`} title={l.online ? "connected" : "not connected; its files are still listed"} onClick={() => toggleDrive(l.id)}>
-              <HealthLight health={store.health[l.id]} online={l.online} />
-              <b className="ellipsis">{l.name}</b>
-              <span className="muted nowrap small">{formatCount(l.file_count)}</span>
-            </button>
-          ))}
-        </div>
-        <div className="chips">
-          <span className="chip-label">Kind</span>
-          {(Object.keys(FAMILY_LABEL) as Family[]).map((k) => <button key={k} className={`chip ${kinds.has(k) ? "chip-active" : ""}`} onClick={() => toggleKind(k)}>{FAMILY_LABEL[k]}</button>)}
-          <span className="chip-gap" />
-          <span className="chip-label">Changed</span>
-          {[{ d: 1, l: "today" }, { d: 7, l: "this week" }, { d: 30, l: "this month" }, { d: 365, l: "this year" }].map((o) => <button key={o.d} className={`chip ${modified === o.d ? "chip-active" : ""}`} onClick={() => setModified(modified === o.d ? null : o.d)}>{o.l}</button>)}
-          <span className="chip-gap" />
-          <span className="chip-label">Size</span>
-          {[{ b: 10 * 1024 * 1024, l: "over 10 MB" }, { b: 100 * 1024 * 1024, l: "over 100 MB" }, { b: 1024 * 1024 * 1024, l: "over 1 GB" }].map((o) => <button key={o.b} className={`chip ${minBytes === o.b ? "chip-active" : ""}`} onClick={() => setMinBytes(minBytes === o.b ? null : o.b)}>{o.l}</button>)}
-        </div>
-        <div className="chips">
-          <span className="chip-label">Folder</span>
-          {STANDARD.map((f) => <button key={f} className={`chip ${folder === f ? "chip-active" : ""}`} onClick={() => setFolder(folder === f ? null : f)}>{f}</button>)}
-          {filtering && <><span className="chip-gap" /><button className="link-btn small" onClick={clearFilters}>Clear filters</button></>}
-        </div>
-      </div>
-
+      <FindBar query={query} setQuery={setQuery} filters={filters} setFilters={setFilters} drives={known} total={known.reduce((a, l) => a + l.file_count, 0)} />
       {results === null ? (
-        <div className="small muted" title="Several words narrow it down. Files on unplugged drives are found too, the drive shown dashed.">Part of a name or folder is enough; the chips work on their own too.</div>
+        <div className="small muted" title="Several words narrow it down. Files on unplugged drives are found too, the drive shown dashed.">Part of a name or folder is enough. Type a filter like photos, week or &gt;500mb and press Tab to use it.</div>
       ) : (
         <>
           <div className="row-between">

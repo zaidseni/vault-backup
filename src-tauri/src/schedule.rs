@@ -119,7 +119,7 @@ pub fn reset_settings(conn: &Connection) -> Result<Settings> {
 pub fn recommendation(conn: &Connection, locs: &[Location], today: NaiveDate, weeks: &[u8]) -> Result<Recommendation> {
     let mut st = conn.prepare(
         "SELECT target_location_id, source_location_id, status, COUNT(*), COALESCE(SUM(size), 0)
-         FROM actions WHERE status IN ('pending', 'approved')
+         FROM actions WHERE status IN ('pending', 'scheduled', 'approved')
          GROUP BY target_location_id, source_location_id, status",
     )?;
     let rows: Vec<(String, String, String, i64, i64)> = st

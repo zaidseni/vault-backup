@@ -12,7 +12,7 @@
 //! after the routines, so nothing changes for a catalog that has none.
 
 use crate::models::*;
-use crate::{db, library, roles};
+use crate::{db, library, roles, triggers};
 use anyhow::{anyhow, Result};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -33,7 +33,7 @@ pub const ERASE_CAP: usize = 5_000;
 
 // ------------------------------------------------------------------ storage
 
-const COLS: &str = "id, name, enabled, position, scope, match, action, trigger, ask_first, status, reason, last_run, created_at, updated_at";
+const COLS: &str = "id, name, enabled, position, scope, match, action, trigger, ask_first, status, reason, last_run, created_at, updated_at, last_fired";
 
 fn row(r: &rusqlite::Row) -> rusqlite::Result<Routine> {
     let scope: String = r.get(4)?;
@@ -55,6 +55,7 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Routine> {
         last_run: r.get(11)?,
         created_at: r.get(12)?,
         updated_at: r.get(13)?,
+        last_fired: r.get(14)?,
         ..Default::default()
     })
 }
@@ -298,8 +299,11 @@ pub fn get(conn: &Connection, id: &str) -> Result<Option<Routine>> {
 /// Every routine with its names, sentence and pause reason filled in.
 pub fn list(conn: &Connection, locs: &[Location]) -> Result<Vec<Routine>> {
     let mut out = list_raw(conn)?;
+    let weeks = crate::schedule::settings(conn)?.recommend_weeks;
+    let now = chrono::Local::now().naive_local();
     for r in out.iter_mut() {
         describe(r, locs);
+        r.next_run = triggers::next_run(r, now, &weeks);
     }
     Ok(out)
 }
@@ -326,7 +330,7 @@ fn describe(r: &mut Routine, locs: &[Location]) {
     r.sentence = sentence(r);
 }
 
-fn pause_reason(r: &Routine, locs: &[Location]) -> Option<String> {
+pub fn pause_reason(r: &Routine, locs: &[Location]) -> Option<String> {
     if let Some(id) = &r.scope.location_id {
         if !locs.iter().any(|l| &l.id == id) {
             return Some("its drive was removed".into());
@@ -452,15 +456,18 @@ pub fn sentence(r: &Routine) -> String {
         other => format!("{other} {}{}{}{}", join_words(&which), where_, depth, on),
     };
     let when = match r.trigger.kind.as_str() {
-        "connected" => "when connected",
-        "backup_days" => "on backup days",
-        "after_scan" => "after every scan",
-        "at_time" => "at the set time",
-        "low_space" => "when space runs low",
-        _ => "when you run it",
+        "connected" => "when connected".to_string(),
+        "backup_days" => "on backup days".to_string(),
+        "after_scan" => "after every scan".to_string(),
+        "at_time" => format!("daily from {}", r.trigger.time.as_deref().unwrap_or("a set time")),
+        "low_space" => format!("when under {} GB is free", r.trigger.under_gb.unwrap_or(0)),
+        _ => "when you run it".to_string(),
     };
     let ask = if r.ask_first { "asking first" } else { "without asking" };
     let conds = if conds.is_empty() { String::new() } else { format!(", {}", conds.join(", ")) };
+    if r.action.kind == "skip" {
+        return format!("{what}{conds}."); // leaving out has no moment
+    }
     format!("{what}{conds}, {when}, {ask}.")
 }
 
@@ -553,8 +560,11 @@ pub fn save(conn: &Connection, locs: &[Location], input: &RoutineInput) -> Resul
     if !TRIGGERS.contains(&trigger.kind.as_str()) {
         anyhow::bail!("Unknown trigger '{}'", trigger.kind);
     }
-    let ask_first = input.ask_first.unwrap_or(action.kind == "erase");
+    let trigger = if action.kind == "skip" { Trigger { kind: "connected".into(), ..Default::default() } } else { triggers::check(&trigger, &action.kind, scope.location_kind.as_deref().unwrap_or("any"))? };
     let matcher = normalize_match(&input.matcher)?;
+    // An erase that may take the only copy always asks (design v6 §5).
+    let safe = action.kind != "erase" || matches!(matcher.copies.as_deref(), Some("on_vault" | "two_vaults" | "staged_and_vault"));
+    let ask_first = !safe || input.ask_first.unwrap_or(action.kind == "erase");
     // Compile once so a bad glob is refused here, not in the planner.
     let probe = Routine { scope: scope.clone(), matcher: matcher.clone(), action: action.clone(), ..Default::default() };
     Compiled::compile(probe)?;
@@ -585,6 +595,15 @@ pub fn save(conn: &Connection, locs: &[Location], input: &RoutineInput) -> Resul
             ts
         ],
     )?;
+    if existing.as_ref().map_or(true, |e| e.trigger != trigger || e.ask_first != ask_first) {
+        // The new moment counts from now, and what the old one released
+        // waits again.
+        let fired = (trigger.kind != "low_space").then(|| ts.clone());
+        conn.execute("UPDATE routines SET last_fired = ?2 WHERE id = ?1", params![id, fired])?;
+        if existing.is_some() {
+            conn.execute("UPDATE actions SET status = 'pending', updated_at = ?2 WHERE routine_id = ?1 AND status IN ('approved', 'scheduled')", params![id, ts])?;
+        }
+    }
     let mut r = get(conn, &id)?.ok_or_else(|| anyhow!("Routine not found after saving"))?;
     describe(&mut r, locs);
     Ok(r)
@@ -652,11 +671,11 @@ fn parse_day(s: &str) -> Option<i64> {
 pub fn delete(conn: &Connection, id: &str) -> Result<()> {
     if id.starts_with("builtin:") {
         set_status(conn, id, DISMISSED)?;
-        conn.execute("DELETE FROM actions WHERE routine_id = ?1 AND status IN ('pending', 'approved')", params![id])?;
+        conn.execute("DELETE FROM actions WHERE routine_id = ?1 AND status IN ('pending', 'scheduled', 'approved')", params![id])?;
         return Ok(());
     }
     conn.execute("DELETE FROM routines WHERE id = ?1", params![id])?;
-    conn.execute("DELETE FROM actions WHERE routine_id = ?1 AND status IN ('pending', 'approved')", params![id])?;
+    conn.execute("DELETE FROM actions WHERE routine_id = ?1 AND status IN ('pending', 'scheduled', 'approved')", params![id])?;
     Ok(())
 }
 
@@ -1021,11 +1040,6 @@ impl Router {
         self.routines.iter().filter(move |c| c.kind() == kind)
     }
 
-    /// Ids of routines that act without asking (their changes are approved
-    /// as soon as they are planned).
-    pub fn unattended(&self) -> Vec<String> {
-        self.routines.iter().filter(|c| !c.routine.ask_first).map(|c| c.routine.id.clone()).collect()
-    }
 }
 
 // ------------------------------------------------------------------ preview
@@ -1108,7 +1122,7 @@ fn dry_save(locs: &[Location], input: &RoutineInput) -> Result<Routine> {
         "CREATE TABLE routines (id TEXT PRIMARY KEY, name TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1, position INTEGER NOT NULL DEFAULT 0,
          scope TEXT NOT NULL DEFAULT '{}', match TEXT NOT NULL DEFAULT '{}', action TEXT NOT NULL DEFAULT '{}', trigger TEXT NOT NULL DEFAULT '{}',
          ask_first INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL DEFAULT 'active', reason TEXT NOT NULL DEFAULT '', last_run TEXT,
-         created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
+         created_at TEXT NOT NULL, updated_at TEXT NOT NULL, last_fired TEXT)",
     )?;
     save(&mem, locs, input)
 }
@@ -1437,7 +1451,7 @@ mod tests {
         assert!(router.skips(&c, &facts("ph", "device", "Pictures/Screenshots/a.png", 1, now)));
         assert!(!router.skips(&c, &facts("ph", "device", "Pictures/a.png", 1, now)));
         assert_eq!(router.keep(&c, &facts("ph", "device", "Pictures/a.png", 1, now)).map(|k| k.routine.action.target_location_id.clone()).flatten().as_deref(), Some("vb"));
-        assert_eq!(router.unattended().into_iter().filter(|id| !id.starts_with("builtin:")).collect::<Vec<_>>(), vec![skip.id.clone(), keep.id.clone()], "erase asks first");
+        assert_eq!(router.routines.iter().filter(|r| !r.routine.ask_first && !r.id().starts_with("builtin:")).map(|r| r.id().to_string()).collect::<Vec<_>>(), vec![skip.id.clone(), keep.id.clone()], "erase asks first");
         set_status(&c, &keep.id, PAUSED).unwrap();
         let router = Router::load(&c).unwrap();
         assert!(router.keep(&c, &facts("ph", "device", "Pictures/a.png", 1, now)).is_none());

@@ -264,7 +264,8 @@ export interface OpState {
 }
 
 export type ActionKind = "copy" | "replace" | "delete" | "release" | "conflict";
-export type ActionStatus = "pending" | "approved" | "rejected" | "done" | "failed";
+/** `scheduled`: from a routine that acts without asking, waiting for its trigger. */
+export type ActionStatus = "pending" | "scheduled" | "approved" | "rejected" | "done" | "failed";
 
 export interface Action {
   id: number;
@@ -300,12 +301,16 @@ export interface TargetPlan {
   erases: number;
   releases: number;
   conflicts: number;
+  /** Changes of routines that act without asking, waiting for their trigger. */
+  scheduled: number;
+  scheduled_bytes: number;
 }
 
 export interface PlanSummary {
   targets: TargetPlan[];
   pending: number;
   approved: number;
+  scheduled: number;
   done: number;
 }
 
@@ -649,6 +654,8 @@ export interface Routine {
   sentence: string;
   shadowed_by: string | null;
   paused_reason: string | null;
+  /** The next day a clock trigger opens (YYYY-MM-DD). */
+  next_run: string | null;
 }
 
 export interface RoutineInput {

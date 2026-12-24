@@ -121,6 +121,7 @@ src-tauri/src/
   scan.rs           Walking folders, exclusions, hashing, catalog scans
   plan.rs           The planner: what goes where, proposed as pending changes
   routines.rs       Routines: storage, matcher, suggestions, preview
+  eject.rs         Safe eject: the USB device behind a drive, and who blocks it
   triggers.rs       When routines act: backup days, a time, scans, low space
   rules.rs          The device report and unattended routine runs
   library.rs        Library browsing, space and duplicate folders

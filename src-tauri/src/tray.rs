@@ -5,7 +5,7 @@
 use crate::schedule;
 use crate::AppState;
 use std::sync::atomic::{AtomicBool, Ordering};
-use tauri::menu::{Menu, MenuItem};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, Window, WindowEvent};
 use tauri_plugin_autostart::ManagerExt;
@@ -13,12 +13,35 @@ use tauri_plugin_notification::NotificationExt;
 
 static QUITTING: AtomicBool = AtomicBool::new(false);
 
+/// The tray menu, with one Eject line per connected drive.
+fn menu(app: &AppHandle, drives: &[(String, String)]) -> tauri::Result<Menu<tauri::Wry>> {
+    let m = Menu::new(app)?;
+    m.append(&MenuItem::with_id(app, "open", "Open Vault Backup", true, None::<&str>)?)?;
+    m.append(&MenuItem::with_id(app, "pending", "Back up", true, None::<&str>)?)?;
+    m.append(&MenuItem::with_id(app, "activity", "What's running", true, None::<&str>)?)?;
+    if !drives.is_empty() {
+        m.append(&PredefinedMenuItem::separator(app)?)?;
+        for (id, name) in drives {
+            // "&" marks a shortcut letter in a Windows menu.
+            m.append(&MenuItem::with_id(app, format!("eject:{id}"), format!("Eject {}", name.replace('&', "&&")), true, None::<&str>)?)?;
+        }
+        m.append(&PredefinedMenuItem::separator(app)?)?;
+    }
+    m.append(&MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?)?;
+    Ok(m)
+}
+
+/// Drives came or went: bring the Eject lines up to date.
+pub fn sync_drives(app: &AppHandle, locs: &[crate::models::Location]) {
+    let drives: Vec<(String, String)> = locs.iter().filter(|l| l.online && !matches!(l.kind.as_str(), "cloud" | "ignored") && !crate::watch::is_system_drive(&l.root_path.chars().take(2).collect::<String>())).map(|l| (l.id.clone(), l.name.clone())).collect();
+    let done = menu(app, &drives).and_then(|m| app.tray_by_id("main").map_or(Ok(()), |t| t.set_menu(Some(m))));
+    if let Err(e) = done {
+        eprintln!("tray menu: {e}");
+    }
+}
+
 pub fn setup(app: &AppHandle) -> tauri::Result<()> {
-    let open = MenuItem::with_id(app, "open", "Open Vault Backup", true, None::<&str>)?;
-    let pending = MenuItem::with_id(app, "pending", "Back up", true, None::<&str>)?;
-    let running = MenuItem::with_id(app, "activity", "What's running", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open, &pending, &running, &quit])?;
+    let menu = menu(app, &[])?;
     let mut builder = TrayIconBuilder::with_id("main")
         .menu(&menu)
         .show_menu_on_left_click(false)
@@ -37,7 +60,12 @@ pub fn setup(app: &AppHandle) -> tauri::Result<()> {
                 QUITTING.store(true, Ordering::Relaxed);
                 app.exit(0);
             }
-            _ => {}
+            other => {
+                if let Some(id) = other.strip_prefix("eject:") {
+                    show_main(app);
+                    let _ = app.emit("eject-request", id);
+                }
+            }
         })
         .on_tray_icon_event(|tray, event| {
             if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {

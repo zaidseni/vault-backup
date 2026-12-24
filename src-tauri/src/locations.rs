@@ -19,7 +19,24 @@ pub struct Marker {
     pub created_at: String,
 }
 
+/// The last disk list, answered while a drive is being ejected: asking
+/// Windows opens every volume for a moment, and that can block the eject.
+static LAST: std::sync::Mutex<Vec<DiskInfo>> = std::sync::Mutex::new(Vec::new());
+
 pub fn list_disks() -> Vec<DiskInfo> {
+    if crate::eject::active() {
+        if let Some(last) = LAST.lock().ok().filter(|l| !l.is_empty()) {
+            return last.clone();
+        }
+    }
+    let list = read_disks();
+    if let Ok(mut l) = LAST.lock() {
+        l.clone_from(&list);
+    }
+    list
+}
+
+fn read_disks() -> Vec<DiskInfo> {
     let disks = Disks::new_with_refreshed_list();
     let phys = crate::health::physical_disks(false);
     disks
@@ -169,8 +186,9 @@ pub fn resolve(loc: &mut Location, disks: &[DiskInfo]) -> bool {
     changed
 }
 
-/// Ask Windows to eject the volume at `mount_point` (works for removable
-/// drives; fixed disks are refused by the shell).
+/// Ask the shell to eject the medium at `mount_point`: the fallback for a
+/// card in a built-in reader, which has no device of its own to remove
+/// (everything else goes through `eject`).
 pub fn eject(mount_point: &str) -> Result<()> {
     let letter = mount_point.trim_end_matches(['\\', '/']);
     if letter.len() != 2 || !letter.ends_with(':') {

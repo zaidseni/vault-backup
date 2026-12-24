@@ -104,8 +104,8 @@ export default function Pending({ store }: { store: Store }) {
   const waitingOffline = targets.filter((t) => !t.online && t.pending + t.approved > 0);
   const runningOn = (id: string) =>
     (store.scans[id] && !store.scans[id].done) || (store.applies[id] && !store.applies[id].done) || store.opStates.some((s) => s.key === `disconnect:${id}`);
-  /** Eject is refused only while the app writes to the drive or is already ejecting it; a scan is stopped for it. */
-  const ejectBlocked = (id: string) => (store.applies[id] && !store.applies[id].done) || store.opStates.some((s) => s.key === `disconnect:${id}`);
+  const writingTo = (id: string) => !!store.applies[id] && !store.applies[id].done;
+  const ejecting = (id: string) => store.opStates.some((s) => s.key === `disconnect:${id}`);
 
   let step: StepId;
   if (copying) step = "copy";
@@ -178,7 +178,7 @@ export default function Pending({ store }: { store: Store }) {
   const stop = (opId: string) => api.cancelOp(opId).catch((e) => store.toast(errorText(e), "error"));
   const disconnect = (t: TargetPlan) => {
     const l = locationById(store, t.location_id);
-    if (l) askDisconnect(store, l);
+    if (l) void askDisconnect(store, l);
   };
 
   const unassigned = assignments.filter((a) => !a.location_id);
@@ -498,7 +498,7 @@ export default function Pending({ store }: { store: Store }) {
           {section("eject", (
             <>
               {online.filter((t) => t.kind !== "cloud").map((t) => {
-                const blocked = ejectBlocked(t.location_id);
+                const leaving = ejecting(t.location_id);
                 const scanningIt = store.scans[t.location_id] && !store.scans[t.location_id].done;
                 const waits = t.pending > 0 || t.approved > 0;
                 return (
@@ -506,9 +506,9 @@ export default function Pending({ store }: { store: Store }) {
                     <OnlineDot online />
                     <b>{t.name}</b>
                     <KindBadge kind={t.kind} />
-                    <span className="small muted ellipsis">{blocked ? "busy writing" : scanningIt ? "scanning" : waits ? `${plural(t.pending + t.approved, "change")} still waiting` : "done"}</span>
+                    <span className="small muted ellipsis">{leaving ? "ejecting" : writingTo(t.location_id) ? "copying" : scanningIt ? "scanning" : waits ? `${plural(t.pending + t.approved, "change")} still waiting` : "done"}</span>
                     <span className="grow" />
-                    <button className="btn btn-sm" disabled={!!blocked} title="Stop the app's work on it and eject it, with or without refreshing its record" onClick={() => disconnect(t)}>Safe disconnect</button>
+                    <button className="btn btn-sm" disabled={leaving} title="Stop the app's work on it and make it safe to unplug" onClick={() => disconnect(t)}>Eject</button>
                   </div>
                 );
               })}

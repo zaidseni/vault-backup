@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { confirm } from "@tauri-apps/plugin-dialog";
 import { api, errorText, type DiskInfo, type DriveEventRow, type DriveHealth, type Location, type LocationKind, type Mismatch, type SmartReading, type TrashBatch } from "../api";
 import { formatBytes, formatCount, formatDate, timeAgo } from "../format";
-import { askDisconnect, type Store } from "../store";
+import { askDisconnect, canEject, type Store } from "../store";
 import { DriveName, Empty, HealthLight, Help, KindBadge, LIGHT_LABEL, OnlineDot, PageHead, Progress, ROLE_LABEL, roleLabel, ScanBar, Sparkline, whereNow } from "../components/ui";
 import DriveTools from "../components/DriveTools";
 import { sortBy, Th, useContextMenu, useSort, type MenuItem } from "../components/desk";
@@ -125,7 +125,8 @@ export default function Locations({ store }: { store: Store }) {
     return [
       { label: "Scan now", key: "F5", primary: true, disabled: !l.online || running, title: "Names, sizes and dates; only the changes after the first time", onClick: () => scanRow(l, false) },
       { label: "Deep scan", disabled: !l.online || running, title: "Checksums every file that has none yet", onClick: () => scanRow(l, true) },
-      { label: "Safe disconnect", disabled: !l.online, onClick: () => askDisconnect(store, l) },
+      { label: "Eject", disabled: !canEject(l), title: "Stop the app's work on it and make it safe to unplug", onClick: () => void askDisconnect(store, l) },
+      { label: "Update record, then eject", disabled: !canEject(l), title: "Notes what changed on it since the last scan first", onClick: () => void askDisconnect(store, l, true) },
       "-",
       { label: "Rename…", key: "F2", onClick: () => renameRow(l) },
       { label: "Remove", danger: true, title: "Forget this drive; no file on it is touched", onClick: () => removeRow(l) },
@@ -382,7 +383,7 @@ function DrivePanel({ l, store }: { l: Location; store: Store }) {
     }
   };
 
-  const disconnect = () => askDisconnect(store, l);
+  const disconnect = () => void askDisconnect(store, l);
 
   const checkFolders = async () => {
     try {
@@ -467,7 +468,7 @@ function DrivePanel({ l, store }: { l: Location; store: Store }) {
   const smart = health?.smart;
   const lightKind = !l.online ? "grey" : health?.light ?? "basic";
   const used = (l.total_bytes ?? 0) - (l.free_bytes ?? 0);
-  const ejectBlocked = !l.online || !!(store.applies[l.id] && !store.applies[l.id].done) || store.opStates.some((s) => s.key === `disconnect:${l.id}`);
+  const ejectBlocked = store.opStates.some((s) => s.key === `disconnect:${l.id}`);
 
   // Band 2 loads its lists when it is open; band 3 is folded by default.
   const [recordOpen, setRecordOpen] = useState(true);
@@ -570,8 +571,8 @@ function DrivePanel({ l, store }: { l: Location; store: Store }) {
             ) : (
               <button className="btn btn-sm btn-primary" disabled={!l.online} title="Names, sizes and dates; only the changes after the first time" onClick={() => scan(false)}>Scan now</button>
             )}
-            {(l.kind === "vault" || l.kind === "staging") && (
-              <button className="btn btn-sm" disabled={ejectBlocked} title="Stop the app's work on it and eject it, with or without refreshing its record" onClick={disconnect}>Safe disconnect</button>
+            {canEject(l) && (
+              <button className="btn btn-sm" disabled={ejectBlocked} title="Stop the app's work on it and make it safe to unplug" onClick={disconnect}>Eject</button>
             )}
           </div>
         </div>

@@ -3,6 +3,7 @@ mod commands;
 mod compare;
 mod db;
 mod drives;
+mod eject;
 mod engine;
 mod files;
 mod health;
@@ -152,6 +153,7 @@ pub fn run() {
             commands::rebuild_plan,
             commands::plan_summary,
             commands::prepare_disconnect,
+            commands::end_blocker,
             commands::check_layout,
             commands::standard_folders,
             commands::reset_catalog,

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { applyAppearance, applySavedAppearance } from "./theme";
-import { api, errorText, type DriveEvent, type DriveHealth, type Job, type JobProgress, type Location, type OpState, type PlanSummary, type ScanProgress } from "./api";
-import type { Page, Store, Toast } from "./store";
+import { api, errorText, type DriveEvent, type DriveHealth, type EjectProgress, type Job, type JobProgress, type Location, type OpState, type PlanSummary, type ScanProgress } from "./api";
+import { askDisconnect, type Page, type Store, type Toast } from "./store";
 import Prompts, { type Prompt, type PromptInput } from "./components/Prompts";
 import Dashboard from "./pages/Dashboard";
 import Locations from "./pages/Locations";
@@ -129,6 +129,14 @@ export default function App() {
   }, []);
   const [prompts, setPrompts] = useState<Prompt[]>([]);
   const nextId = useRef(0);
+  const [ejects, setEjects] = useState<Record<string, EjectProgress>>({});
+  const ejectsRef = useRef(ejects);
+  // An old "safe to unplug" must never be seen on a new eject.
+  const clearEject = useCallback((id: string) => {
+    const { [id]: _old, ...rest } = ejectsRef.current;
+    ejectsRef.current = rest;
+    setEjects(rest);
+  }, []);
   const promptedVaults = useRef(new Set<string>());
   const scansRef = useRef(scans);
   scansRef.current = scans;
@@ -148,7 +156,7 @@ export default function App() {
         (x.kind === "backup-day" && p.kind === "backup-day") ||
         (x.kind === "conflict" && p.kind === "conflict" && x.q.id === p.q.id) ||
         (x.kind === "denied" && p.kind === "denied" && x.d.op_id === p.d.op_id) ||
-        (x.kind === "disconnect" && p.kind === "disconnect" && x.location.id === p.location.id),
+        (x.kind === "disconnect" && p.kind === "disconnect" && x.locationId === p.locationId),
       );
       return dupe ? q : [...q, { ...p, id: ++nextId.current } as Prompt];
     });
@@ -277,6 +285,9 @@ export default function App() {
           break;
         case "attached":
           if (e.location) {
+            clearEject(e.location.id);
+            const back = e.location.id;
+            setPrompts((q) => q.filter((p) => !(p.kind === "disconnect" && p.locationId === back)));
             const extra = e.message ? ` (${e.message})` : "";
             switch (e.location.kind) {
               case "vault":
@@ -300,21 +311,36 @@ export default function App() {
         case "detached":
           if (e.location) {
             promptedVaults.current.delete(e.location.id);
-            if (e.location.kind !== "ignored") toast(`${e.location.name} disconnected`);
+            // Questions about a drive that is gone go with it.
+            const gone = e.location.id;
+            setPrompts((q) => q.filter((p) => !(p.kind === "scan-device" && p.location.id === gone) && !(p.kind === "vault-plan" && p.locationId === gone)));
+            if (e.location.kind !== "ignored" && ejectsRef.current[e.location.id]?.phase !== "ejected") toast(`${e.location.name} disconnected`);
           }
           void refresh();
           break;
         case "ejected":
-          toast(e.message ?? "Drive ejected", "success");
           void refresh();
-          break;
-        case "eject_failed":
-          pushPrompt({ kind: "notice", title: "Record updated, eject did not work", text: e.message ?? "", tone: "warn" });
           break;
         case "catalog_corrupt":
           pushPrompt({ kind: "catalog-corrupt", text: e.message ?? "" });
           break;
       }
+    }).then(keep);
+    void api.onEjectProgress((p) => {
+      ejectsRef.current = { ...ejectsRef.current, [p.location_id]: p };
+      setEjects(ejectsRef.current);
+      // Hidden meanwhile: the outcome brings the dialog back.
+      if (p.phase === "ejected" || p.phase === "failed") pushPrompt({ kind: "disconnect", locationId: p.location_id, name: p.drives[0] ?? "the drive", refresh: false, drives: p.drives, ask: false });
+      if (p.phase === "cancelled") {
+        setPrompts((q) => q.filter((x) => !(x.kind === "disconnect" && x.locationId === p.location_id)));
+        toast(p.message);
+      }
+    }).then(keep);
+    void api.onEjectRequest((id) => {
+      api.listLocations().then((ls) => {
+        const l = ls.find((x) => x.id === id);
+        if (l) void askDisconnect({ prompt: pushPrompt, toast, clearEject }, l);
+      }).catch((e) => toast(errorText(e), "error"));
     }).then(keep);
     void api.onPlanUpdated((p) => {
       setPlan(p);
@@ -357,9 +383,9 @@ export default function App() {
       if ((PAGES as string[]).includes(p)) setPage(p as Page);
     }).then(keep);
     return () => { disposed = true; unlisteners.forEach((u) => u()); };
-  }, [refresh, toast, pushPrompt, offerVaultReview]);
+  }, [refresh, toast, pushPrompt, offerVaultReview, clearEject]);
 
-  const store: Store = { locations, jobs, scans, runs, applies, fileOps, fileErrors, dismissFileOp, opStates, setPaused, plan, focusVault, setFocusVault, focusDrive, setFocusDrive, focusPath, setFocusPath, focusRoutine, setFocusRoutine, health, checkHealth, loading, refresh, refreshPlan, toast, prompt: pushPrompt, go: setPage };
+  const store: Store = { locations, ejects, clearEject, jobs, scans, runs, applies, fileOps, fileErrors, dismissFileOp, opStates, setPaused, plan, focusVault, setFocusVault, focusDrive, setFocusDrive, focusPath, setFocusPath, focusRoutine, setFocusRoutine, health, checkHealth, loading, refresh, refreshPlan, toast, prompt: pushPrompt, go: setPage };
   const busy =
     Object.values(scans).filter((s) => !s.done).length +
     Object.values(runs).filter((r) => !r.done).length +

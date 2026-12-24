@@ -597,3 +597,34 @@ with the private key kept in `~/.tauri/vault-backup.key` on the owner's
 computer and as two repository secrets, publishes the release on a `v*` tag
 and attaches `latest.json`. The repository was made public for this, so the
 app can fetch without a login.
+
+## Eject, rebuilt (2026-12-24)
+
+Why it was hard, from Windows' own log on the owner's PC (System, event 225):
+
+- The 4 TB and the 500 GB drive sit in one USB dock, which Windows ejects as
+  one device. The app let go of the chosen drive only.
+- Windows Search and EaseUS DiskHealth held drives open. The app went through
+  the shell's Eject verb, which does not say who is in the way.
+- After a refusal the volume blinks away and back. The watcher took that for a
+  new connection and scanned the drive, in the way of the next attempt.
+- The button was off while a copy ran, and up to two seconds went by before
+  the folder watch was closed.
+
+Now (`src-tauri/src/eject.rs`, `ops::start_disconnect`):
+
+- One click starts it; no question unless a copy is running (stop it, or
+  finish it first). From that moment nothing new starts on any drive of the
+  device.
+- `CM_Request_Device_Eject` on the USB device, tried again for a minute with
+  growing pauses. It never forces, so trying is harmless.
+- The watcher and the disk list leave all drives alone while Windows is asked.
+- Who blocks is named, from event 225. An ordinary program can be ended from
+  the dialog after a confirmation; Windows' own never.
+- "Safe to unplug" appears only after Windows agreed and the letters are gone.
+  With the window hidden, a notification says it.
+- Eject is on Home, Drives, Back up and in the tray menu.
+
+Not built: a forced dismount (it cuts off programs that are writing).
+`cargo test real_drives -- --ignored --nocapture` lists which letters leave
+together and who blocked them lately, without ejecting anything.

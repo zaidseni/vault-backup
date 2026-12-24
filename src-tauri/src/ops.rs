@@ -3,7 +3,7 @@
 //! changes the catalog finishes by rebuilding the plan.
 
 use crate::models::*;
-use crate::{apply, db, locations, plan, scan, AppState};
+use crate::{apply, db, eject, locations, plan, scan, AppState};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager};
@@ -29,6 +29,12 @@ pub fn register_with(app: &AppHandle, key: &str, paths: Vec<String>) -> Result<O
         return Err("This operation is already running".to_string());
     }
     let flags = OpFlags { paths: Arc::new(paths), ..Default::default() };
+    // Nothing new starts on a drive that is being ejected.
+    let mine = letters_of(&flags);
+    let leaving = |k: &String, f: &OpFlags| k.starts_with("disconnect:") && (key == "hash-candidates" || letters_of(f).iter().any(|l| mine.contains(l)));
+    if ops.iter().any(|(k, f)| leaving(k, f)) {
+        return Err("The drive is being ejected".to_string());
+    }
     ops.insert(key.to_string(), flags.clone());
     drop(ops);
     crate::power::sync(app, true);
@@ -197,74 +203,160 @@ pub fn start_hash_candidates(app: &AppHandle) -> Result<String, String> {
     Ok(key)
 }
 
-/// Refresh a vault's record, rebuild the plan, then ask Windows to eject it.
-/// Safe disconnect: stop whatever the app itself still does on the drive,
-/// optionally refresh its record with a quick scan, then eject it. The
-/// eject is tried a few times: the scan's last file handle and the folder
-/// watcher take a moment to close.
-pub fn start_disconnect(app: &AppHandle, loc: Location, refresh: bool) -> Result<String, String> {
+/// Letters of the drives an operation touches.
+fn letters_of(flags: &OpFlags) -> Vec<char> {
+    flags.paths.iter().filter_map(|p| p.chars().next()).filter(|c| c.is_ascii_alphabetic()).map(|c| c.to_ascii_uppercase()).collect()
+}
+
+/// Running operations that touch any of these drives, ejects left out.
+/// Checksums of duplicate candidates read whatever is connected.
+fn ops_on(app: &AppHandle, letters: &[char]) -> Vec<String> {
+    app.try_state::<AppState>()
+        .and_then(|s| s.ops.lock().ok().map(|o| o.iter().filter(|(k, f)| !k.starts_with("disconnect:") && (*k == "hash-candidates" || letters_of(f).iter().any(|l| letters.contains(l)))).map(|(k, _)| k.clone()).collect()))
+        .unwrap_or_default()
+}
+
+/// An operation that writes files; the rest only read and are stopped freely.
+fn writes(key: &str) -> bool {
+    ["apply:", "job:", "files:"].iter().any(|p| key.starts_with(p))
+}
+
+/// Safe disconnect. What Windows ejects is a device, which may carry several
+/// drives (a two-disk dock), so everything here is about all of them: new
+/// work on them is refused from this moment (`register_with`), the app's own
+/// work is stopped or, for copies when asked, finished, the folder watches
+/// are closed, and then Windows is asked until it agrees.
+///
+/// `writing` says what to do with a copy that is running: "stop" it between
+/// two blocks (its temporary file is removed, and the change stays approved
+/// for next time), "wait" for it, or "ask", which starts nothing and answers
+/// with what is running.
+pub fn start_disconnect(app: &AppHandle, loc: Location, refresh: bool, writing: &str) -> Result<DisconnectStart, String> {
     if !loc.online {
         return Err(format!("'{}' is not connected.", loc.name));
     }
-    let key = format!("disconnect:{}", loc.id);
-    let cancel = register_with(app, &key, vec![loc.root_path.clone()])?.cancel;
-    let app2 = app.clone();
-    let key2 = key.clone();
-    std::thread::spawn(move || {
-        let db = app2.state::<AppState>().db.clone();
-        // A scan still running on the drive holds a file open; stop it and
-        // wait until it has let go (a cancelled hash gives up within a chunk).
-        let scan_key = format!("scan:{}", loc.id);
-        if is_running(&app2, &scan_key) {
-            cancel_op(&app2, &scan_key);
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-            while is_running(&app2, &scan_key) && !cancel.load(Ordering::Relaxed) && std::time::Instant::now() < deadline {
-                std::thread::sleep(std::time::Duration::from_millis(200));
+    let unit = eject::unit_for(&loc.root_path).map_err(|e| e.to_string())?;
+    let on_unit = |l: &Location| l.root_path.chars().next().is_some_and(|c| unit.letters.contains(&c.to_ascii_uppercase()));
+    let mut locs = vec![loc.clone()];
+    {
+        let state = app.state::<AppState>();
+        let conn = state.db.conn().map_err(|e| e.to_string())?;
+        let disks = locations::list_disks();
+        for mut l in db::list_locations(&conn).map_err(|e| e.to_string())? {
+            locations::resolve(&mut l, &disks);
+            if l.online && l.id != loc.id && on_unit(&l) {
+                locs.push(l);
             }
         }
+    }
+    let mut drives: Vec<String> = locs.iter().map(|l| l.name.clone()).collect();
+    for c in &unit.letters {
+        if !locs.iter().any(|l| l.root_path.to_ascii_uppercase().starts_with(*c)) {
+            drives.push(format!("{c}:"));
+        }
+    }
+    let writers: Vec<String> = ops_on(app, &unit.letters).into_iter().filter(|k| writes(k)).collect();
+    if writing == "ask" && !writers.is_empty() {
+        return Ok(DisconnectStart { started: false, drives, writing: writers.len() });
+    }
+    let wait = writing == "wait";
+
+    // Claim every drive of the device in one step.
+    let keys: Vec<String> = locs.iter().map(|l| format!("disconnect:{}", l.id)).collect();
+    let flags = OpFlags { paths: Arc::new(unit.letters.iter().map(|c| format!("{c}:\\")).collect()), ..Default::default() };
+    {
+        let state = app.state::<AppState>();
+        let mut ops = state.ops.lock().map_err(|e| e.to_string())?;
+        if ops.iter().any(|(k, f)| k.starts_with("disconnect:") && letters_of(f).iter().any(|l| unit.letters.contains(l))) {
+            return Err(format!("{} is already being ejected.", eject::join(&drives)));
+        }
+        for k in &keys {
+            ops.insert(k.clone(), flags.clone());
+        }
+    }
+    crate::power::sync(app, true);
+
+    let answer = DisconnectStart { started: true, drives: drives.clone(), writing: writers.len() };
+    let app2 = app.clone();
+    std::thread::spawn(move || {
+        let cancel = flags.cancel.clone();
+        let say = |phase: &str, message: String, blockers: &[eject::Blocker]| {
+            let _ = app2.emit("eject-progress", &EjectProgress { location_id: loc.id.clone(), phase: phase.into(), message, drives: drives.clone(), blockers: blockers.to_vec() });
+        };
+        // 1. The app's own work.
+        let busy = ops_on(&app2, &unit.letters);
+        for k in busy.iter().filter(|k| !(wait && writes(k))) {
+            cancel_op(&app2, k);
+        }
+        let copying = wait && busy.iter().any(|k| writes(k));
+        say(if copying { "waiting" } else { "stopping" }, if copying { "Finishing the copy first".into() } else { "Stopping the app's own work".into() }, &[]);
+        let mut limit = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let left = ops_on(&app2, &unit.letters);
+            if left.is_empty() || cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            if wait && left.iter().any(|k| writes(k)) {
+                limit = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            } else if std::time::Instant::now() > limit {
+                break; // still holding a file: Windows will refuse, and say so
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        // 2. The record, when asked.
         if refresh && !cancel.load(Ordering::Relaxed) {
-            scan::scan_location(&db, &app2, &key2, &loc, false, cancel.clone());
+            say("refreshing", format!("Updating the record of {}", loc.name), &[]);
+            let db = app2.state::<AppState>().db.clone();
+            scan::scan_location(&db, &app2, &keys[0], &loc, false, cancel.clone());
             rebuild_plan(&app2);
         }
-        let mount = locations::disk_for(std::path::Path::new(&loc.root_path), &locations::list_disks())
-            .map(|d| d.mount_point.clone())
-            .unwrap_or_else(|| loc.root_path.clone());
-        let done = if refresh { "Record updated. " } else { "" };
-        let (kind, message) = if cancel.load(Ordering::Relaxed) {
-            ("eject_failed", "Disconnect cancelled".to_string())
+        // 3. The folder watches, then Windows.
+        let result = if cancel.load(Ordering::Relaxed) {
+            Ok(false)
         } else {
-            // The folder watcher holds a handle on watched roles; Windows
-            // refuses the eject while it is open.
-            crate::watch::release(&loc.id);
-            let mut result = locations::eject(&mount);
-            for _ in 0..2 {
-                if result.is_ok() || cancel.load(Ordering::Relaxed) {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(1500));
-                result = locations::eject(&mount);
+            say("ejecting", "Asking Windows to let go".into(), &[]);
+            for l in &locs {
+                crate::watch::release(&l.id);
             }
-            match result {
-                Ok(()) => ("ejected", format!("{done}{} can be unplugged.", loc.name)),
-                Err(e) => {
-                    crate::watch::rewatch(&loc.id);
-                    ("eject_failed", format!("{done}Windows did not eject {mount}: {e}. Close any Explorer window or program that has a file open on it, then use 'Safely remove hardware' in the taskbar."))
-                }
-            }
+            let _quiet = eject::Quiet::begin();
+            eject::keep_asking(|| eject::ask(&unit), &cancel, eject::KEEP_TRYING, |b| {
+                let who = if b.is_empty() { "Windows".to_string() } else { eject::names(b) };
+                let message = if b.iter().all(|x| x.passing) { format!("Waiting for {who} to finish with it") } else { format!("{who} has it open. It ejects as soon as that is closed.") };
+                say("blocked", message, b);
+            })
         };
-        let _ = app2.emit(
-            "drive-event",
-            &DriveEvent {
-                kind: kind.into(),
-                mount_point: mount,
-                disk: None,
-                location: Some(loc.clone()),
-                message: Some(message),
-            },
-        );
-        unregister(&app2, &key2);
+        if !matches!(result, Ok(true)) {
+            for l in &locs {
+                crate::watch::rewatch(&l.id);
+            }
+        }
+        for k in &keys {
+            unregister(&app2, k);
+        }
+        crate::watch::look();
+        let all = eject::join(&drives);
+        match result {
+            Ok(true) => {
+                let message = format!("{all} can be unplugged now.");
+                notify_unseen(&app2, "Safe to unplug", &message);
+                say("ejected", message.clone(), &[]);
+                let _ = app2.emit("drive-event", &DriveEvent { kind: "ejected".into(), mount_point: loc.root_path.clone(), disk: None, location: Some(loc.clone()), message: Some(message) });
+            }
+            Ok(false) => say("cancelled", format!("{all} stays connected."), &[]),
+            Err((why, blockers)) => {
+                notify_unseen(&app2, "Do not unplug yet", &format!("{all} could not be ejected. {why}"));
+                say("failed", why, &blockers);
+            }
+        }
     });
-    Ok(key)
+    Ok(answer)
+}
+
+/// A Windows notification, when nobody is looking at the window.
+fn notify_unseen(app: &AppHandle, title: &str, body: &str) {
+    if !app.get_webview_window("main").is_some_and(|w| w.is_focused().unwrap_or(false)) {
+        crate::tray::notify(app, title, body);
+    }
 }
 
 /// Called when a registered location becomes reachable, and after a role

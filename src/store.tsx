@@ -1,4 +1,4 @@
-import type { DriveHealth, Job, JobProgress, Location, OpState, PlanSummary, ScanProgress } from "./api";
+import { api, errorText, type DriveHealth, type EjectProgress, type Job, type JobProgress, type Location, type OpState, type PlanSummary, type ScanProgress } from "./api";
 import type { PromptInput } from "./components/Prompts";
 
 export type Page = "dashboard" | "locations" | "pending" | "routines" | "library" | "sessions" | "changes" | "settings" | "activity";
@@ -27,6 +27,10 @@ export interface Store {
   opStates: OpState[];
   /** Pause or resume an operation; the buttons read the state back from `opStates`. */
   setPaused: (opId: string, paused: boolean) => Promise<void>;
+  /** Where each eject stands, keyed by location id. */
+  ejects: Record<string, EjectProgress>;
+  /** Forget the last eject of a drive, before a new one starts. */
+  clearEject: (id: string) => void;
   plan: PlanSummary | null;
   /** Vault the Pending page should open on. */
   focusVault: string | null;
@@ -53,10 +57,20 @@ export interface Store {
   go: (page: Page) => void;
 }
 
-/** Safe disconnect, from any page: asks whether to refresh the record first. */
-export function askDisconnect(store: Store, l: Location) {
-  const scanning = !!store.scans[l.id] && !store.scans[l.id].done;
-  store.prompt({ kind: "disconnect", location: l, scanning });
+/** Eject, from any page: starts at once; asks only when a copy is running on it. */
+export async function askDisconnect(store: Pick<Store, "prompt" | "toast" | "clearEject">, l: Location, refresh = false) {
+  try {
+    store.clearEject(l.id);
+    const r = await api.prepareDisconnect(l.id, refresh, "ask");
+    store.prompt({ kind: "disconnect", locationId: l.id, name: l.name, refresh, drives: r.drives, ask: !r.started });
+  } catch (e) {
+    store.toast(errorText(e), "error");
+  }
+}
+
+/** Can this drive be ejected from the app? */
+export function canEject(l: Location): boolean {
+  return l.online && l.kind !== "cloud" && l.kind !== "ignored" && !l.root_path.toUpperCase().startsWith("C:");
 }
 
 export function locationById(store: Store, id: string): Location | undefined {

@@ -66,7 +66,7 @@ function RunningNow({ store }: { store: Store }) {
   for (const s of states) {
     if (rows.some((r) => r.key === s.key)) continue;
     const [kind, id] = s.key.split(":");
-    rows.push({ key: s.key, title: kind === "disconnect" ? `Preparing ${locationById(store, id ?? "")?.name ?? id} for disconnect` : s.key, detail: "running", value: 0, total: 0, current: "", pausable: false });
+    rows.push({ key: s.key, title: kind === "disconnect" ? `Ejecting ${locationById(store, id ?? "")?.name ?? id}` : s.key, detail: "running", value: 0, total: 0, current: "", pausable: false });
   }
   const pausedKeys = new Set(states.filter((s) => s.paused).map((s) => s.key));
   const waitingKeys = new Set(states.filter((s) => s.waiting).map((s) => s.key));

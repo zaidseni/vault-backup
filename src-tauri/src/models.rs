@@ -925,9 +925,31 @@ pub struct Session {
     pub bytes: i64,
 }
 
+/// Answer to a safe disconnect: started, or a copy is running and the owner
+/// has to say what happens to it.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct DisconnectStart {
+    pub started: bool,
+    /// Everything that leaves with the drive (a dock carries several).
+    pub drives: Vec<String>,
+    /// Copies running on them.
+    pub writing: usize,
+}
+
+/// `phase`: "stopping", "waiting", "refreshing", "ejecting", "blocked", then
+/// one of "ejected", "failed", "cancelled".
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct EjectProgress {
+    pub location_id: String,
+    pub phase: String,
+    pub message: String,
+    pub drives: Vec<String>,
+    pub blockers: Vec<crate::eject::Blocker>,
+}
+
 /// Sent to the window when a drive appears, disappears or was ejected.
 /// `kind`: "unknown" (drive with no registration), "attached", "detached",
-/// "ejected", "eject_failed".
+/// "ejected".
 #[derive(Debug, Clone, Serialize)]
 pub struct DriveEvent {
     pub kind: String,

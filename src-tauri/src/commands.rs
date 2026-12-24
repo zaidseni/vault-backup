@@ -437,11 +437,17 @@ pub fn start_scan(app: AppHandle, state: State<AppState>, location_id: String, d
 }
 
 #[tauri::command]
-pub fn prepare_disconnect(app: AppHandle, state: State<AppState>, location_id: String, refresh: bool) -> CmdResult<String> {
+pub fn prepare_disconnect(app: AppHandle, state: State<AppState>, location_id: String, refresh: bool, writing: String) -> CmdResult<DisconnectStart> {
     let conn = state.db.conn().map_err(err)?;
     let loc = load_location(&conn, &location_id)?;
     drop(conn);
-    ops::start_disconnect(&app, loc, refresh)
+    ops::start_disconnect(&app, loc, refresh, &writing)
+}
+
+/// End a program that blocks an eject; only one the app just named.
+#[tauri::command]
+pub fn end_blocker(pid: u32) -> CmdResult<String> {
+    crate::eject::end_program(pid).map_err(err)
 }
 
 #[tauri::command]

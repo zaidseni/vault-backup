@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, errorText, type FolderProtection, type Recommendation, type Routine, type Session } from "../api";
 import { dayLabel, formatBytes, formatCount, formatDate, timeAgo } from "../format";
-import type { Store } from "../store";
+import { askDisconnect, canEject, type Store } from "../store";
 import { Empty, HealthLight, PageHead, whereNow } from "../components/ui";
 
 /** Days unplugged before a reminder: an SSD's unpowered retention is rated in months, a hard drive's in years. */
@@ -200,7 +200,8 @@ export default function Dashboard({ store }: { store: Store }) {
         ) : (
           <div className="drive-list">
             {drives.map((l) => (
-              <button key={l.id} className={`drive-line ${l.online ? "" : "off"}`} title={l.online ? `${whereNow(l)} · ${formatBytes((l.total_bytes ?? 0) - (l.free_bytes ?? 0))} used of ${formatBytes(l.total_bytes)}` : `Last seen ${formatDate(l.last_seen)}`} onClick={() => { store.setFocusDrive(l.id); store.go("locations"); }}>
+              <div key={l.id} className="drive-row">
+              <button className={`drive-line ${l.online ? "" : "off"}`} title={l.online ? `${whereNow(l)} · ${formatBytes((l.total_bytes ?? 0) - (l.free_bytes ?? 0))} used of ${formatBytes(l.total_bytes)}` : `Last seen ${formatDate(l.last_seen)}`} onClick={() => { store.setFocusDrive(l.id); store.go("locations"); }}>
                 <HealthLight health={store.health[l.id]} online={l.online} />
                 <span className="drive-line-main">
                   <b className="ellipsis">{l.name}</b>
@@ -208,6 +209,8 @@ export default function Dashboard({ store }: { store: Store }) {
                 </span>
                 <span className="small muted nowrap">{l.total_bytes ? `${formatBytes(l.free_bytes)} free` : l.online ? "connected" : ""}</span>
               </button>
+              {canEject(l) && <button className="btn btn-sm btn-ghost" disabled={store.opStates.some((o) => o.key === `disconnect:${l.id}`)} title={`Make ${l.name} safe to unplug`} onClick={() => void askDisconnect(store, l)}>Eject</button>}
+              </div>
             ))}
           </div>
         )}

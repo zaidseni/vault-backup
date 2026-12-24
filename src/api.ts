@@ -480,11 +480,36 @@ export interface Session {
 }
 
 export interface DriveEvent {
-  kind: "unknown" | "formatted" | "attached" | "detached" | "ejected" | "eject_failed" | "catalog_corrupt";
+  kind: "unknown" | "formatted" | "attached" | "detached" | "ejected" | "catalog_corrupt";
   mount_point: string;
   disk: DiskInfo | null;
   location: Location | null;
   message: string | null;
+}
+
+/** A program that keeps a drive from being ejected. */
+export interface EjectBlocker {
+  pid: number;
+  name: string;
+  path: string;
+  passing: boolean;
+  can_end: boolean;
+}
+
+export interface EjectProgress {
+  location_id: string;
+  phase: "stopping" | "waiting" | "refreshing" | "ejecting" | "blocked" | "ejected" | "failed" | "cancelled";
+  message: string;
+  /** Everything that leaves together: a dock carries several drives. */
+  drives: string[];
+  blockers: EjectBlocker[];
+}
+
+export interface DisconnectStart {
+  started: boolean;
+  drives: string[];
+  /** Copies running on them; the owner says what happens to those first. */
+  writing: number;
 }
 
 export interface LayoutReport {
@@ -945,7 +970,10 @@ export const api = {
   protection: () => invoke<FolderProtection[]>("protection"),
   checkLayout: (locationId: string) => invoke<LayoutReport>("check_layout", { locationId }),
   /** Stop the app's own work on the drive, refresh its record if asked, then eject it. */
-  prepareDisconnect: (locationId: string, refresh: boolean) => invoke<string>("prepare_disconnect", { locationId, refresh }),
+  prepareDisconnect: (locationId: string, refresh: boolean, writing: "ask" | "stop" | "wait") =>
+    invoke<DisconnectStart>("prepare_disconnect", { locationId, refresh, writing }),
+  /** End a program the app just named as blocking an eject. */
+  endBlocker: (pid: number) => invoke<string>("end_blocker", { pid }),
   listActions: (status?: ActionStatus | "", locationId?: string | null, limit = 2000) =>
     invoke<Action[]>("list_actions", { status: status || null, locationId: locationId ?? null, limit }),
   setActionsStatus: (ids: number[], status: "pending" | "approved" | "rejected") =>
@@ -1013,6 +1041,11 @@ export const api = {
     listen<DeviceReport>("device-report", (e) => cb(e.payload)),
   onRuleRun: (cb: (message: string) => void): Promise<UnlistenFn> =>
     listen<string>("rule-run", (e) => cb(e.payload)),
+  onEjectProgress: (cb: (p: EjectProgress) => void): Promise<UnlistenFn> =>
+    listen<EjectProgress>("eject-progress", (e) => cb(e.payload)),
+  /** Eject chosen from the tray menu; carries the location's id. */
+  onEjectRequest: (cb: (locationId: string) => void): Promise<UnlistenFn> =>
+    listen<string>("eject-request", (e) => cb(e.payload)),
   onNavigate: (cb: (page: string) => void): Promise<UnlistenFn> =>
     listen<string>("navigate", (e) => cb(e.payload)),
   onPlanUpdated: (cb: (p: PlanSummary) => void): Promise<UnlistenFn> =>

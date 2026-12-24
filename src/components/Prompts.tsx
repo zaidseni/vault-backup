@@ -1,6 +1,7 @@
 import { useState } from "react";
-import { api, errorText, type ConflictAnswer, type ConflictQuestion, type DeniedFiles, type DeviceReport, type DiskInfo, type Location, type LocationKind, type Recommendation } from "../api";
-import { formatMtime, timeAgo } from "../format";
+import { confirm } from "@tauri-apps/plugin-dialog";
+import { api, errorText, type ConflictAnswer, type ConflictQuestion, type DeniedFiles, type DeviceReport, type DiskInfo, type EjectBlocker, type Location, type LocationKind, type Recommendation } from "../api";
+import { formatMtime } from "../format";
 import { describeTarget } from "./Recommendation";
 import { formatBytes, formatCount } from "../format";
 import type { Store } from "../store";
@@ -16,7 +17,7 @@ export type Prompt =
   | { id: number; kind: "backup-day"; rec: Recommendation }
   | { id: number; kind: "conflict"; q: ConflictQuestion }
   | { id: number; kind: "denied"; d: DeniedFiles }
-  | { id: number; kind: "disconnect"; location: Location; scanning: boolean };
+  | { id: number; kind: "disconnect"; locationId: string; name: string; refresh: boolean; drives: string[]; ask: boolean };
 
 type DistributiveOmit<T, K extends keyof never> = T extends unknown ? Omit<T, K> : never;
 /** A prompt before it is queued (the queue assigns the id). */
@@ -24,8 +25,9 @@ export type PromptInput = DistributiveOmit<Prompt, "id">;
 
 export default function Prompts({ prompts, dismiss, store }: { prompts: Prompt[]; dismiss: (id: number) => void; store: Store }) {
   // A question an operation is waiting on (a conflict, files Windows
-  // refused) goes first: a copy must not sit behind a reminder.
-  const current = prompts.find((p) => p.kind === "conflict" || p.kind === "denied") ?? prompts[0];
+  // refused) goes first: a copy must not sit behind a reminder. Then an
+  // eject: somebody is standing there with a hand on the cable.
+  const current = prompts.find((p) => p.kind === "conflict" || p.kind === "denied") ?? prompts.find((p) => p.kind === "disconnect") ?? prompts[0];
   if (!current) return null;
   return (
     <div className="modal-backdrop">
@@ -38,7 +40,7 @@ export default function Prompts({ prompts, dismiss, store }: { prompts: Prompt[]
         {current.kind === "catalog-corrupt" && <CatalogCorrupt p={current} dismiss={dismiss} store={store} />}
         {current.kind === "conflict" && <ConflictPrompt p={current} dismiss={dismiss} store={store} />}
         {current.kind === "denied" && <DeniedPrompt p={current} dismiss={dismiss} store={store} />}
-        {current.kind === "disconnect" && <DisconnectPrompt p={current} dismiss={dismiss} store={store} />}
+        {current.kind === "disconnect" && <DisconnectPrompt key={current.id} p={current} dismiss={dismiss} store={store} />}
         {current.kind === "backup-day" && (
           <>
             <h3>Backup day</h3>
@@ -73,34 +75,86 @@ export default function Prompts({ prompts, dismiss, store }: { prompts: Prompt[]
   );
 }
 
-/** Safe disconnect: eject now, or refresh the drive's record first. */
+/** An eject from start to "you can unplug it": what the app waits for, and who is in the way. */
 function DisconnectPrompt({ p, dismiss, store }: { p: Extract<Prompt, { kind: "disconnect" }>; dismiss: (id: number) => void; store: Store }) {
+  const [ask, setAsk] = useState(p.ask);
   const [busy, setBusy] = useState(false);
-  const l = p.location;
-  const go = async (refresh: boolean) => {
+  const now = ask ? undefined : store.ejects[p.locationId];
+  const phase = now?.phase ?? "ejecting";
+  const drives = now?.drives.length ? now.drives : p.drives;
+  const others = drives.filter((d) => d !== p.name);
+
+  const start = async (writing: "ask" | "stop" | "wait") => {
     setBusy(true);
+    store.clearEject(p.locationId);
     try {
-      await api.prepareDisconnect(l.id, refresh);
-      store.toast(refresh ? `Updating the record of ${l.name}, then ejecting…` : `Ejecting ${l.name}…`);
-      dismiss(p.id);
+      const r = await api.prepareDisconnect(p.locationId, p.refresh, writing);
+      setAsk(!r.started);
     } catch (e) {
       store.toast(errorText(e), "error");
     } finally {
       setBusy(false);
     }
   };
+  const end = async (b: EjectBlocker) => {
+    const ok = await confirm(`End ${b.name}?\n\nAnything it has not saved is lost.`, { title: "End program", kind: "warning" });
+    if (!ok) return;
+    try {
+      store.toast(`${await api.endBlocker(b.pid)} ended`);
+    } catch (e) {
+      store.toast(errorText(e), "error");
+    }
+  };
+  const together = others.length > 0 && <p className="small muted">{others.join(" and ")} {others.length === 1 ? "is" : "are"} on the same USB device and {others.length === 1 ? "leaves" : "leave"} with it.</p>;
+
+  if (ask) {
+    return (
+      <>
+        <h3>A copy is running on {p.name}</h3>
+        <p className="muted">Stopping is safe: finished files stay, the half-copied one is removed, and approved changes continue the next time it is connected.</p>
+        {together}
+        <div className="row-end">
+          <button className="btn btn-ghost" disabled={busy} onClick={() => dismiss(p.id)}>Cancel</button>
+          <button className="btn" disabled={busy} onClick={() => start("wait")}>Finish it, then eject</button>
+          <button className="btn btn-primary" disabled={busy} onClick={() => start("stop")}>Stop it and eject</button>
+        </div>
+      </>
+    );
+  }
+  if (phase === "ejected") {
+    return (
+      <>
+        <h3 className="eject-ok">✓ Safe to unplug</h3>
+        <p>{now!.message}</p>
+        <div className="row-end"><button className="btn btn-primary" autoFocus onClick={() => dismiss(p.id)}>Done</button></div>
+      </>
+    );
+  }
+  const failed = phase === "failed";
   return (
     <>
-      <h3>Disconnect {l.name}</h3>
-      <p className="muted">
-        {p.scanning ? "Its scan is stopped first. " : ""}
-        {l.last_scan ? <>Its record is from {timeAgo(l.last_scan)}. </> : <>It has never been scanned. </>}
-        A quick refresh notes what changed on it since (names, sizes and dates only; usually seconds, longer the first time), so that Find and the protection bars stay right while it is away. Ejecting now keeps the record as it is.
-      </p>
+      <h3>{failed ? `${p.name} is still in use. Do not unplug it yet.` : `Ejecting ${p.name}`}</h3>
+      <p className={failed ? "warn" : "muted"}>{failed ? now!.message : <span className="pulse">{now?.message ?? "Asking Windows to let go"}</span>}</p>
+      {!!now?.blockers.some((b) => b.can_end) && (
+        <ul className="blockers">
+          {now.blockers.filter((b) => b.can_end).map((b) => (
+            <li key={b.pid}><b className="ellipsis" title={b.path}>{b.name}</b><button className="btn btn-sm" title="End this program so the drive can go" onClick={() => end(b)}>End program</button></li>
+          ))}
+        </ul>
+      )}
+      {together}
       <div className="row-end">
-        <button className="btn btn-ghost" disabled={busy} onClick={() => dismiss(p.id)}>Cancel</button>
-        <button className="btn" disabled={busy} onClick={() => go(true)}>Refresh, then eject</button>
-        <button className="btn btn-primary" disabled={busy} onClick={() => go(false)}>Eject now</button>
+        {failed ? (
+          <>
+            <button className="btn btn-ghost" onClick={() => dismiss(p.id)}>Close</button>
+            <button className="btn btn-primary" disabled={busy} onClick={() => start("ask")}>Try again</button>
+          </>
+        ) : (
+          <>
+            <button className="btn btn-ghost" title="Keep it connected" onClick={() => api.cancelOp(`disconnect:${p.locationId}`).catch(() => {})}>Cancel</button>
+            <button className="btn" title="It carries on; you are told when you can unplug" onClick={() => dismiss(p.id)}>Hide</button>
+          </>
+        )}
       </div>
     </>
   );

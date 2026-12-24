@@ -23,6 +23,8 @@ enum Cmd {
     Release(String, mpsc::Sender<()>),
     /// Watch it again (the eject failed; the drive is still here).
     Rewatch(String),
+    /// Look at the drives now instead of at the next pass.
+    Look,
 }
 
 static CMDS: std::sync::Mutex<Option<mpsc::Sender<Cmd>>> = std::sync::Mutex::new(None);
@@ -45,6 +47,11 @@ pub fn rewatch(location_id: &str) {
     send(Cmd::Rewatch(location_id.to_string()));
 }
 
+/// A drive was just ejected (or not): notice it at once.
+pub fn look() {
+    send(Cmd::Look);
+}
+
 pub fn start(app: AppHandle) {
     std::thread::spawn(move || {
         // Give the window time to register its event listeners.
@@ -55,7 +62,7 @@ pub fn start(app: AppHandle) {
     });
 }
 
-fn is_system_drive(mount: &str) -> bool {
+pub fn is_system_drive(mount: &str) -> bool {
     let sys = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
     mount.trim_end_matches(['\\', '/']).eq_ignore_ascii_case(sys.trim_end_matches(['\\', '/']))
 }
@@ -111,6 +118,7 @@ fn run(app: AppHandle) -> Result<()> {
     let mut first = true;
     let mut ticks: u64 = 0;
     let mut corruption_reported = false;
+    let mut next: Option<Cmd> = None;
 
     loop {
         // Catalog health check every ~2 hours (startup already checked once);
@@ -148,7 +156,7 @@ fn run(app: AppHandle) -> Result<()> {
                 dirty.insert(id.clone(), Instant::now());
             }
         }
-        while let Ok(cmd) = cmd_rx.try_recv() {
+        for cmd in next.take().into_iter().chain(cmd_rx.try_iter()) {
             match cmd {
                 Cmd::Release(id, ack) => {
                     if let Some(root) = watched.remove(&id) {
@@ -161,7 +169,15 @@ fn run(app: AppHandle) -> Result<()> {
                 Cmd::Rewatch(id) => {
                     released.remove(&id);
                 }
+                Cmd::Look => {}
             }
+        }
+        // While Windows is asked to eject a drive nothing here touches one:
+        // reading a marker could block it, and a drive that blinks away and
+        // back after a refusal would be taken for a new one and scanned.
+        if crate::eject::active() {
+            next = cmd_rx.recv_timeout(Duration::from_millis(200)).ok();
+            continue;
         }
 
         let mut disks = locations::list_disks();
@@ -304,6 +320,7 @@ fn run(app: AppHandle) -> Result<()> {
             // Online state changes what the planner proposes (direct copies
             // while the staging drive is away, suggested vaults).
             ops::rebuild_plan(&app);
+            tray::sync_drives(&app, &locs);
         }
         // Routines whose moment has come, and released work whose drives are
         // connected and free.
@@ -314,7 +331,8 @@ fn run(app: AppHandle) -> Result<()> {
         }
         known_mounts = mounts;
         first = false;
-        std::thread::sleep(POLL);
+        // Commands are answered at once: an eject waits for `Release`.
+        next = cmd_rx.recv_timeout(POLL).ok();
     }
 }
 

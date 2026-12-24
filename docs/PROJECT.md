@@ -77,7 +77,7 @@ vault B:\Pictures\x.jpg          <- copied in a backup session, verified by chec
 3. **Verify before trusting.** A copy is complete only when the destination's checksum matches the source. Until then the source copy is not released.
 4. **Never prune on a bad scan.** A scan that finds nothing, or far fewer files than the record (less than half), is treated as a drive problem: the record is kept and the scan is flagged.
 5. **One scan at a time.** Parallel deep scans over USB have already caused Windows timeouts.
-6. **Records before disconnect.** "Safe disconnect" refreshes the record, rebuilds the plan, then ejects.
+6. **Eject at once, safely.** Eject stops the app's own work on the drive and asks Windows until it lets go; it never forces. Updating the record first is a choice (Drives, right-click), since every connection starts with a scan anyway.
 7. **Minimal vault traffic.** New files go to staging first; a vault is written in sessions, in batches, as rarely as the user chooses. Direct device-to-vault copies are the exception, never the default.
 8. **The catalog is a cache.** If it is lost or damaged, drives are recognised again from their markers and rescanned. Nothing on any drive depends on the catalog.
 
@@ -103,7 +103,7 @@ There is no automatic backup run. The app keeps the log and **recommends**.
 | Change inside a connected device's `to Backup` | Rescan that folder after changes settle; recompute pending changes. |
 | Staging drive connects | Layout check; scan; show what is waiting to go in and out. |
 | Vault connects | Layout check; full scan; recompute; if changes are waiting for this vault, prompt: Later / Review / Approve all and apply. |
-| User asks to disconnect | Quick rescan, recompute, eject. |
+| User asks to eject | Stop or finish the app's work on every drive of that USB device, close the folder watches, eject; on request a quick rescan first. |
 | Sunday (scheduled) | Build and show the recommendation. |
 | Any drive disappears | Mark offline; pending changes stay. |
 

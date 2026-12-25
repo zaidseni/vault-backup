@@ -1,6 +1,6 @@
 [package]
 name = "vault-backup"
-version = "1.0.6"
+version = "1.0.7"
 description = "Manage backups across local drives, vaults and synced cloud folders"
 authors = ["zaidseni"]
 edition = "2024"

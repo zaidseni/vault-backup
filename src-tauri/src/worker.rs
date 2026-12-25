@@ -156,6 +156,11 @@ pub fn run_job(job: WorkerJob) -> WorkerResult {
                     on_existing: OnExisting::Trash { root: root.clone(), stamp: stamp.clone() },
                 })
                 .collect();
+            // Whether a plan or a job asked for it is not known here: what is
+            // displaced is then purged by hand only.
+            if items.iter().any(|it| it.was.is_some()) {
+                crate::trash::mark_planner_batch(&root, &stamp);
+            }
             let opts = EngineOptions { verify, ..EngineOptions::default() };
             let cancel = AtomicBool::new(false);
             let pause = AtomicBool::new(false);
@@ -341,6 +346,8 @@ mod tests {
         assert_eq!((r.copied, r.failed, r.ok), (1, 1, false), "{r:?}");
         assert_eq!(fs::read(dir.join("dst/a.txt")).unwrap(), b"alpha");
         assert!(dir.join(crate::locations::TRASH_DIR).exists(), "the old copy went to the trash");
+        let batch = fs::read_dir(dir.join(crate::locations::TRASH_DIR)).unwrap().flatten().find(|e| e.path().is_dir()).unwrap().path();
+        assert!(batch.join(crate::trash::PLANNER_MARKER).exists(), "and is purged by hand only");
         assert!(is_access_denied(&anyhow::Error::from(std::io::Error::from_raw_os_error(5))));
         assert!(!is_access_denied(&anyhow!("checksum mismatch")));
         fs::remove_dir_all(&dir).unwrap();

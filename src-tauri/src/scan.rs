@@ -820,6 +820,9 @@ fn scan_inner(
         db::record_twins(&conn, &loc.id, &twins, complete)?;
         conn.execute_batch("BEGIN")?;
         for (i, w) in changed.iter().enumerate() {
+            if !db::untouched(&conn, &loc.id, &w.rel, index.get(&w.rel.to_lowercase()).map(|f| &*f.seen))? {
+                continue;
+            }
             db::upsert_file(&conn, &loc.id, &w.rel, w.size, w.mtime, None, &seen_stamp)?;
             // A rewritten file is whatever it is now, no longer a mismatch.
             db::clear_mismatch(&conn, &loc.id, &w.rel)?;
@@ -874,7 +877,7 @@ fn scan_inner(
         conn.execute_batch("BEGIN")?;
         let mut gone = 0usize;
         for (key, f) in &index {
-            if !seen.contains_key(key) {
+            if !seen.contains_key(key) && db::untouched(&conn, &loc.id, &f.rel, Some(&f.seen))? {
                 db::delete_file(&conn, &loc.id, &f.rel)?;
                 gone += 1;
                 if gone % 5000 == 0 {
@@ -1038,6 +1041,45 @@ mod tests {
         assert!(!ex.is_excluded("Photos/Rawr/a.jpg", "a.jpg"));
     }
 
+
+    /// What a copy records between the walk and the writing of its result
+    /// stands: the walk passed there before it.
+    #[test]
+    fn a_scan_does_not_undo_what_a_copy_recorded_meanwhile() {
+        let dir = std::env::temp_dir().join(format!("vault-backup-meanwhile-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("v")).unwrap();
+        let db = Db::open(&dir.join("data")).unwrap();
+        let c = db.conn().unwrap();
+        let v = Location { id: "v".into(), name: "V".into(), kind: "vault".into(), root_path: dir.join("v").to_string_lossy().into(), online: true, ..Default::default() };
+        db::insert_location(&c, &v).unwrap();
+        for (rel, size) in [("back.txt", 5), ("gone.txt", 5), ("grown.txt", 3), ("erased.txt", 1)] {
+            db::upsert_file(&c, "v", rel, size, 1, None, "old").unwrap();
+        }
+        for n in ["grown.txt", "new.txt", "erased.txt"] {
+            std::fs::write(dir.join("v").join(n), b"as walked").unwrap();
+        }
+        struct Copies(rusqlite::Connection, std::sync::atomic::AtomicBool);
+        // SAFETY: only the thread of the scan calls it.
+        unsafe impl Sync for Copies {}
+        impl Sink for Copies {
+            fn scan(&self, p: &ScanProgress) {
+                if p.phase == "writing" && !self.1.swap(true, Ordering::Relaxed) {
+                    db::upsert_file(&self.0, "v", "back.txt", 5, 1, Some("h"), "run").unwrap();
+                    db::upsert_file(&self.0, "v", "grown.txt", 99, 2, Some("h"), "run").unwrap();
+                    db::delete_file(&self.0, "v", "erased.txt").unwrap();
+                }
+            }
+            fn job(&self, _p: &JobProgress) {}
+            fn apply(&self, _p: &JobProgress) {}
+        }
+        let sink = Copies(db.conn().unwrap(), Default::default());
+        scan_location(&db, &sink, "scan", &v, false, Arc::default());
+        let size = |rel: &str| db::get_file(&c, "v", rel).unwrap().map(|f| f.0);
+        assert_eq!((size("back.txt"), size("gone.txt")), (Some(5), None), "copied back, and really gone");
+        assert_eq!((size("grown.txt"), size("new.txt"), size("erased.txt")), (Some(99), Some(9), None));
+        drop((c, sink));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// A copy that comes while checksums are read gets the disk, and the
     /// checksums go on where they were.

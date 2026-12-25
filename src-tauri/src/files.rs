@@ -634,6 +634,18 @@ fn run_transfer(app: &AppHandle, key: &str, t: &Transfer, opts: &EngineOptions, 
     if t.is_move && !cancel.load(Ordering::Relaxed) && !moved_sources.is_empty() {
         prog.phase = "removing".into();
         for (s, dst, size, mtime) in moved_sources {
+            while pause.load(Ordering::Relaxed) && !cancel.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            // Stopped: what is copied stays copied, the other originals too.
+            if cancel.load(Ordering::Relaxed) {
+                return Err(Cancelled.into());
+            }
+            if last_emit.elapsed() > EMIT_EVERY {
+                prog.current = s.display().to_string();
+                emit(prog);
+                last_emit = Instant::now();
+            }
             if let Err(e) = engine::remove_moved(&s, &dst, size, mtime, &places) {
                 prog.failed += 1;
                 if errors.len() < 2000 {

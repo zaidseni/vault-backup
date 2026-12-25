@@ -2,9 +2,10 @@
 
 use crate::models::*;
 use anyhow::Result;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS locations (
@@ -756,23 +757,37 @@ pub struct IndexedFile {
     pub hashed: bool,
     /// The checksum on record, for a verify to compare against.
     pub hash: Option<String>,
+    /// Its stamp: another one later means that a copy wrote it since.
+    pub seen: Arc<str>,
 }
 
 /// Everything on record for a location, keyed by the lower-cased relative
 /// path (the table compares paths without case, like Windows). One query,
 /// so a rescan can compare in memory instead of asking per file.
 pub fn files_index(c: &Connection, location_id: &str) -> Result<HashMap<String, IndexedFile>> {
-    let mut st = c.prepare("SELECT rel_path, size, mtime, hash FROM files WHERE location_id=?1")?;
+    let mut st = c.prepare("SELECT rel_path, size, mtime, hash, last_seen FROM files WHERE location_id=?1")?;
     let rows = st.query_map(params![location_id], |r| {
         let hash: Option<String> = r.get(3)?;
-        Ok(IndexedFile { rel: r.get(0)?, size: r.get(1)?, mtime: r.get(2)?, hashed: hash.is_some(), hash })
+        Ok((IndexedFile { rel: r.get(0)?, size: r.get(1)?, mtime: r.get(2)?, hashed: hash.is_some(), hash, seen: Arc::from("") }, r.get::<_, String>(4)?))
     })?;
     let mut map = HashMap::new();
+    // One stamp per scan or run, shared by all its rows.
+    let mut stamps: HashSet<Arc<str>> = HashSet::new();
     for row in rows {
-        let f = row?;
+        let (mut f, seen) = row?;
+        f.seen = stamps.get(seen.as_str()).cloned().unwrap_or_else(|| Arc::from(seen));
+        stamps.insert(f.seen.clone());
         map.insert(f.rel.to_lowercase(), f);
     }
     Ok(map)
+}
+
+/// Is this record still the one an index read (`seen`: its stamp, `None`
+/// when there was none)? A copy that ran meanwhile knows better than a walk
+/// that passed there before it.
+pub fn untouched(c: &Connection, location_id: &str, rel: &str, seen: Option<&str>) -> Result<bool> {
+    let now: Option<String> = c.prepare_cached("SELECT last_seen FROM files WHERE location_id=?1 AND rel_path=?2")?.query_row(params![location_id, rel], |r| r.get(0)).optional()?;
+    Ok(now.as_deref() == seen)
 }
 
 /// Stamp every row of a location as seen now (one statement).

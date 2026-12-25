@@ -18,7 +18,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 /// FAT and exFAT store timestamps with 2 second granularity.
@@ -768,15 +768,11 @@ impl Places {
         Places::default().and(paths)
     }
 
-    /// The drives of these places, as the app recognised them.
+    /// The drives of these places: to be asked right after the app has
+    /// recognised them. A volume mounted in a folder counts as the drive it
+    /// is mounted on.
     pub fn located<'a>(locs: impl IntoIterator<Item = &'a crate::models::Location>) -> Places {
-        let mut out = Vec::new();
-        for l in locs.into_iter().filter(|l| l.online) {
-            out.push((drive_of(Path::new(&l.root_path)), l.volume_serial.clone()));
-        }
-        // Without a serial on record: as it is now.
-        let known: Vec<_> = out.iter().filter(|(_, s)| s.is_some()).cloned().collect();
-        Places(Arc::new(known)).and(out.iter().map(|(r, _)| r.as_path()))
+        Places::of(locs.into_iter().filter(|l| l.online).map(|l| Path::new(&l.root_path)))
     }
 
     /// The drive of `path` had this serial number.
@@ -888,11 +884,14 @@ pub fn run_copies<T: Send>(
         closed.store(true, Ordering::Relaxed);
     };
     let big = Mutex::new(());
+    // A file that is tried again is alone: were it the one that takes the
+    // drive down, the others would be blamed for it too.
+    let alone = RwLock::new(());
     let (tx, rx) = mpsc::channel::<CopyOutcome<T>>();
     std::thread::scope(|s| {
         for _ in 0..workers {
             let tx = tx.clone();
-            let (queue, big, closed, missing, given_up, places, ids, losses) = (&queue, &big, &closed, &missing, &given_up, &places, &ids, &losses);
+            let (queue, big, alone, closed, missing, given_up, places, ids, losses) = (&queue, &big, &alone, &closed, &missing, &given_up, &places, &ids, &losses);
             s.spawn(move || loop {
                 let _guard;
                 while closed.load(Ordering::Relaxed) && !cancel.load(Ordering::Relaxed) {
@@ -910,6 +909,8 @@ pub fn run_copies<T: Send>(
                 // A new name for every try: Windows gives a name used again
                 // within seconds its old age, and a scan clears old ones.
                 let tmp = tmp_for(&task.dst);
+                let _with = (tries == 0).then(|| alone.read().unwrap_or_else(|e| e.into_inner()));
+                let _without = (tries > 0).then(|| alone.write().unwrap_or_else(|e| e.into_inner()));
                 let id = ids.fetch_add(1, Ordering::Relaxed);
                 let lost = losses.load(Ordering::Relaxed);
                 let work = task.size + if verify(&task) { task.size } else { 0 };
@@ -955,9 +956,9 @@ pub fn run_copies<T: Send>(
                 };
                 if let Err(e) = &mut result {
                     let away = if e.is::<Cancelled>() { None } else { places.gone([&task.src, &task.dst]) };
-                    if let Some(root) = away.as_ref().filter(|_| given_up.load(Ordering::Relaxed)) {
+                    if given_up.load(Ordering::Relaxed) && (away.is_some() || is_drive_error(e)) {
                         // Caught in the middle of a file when the wait ended.
-                        *e = DriveGone(root.display().to_string()).into();
+                        *e = DriveGone(away.map_or("A drive".into(), |r| r.display().to_string())).into();
                     } else if !e.is::<Cancelled>() && !given_up.load(Ordering::Relaxed) {
                         // A drive that resets is back before anyone looks:
                         // the same file gets another try, but not for ever.

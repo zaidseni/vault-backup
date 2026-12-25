@@ -6,6 +6,7 @@ import { askDisconnect, canEject, type Store } from "../store";
 import { DriveName, Empty, HealthLight, Help, KindBadge, LIGHT_LABEL, OnlineDot, PageHead, Progress, ROLE_LABEL, roleLabel, Safe, Sparkline, TWINS_WHY, whereNow } from "../components/ui";
 import { scanWork, WorkBar } from "../components/Work";
 import DriveTools from "../components/DriveTools";
+import { FormatJob, isWholeDrive } from "../components/FormatDrive";
 import { sortBy, Th, useContextMenu, useSort, type MenuItem } from "../components/desk";
 import Files from "./Files";
 
@@ -364,6 +365,8 @@ function DrivePanel({ l, store }: { l: Location; store: Store }) {
         setHistory(null);
       } else if (name !== l.name) {
         store.toast(`Renamed to ${updated.name}`, "success");
+        // Windows shows the same name; a drive in use may need a prompt.
+        if (isWholeDrive(l) && l.online && !l.root_path.toUpperCase().startsWith("C:")) await api.matchLabel(l.id).catch((e) => store.toast(`Windows keeps the old name: ${errorText(e)}`, "info"));
       }
       await store.refresh();
     } catch (e) {
@@ -496,6 +499,7 @@ function DrivePanel({ l, store }: { l: Location; store: Store }) {
 
   return (
     <div className="bands">
+      <FormatJob store={store} l={l} />
       {/* ---- 1. State: what is true now, and the two things to do about it */}
       <section className="band">
         <div className="band-body">
@@ -646,7 +650,7 @@ function DrivePanel({ l, store }: { l: Location; store: Store }) {
         <button className="band-head" onClick={() => setToolsOpen((v) => !v)} aria-expanded={toolsOpen}>
           <span className={`chev ${toolsOpen ? "open" : ""}`}>▶</span>
           <b>Tools</b>
-          <span className="muted small">scan · verify · SMART · folders · copier · disk tools · rename</span>
+          <span className="muted small">scan · verify · SMART · folders · copier · rename · format</span>
         </button>
         {toolsOpen && (
           <div className="band-body">
@@ -685,7 +689,7 @@ function DrivePanel({ l, store }: { l: Location; store: Store }) {
               <span className="grow" />
               <button className="btn btn-sm btn-ghost danger" title="Forget this drive; no file on it is touched" onClick={remove}>Remove</button>
             </div>
-            {mount && l.online && <DriveTools store={store} mount={mount} />}
+            {mount && l.online && !store.reformats.some((r) => r.location_id === l.id) && <DriveTools store={store} mount={mount} location={l} />}
           </div>
         )}
       </section>

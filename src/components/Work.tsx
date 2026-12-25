@@ -30,6 +30,10 @@ export interface Work {
   paused: boolean;
   pausable: boolean;
   messages: string[];
+  /** Cannot be stopped at this point. */
+  fixed?: boolean;
+  /** Where the owner goes on with it. */
+  open?: () => void;
 }
 
 const LARGE = 64 * 1024 * 1024;
@@ -67,6 +71,7 @@ function held(store: Store, key: string, busy: string | null, gone: string | nul
 
 const DOING: Record<string, string> = {
   scanning: "Counting", mirroring: "Clearing up", removing: "Removing the originals",
+  saving: "Copying the files out", formatting: "Formatting", back: "Bringing the files back", checking: "Checking",
   looking: "Listing", writing: "Updating the record", comparing: "Looking for duplicates", checksumming: "Checksums", verifying: "Verifying",
 };
 
@@ -84,16 +89,18 @@ export function copyWork(store: Store, key: string, title: string, p: JobProgres
     key, title, ...h,
     done: p.done,
     ok: p.done && p.status === "done",
-    doing: p.step === "checking" ? "Checking the copy" : p.step === "comparing" ? "Comparing both copies" : DOING[p.phase] ?? "",
+    doing: p.step === "checking" ? "Checking the copy" : p.step === "comparing" ? "Comparing both copies" : key.startsWith("format:") && p.phase === "comparing" ? "Looking for copies" : DOING[p.phase] ?? "",
     part: p.phase === "scanning" ? null : pct(p.work_total > 0 ? p.work_done : p.bytes_done, total) ?? pct(p.files_done, p.files_total),
     counts: p.done ? (p.status === "cancelled" ? `Stopped · ${over}` : over)
+      : p.files_total === 0 ? ""
       : p.phase === "scanning" ? `${formatCount(p.files_total)} files · ${formatBytes(p.bytes_total)}`
       : `${formatCount(p.files_done)} of ${formatCount(p.files_total)} files · ${formatBytes(p.bytes_done)} of ${formatBytes(p.bytes_total)}`,
     file: p.current,
     filePart: p.current_size >= LARGE ? pct(p.current_done, p.current_size) : null,
     rate: h.still ? 0 : p.rate,
     left: h.still ? "" : formatEta(p.eta_secs),
-    pausable: true,
+    pausable: p.phase !== "formatting",
+    fixed: p.phase === "formatting",
     messages: store.fileErrors[key] ?? [],
   };
 }
@@ -123,8 +130,9 @@ export function scanWork(store: Store, id: string, s: ScanProgress): Work {
 /** All that runs, what moves first; then what waits; then what just ended. */
 export function allWork(store: Store): Work[] {
   const name = (id: string) => locationById(store, id)?.name ?? "a drive";
+  const formatOf = (key: string) => store.reformats.find((r) => key === `format:${r.id}`);
   const out: Work[] = [
-    ...Object.entries(store.fileOps).map(([key, p]) => copyWork(store, key, `${p.done ? (p.moving ? "Moved" : "Copied") : p.moving ? "Moving" : "Copying"}${p.to ? ` to ${placeOf(store.locations, p.to)?.name ?? driveAt(store, p.to)}` : ""}`, p)),
+    ...Object.entries(store.fileOps).map(([key, p]) => copyWork(store, key, key.startsWith("format:") ? `Format of ${formatOf(key)?.name ?? "a drive"}` : `${p.done ? (p.moving ? "Moved" : "Copied") : p.moving ? "Moving" : "Copying"}${p.to ? ` to ${placeOf(store.locations, p.to)?.name ?? driveAt(store, p.to)}` : ""}`, p)),
     ...Object.entries(store.applies).map(([id, p]) => copyWork(store, `apply:${id}`, `Changes on ${name(id)}`, p)),
     ...Object.entries(store.runs).map(([id, p]) => copyWork(store, `job:${id}`, store.jobs.find((j) => j.id === id)?.name ?? "Manual job", p)),
     ...Object.entries(store.scans).map(([id, s]) => scanWork(store, id, s)),
@@ -132,8 +140,15 @@ export function allWork(store: Store): Work[] {
   for (const s of store.opStates) {
     if (out.some((w) => w.key === s.key)) continue;
     const [kind, id = ""] = s.key.split(":");
-    const title = kind === "disconnect" ? `Ejecting ${name(id)}` : kind === "scan" ? `Scan of ${name(id)}` : kind === "apply" ? `Changes on ${name(id)}` : kind === "hash-candidates" ? "Checking likely duplicates" : "Copying";
+    const title = kind === "disconnect" ? `Ejecting ${name(id)}` : kind === "scan" ? `Scan of ${name(id)}` : kind === "apply" ? `Changes on ${name(id)}` : kind === "hash-candidates" ? "Checking likely duplicates" : kind === "format" ? `Format of ${formatOf(s.key)?.name ?? "a drive"}` : "Copying";
     out.push({ key: s.key, title, ...held(store, s.key, null, null, false), done: false, ok: false, doing: "", part: null, counts: "", file: "", filePart: null, rate: 0, left: "", pausable: false, messages: [] });
+  }
+  // A format that is not over, and nothing works on it.
+  for (const r of store.reformats) {
+    const key = `format:${r.id}`;
+    if (out.some((w) => w.key === key)) continue;
+    const still = r.state === "ready" ? "Type its name to format it" : r.state === "short" ? `${formatCount(r.left_files)} file${r.left_files === 1 ? "" : "s"} exist only on it` : r.state === "back" && r.keep ? "Its files are on the other drive" : "Not finished";
+    out.push({ key, title: `Format of ${r.name}`, still, needs: true, paused: false, done: false, ok: false, doing: "", part: null, counts: "", file: "", filePart: null, rate: 0, left: "", pausable: false, messages: [], open: () => { store.setFocusDrive(r.location_id); store.go("locations"); } });
   }
   const rank = (w: Work) => (w.done ? 3 : w.needs ? 0 : w.still ? 2 : 1);
   return out.map((w, i) => [w, i] as const).sort((a, b) => rank(a[0]) - rank(b[0]) || a[1] - b[1]).map(([w]) => w);
@@ -203,6 +218,8 @@ function Buttons({ w, store }: { w: Work; store: Store }) {
   if (w.done) {
     return w.key.startsWith("files:") ? <button className="btn btn-sm btn-ghost" onClick={() => store.dismissFileOp(w.key)}>Dismiss</button> : null;
   }
+  if (w.open) return <button className="btn btn-sm" onClick={w.open}>Go on</button>;
+  if (w.fixed) return null;
   return (
     <>
       {w.pausable && <button className="btn btn-sm" title={w.paused ? undefined : "Others may use the drives meanwhile"} onClick={() => void store.setPaused(w.key, !w.paused)}>{w.paused ? "Resume" : "Pause"}</button>}

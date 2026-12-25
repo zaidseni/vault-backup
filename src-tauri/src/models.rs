@@ -1182,6 +1182,55 @@ pub struct DriveToolsInfo {
     pub can_convert: bool,
     /// Reasons the tools are refused; empty means allowed.
     pub blockers: Vec<String>,
+    /// What the app uses it for. Such a drive is formatted by a job that
+    /// brings its files to safety first.
+    #[serde(default)]
+    pub registered: Vec<String>,
+}
+
+/// A registered drive that is being formatted (see `reformat.rs`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Reformat {
+    pub id: String,
+    pub location_id: String,
+    pub name: String,
+    /// Where it is, `E:\`.
+    pub root: String,
+    pub serial: String,
+    pub new_serial: Option<String>,
+    pub hardware_id: Option<String>,
+    pub total_bytes: i64,
+    /// The drive the files wait on.
+    pub holder_id: Option<String>,
+    pub fs: String,
+    pub old_fs: String,
+    pub label: String,
+    pub quick: bool,
+    /// The files come back afterwards.
+    pub keep: bool,
+    /// "saving" (files go to the other drive) | "short" (files are only here
+    /// and have nowhere to go yet) | "ready" (waits for the name to be typed)
+    /// | "formatting" | "back" (files return) | "done".
+    pub state: String,
+    pub files: i64,
+    pub bytes: i64,
+    /// Files still to go the way of this state.
+    pub left_files: i64,
+    pub left_bytes: i64,
+    /// Why it stopped.
+    pub note: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReformatAsk {
+    pub location_id: String,
+    pub fs: String,
+    pub label: String,
+    pub quick: bool,
+    pub keep: bool,
+    pub holder_id: Option<String>,
 }
 
 /// One row of the Files page.

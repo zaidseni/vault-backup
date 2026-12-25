@@ -217,6 +217,10 @@ fn run(app: AppHandle) -> Result<()> {
             if registered || is_system_drive(m) || (first && !removable) {
                 continue;
             }
+            // Formatted by the app itself, which knows whose it is.
+            if state.db.conn().and_then(|c| crate::reformat::open_jobs(&c)).is_ok_and(|j| j.iter().any(|j| matches!(j.state.as_str(), "formatting" | "back") && j.root.eq_ignore_ascii_case(m))) {
+                continue;
+            }
             if prompted.insert(m.clone()) {
                 // The same physical disk as a registered drive, but no marker
                 // and (usually) a new volume serial: it was formatted. Offer

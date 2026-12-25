@@ -331,6 +331,12 @@ pub fn start_transfer(app: &AppHandle, t: Transfer) -> Result<String, String> {
             return Err(format!("Cannot {} a folder into itself ({})", if t.is_move { "move" } else { "copy" }, sp.display()));
         }
     }
+    if t.is_move {
+        for s in &t.sources {
+            ops::may_change(app, Path::new(s.trim()))?;
+        }
+    }
+    ops::may_change(app, &dest)?;
     let key = format!("files:{}", uuid::Uuid::new_v4());
     let mut touched = t.sources.clone();
     touched.push(t.dest_dir.clone());

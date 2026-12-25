@@ -1,16 +1,22 @@
 import { useEffect, useState } from "react";
 import { confirm } from "@tauri-apps/plugin-dialog";
-import { api, errorText, type DiskInfo, type DriveOp, type DriveToolsInfo } from "../api";
+import { api, errorText, type DiskInfo, type DriveOp, type DriveToolsInfo, type Location } from "../api";
 import { formatBytes } from "../format";
 import type { Store } from "../store";
+import { ChangeType, isWholeDrive } from "./FormatDrive";
 import { Help } from "./ui";
+
+/** The name as Windows can show it on a drive of this type (`drives::label_for`). */
+function labelFor(name: string, fs: string): string {
+  return name.replace(/[*?/\\|.,;:+=[\]<>"\u2018\u2019\u201a\u201b]/g, "").trim().slice(0, fs.toUpperCase() === "NTFS" ? 32 : 11).trim();
+}
 
 /**
  * Label, check, convert and format for attached drives; every tool runs as
  * administrator. With `mount` the tools for that one drive are shown at once
  * (inside a drive's panel); without it, a chip per attached drive.
  */
-export default function DriveTools({ store, mount }: { store: Store; mount?: string }) {
+export default function DriveTools({ store, mount, location }: { store: Store; mount?: string; location?: Location }) {
   const [disks, setDisks] = useState<DiskInfo[]>([]);
   const [open, setOpen] = useState<string | null>(null);
   const [info, setInfo] = useState<DriveToolsInfo | null>(null);
@@ -83,13 +89,29 @@ export default function DriveTools({ store, mount }: { store: Store; mount?: str
   // An unlabeled drive takes the word FORMAT: a bare letter is too easy to type by reflex.
   const expected = info ? (info.label || "FORMAT") : "";
   const blocked = !!info && info.blockers.length > 0;
+  const registered = !!info && info.registered.length > 0;
+  const whole = !!location && isWholeDrive(location);
+  const wanted = info && whole ? labelFor(location!.name, info.file_system) : "";
+  const matches = !wanted || info?.label.toLowerCase() === wanted.toLowerCase();
+  const matchLabel = async () => {
+    setBusy("Rename");
+    try {
+      await api.matchLabel(location!.id);
+      setInfo(await api.driveInfo(info!.letter));
+      store.refresh();
+    } catch (e) {
+      store.toast(errorText(e), "error");
+    } finally {
+      setBusy(null);
+    }
+  };
 
   return (
     <section className={mount ? "drive-tools embedded" : "drive-tools"}>
       {!mount && (
         <div className="row" style={{ marginBottom: 6 }}>
           <h2>Drive tools</h2>
-          <Help>Rename, check, convert or format an attached drive. Each tool asks Windows for administrator rights once. Drives registered as a vault, staging drive, cloud folder or device, and the Windows drive, are refused until the location is retired or removed.</Help>
+          <Help>Rename, check, convert or format an attached drive. Each tool asks Windows for administrator rights once. A registered drive is formatted from its own panel, where its files are brought to safety first. The Windows drive is always refused.</Help>
         </div>
       )}
       {!mount && <div className="chips">
@@ -116,13 +138,19 @@ export default function DriveTools({ store, mount }: { store: Store; mount?: str
           )}
           {!blocked && (
             <>
-              <div className="tool">
+              {registered && !matches && (
+                <div className="tool">
+                  <div><b>Name</b><div className="small muted">In Windows: {info.label ? `“${info.label}”` : "none"}.</div></div>
+                  <div className="row"><button className="btn btn-sm" disabled={!!busy} onClick={matchLabel}>Call it “{wanted}” there too</button></div>
+                </div>
+              )}
+              {!registered && <div className="tool">
                 <div><b>Name</b><div className="small muted">The volume label Windows shows.</div></div>
                 <div className="row">
                   <input value={label} maxLength={32} onChange={(e) => setLabel(e.target.value)} placeholder="Drive name" style={{ maxWidth: 260 }} />
                   <button className="btn btn-sm" disabled={!!busy || label.trim() === info.label} onClick={() => run("Rename", { op: "label", letter: info.letter, label: label.trim() })}>Rename</button>
                 </div>
-              </div>
+              </div>}
               <div className="tool">
                 <div><b>Check</b><div className="small muted" title="Repairing takes the drive offline for a moment">File system errors.</div></div>
                 <div className="row">
@@ -130,13 +158,14 @@ export default function DriveTools({ store, mount }: { store: Store; mount?: str
                   <button className="btn btn-sm" disabled={!!busy} onClick={() => run("Repair", { op: "check", letter: info.letter, fix: true }, `Check and repair ${info.root}? Windows takes the drive offline while it works; close anything that uses it first.`)}>Scan and repair</button>
                 </div>
               </div>
-              <div className="tool">
+              {registered && whole && <ChangeType store={store} l={location} info={info} />}
+              {!registered && <div className="tool">
                 <div><b>Convert to NTFS</b><div className="small muted">{info.can_convert ? "Keeps every file; FAT32 only. NTFS removes the 4 GB file size limit." : `Only FAT32 converts in place; ${info.file_system || "this"} does not (back up, format, copy back).`}</div></div>
                 <div className="row">
                   <button className="btn btn-sm" disabled={!!busy || !info.can_convert} onClick={() => run("Convert", { op: "convert", letter: info.letter }, `Convert ${info.root} from FAT32 to NTFS? Files stay in place, but the drive is dismounted while it runs. Have a backup anyway.`)}>Convert to NTFS</button>
                 </div>
-              </div>
-              <div className="tool">
+              </div>}
+              {!registered && <div className="tool">
                 <div><b>Format</b><div className="small muted">Erases everything. Type {expected ? <b>{expected}</b> : "the drive's name"} to confirm.</div></div>
                 <div>
                   <div className="row">
@@ -153,7 +182,7 @@ export default function DriveTools({ store, mount }: { store: Store; mount?: str
                     <button className="btn btn-sm btn-danger" disabled={!!busy || typed.trim().toLowerCase() !== expected.toLowerCase()} onClick={() => run("Format", { op: "format", letter: info.letter, fs, label: newLabel.trim(), quick }, `Format ${info.root} as ${fs}? EVERYTHING on it is erased and cannot be recovered by this app.`)}>Format {info.root}</button>
                   </div>
                 </div>
-              </div>
+              </div>}
             </>
           )}
           {output && <pre>{output}</pre>}

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { applyAppearance, applySavedAppearance } from "./theme";
-import { api, errorText, type DriveEvent, type DriveHealth, type EjectProgress, type FinishAction, type FinishState, type Job, type JobProgress, type Location, type OpState, type PlanSummary, type ScanProgress } from "./api";
+import { api, errorText, type DriveEvent, type DriveHealth, type EjectProgress, type FinishAction, type FinishState, type Job, type JobProgress, type Location, type OpState, type PlanSummary, type Reformat, type ScanProgress } from "./api";
 import { askDisconnect, type Page, type Store, type Toast } from "./store";
 import Prompts, { type Prompt, type PromptInput } from "./components/Prompts";
 import { FinishButton, FinishCountdown } from "./components/Finish";
@@ -42,6 +42,7 @@ export default function App() {
   const [scans, setScans] = useState<Record<string, ScanProgress>>({});
   const [runs, setRuns] = useState<Record<string, JobProgress>>({});
   const [applies, setApplies] = useState<Record<string, JobProgress>>({});
+  const [reformats, setReformats] = useState<Reformat[]>([]);
   const [fileOps, setFileOps] = useState<Record<string, JobProgress>>({});
   const [fileErrors, setFileErrors] = useState<Record<string, string[]>>({});
   const errorsRef = useRef(fileErrors);
@@ -200,6 +201,10 @@ export default function App() {
     }
   }, [toast]);
 
+  const refreshReformats = useCallback(async () => {
+    await api.listReformats().then(setReformats).catch(() => {});
+  }, []);
+
   const refresh = useCallback(async () => {
     asking.current.all++;
     try {
@@ -207,13 +212,14 @@ export default function App() {
       setLocations(locs);
       setJobs(jbs);
       setPlan(pl);
+      void refreshReformats();
     } catch (e) {
       toast(errorText(e), "error");
     } finally {
       asking.current.all--;
       setLoading(false);
     }
-  }, [toast]);
+  }, [toast, refreshReformats]);
 
   useEffect(() => {
     void refresh();
@@ -381,14 +387,23 @@ export default function App() {
     }).then(keep);
     void api.onFilesProgress((p) => {
       setFileOps((m) => ({ ...m, [p.job_id]: p }));
-      if (p.done) {
+      if (p.done && p.job_id.startsWith("format:")) {
+        // What is left of it to do is in the list of formats.
+        dismissFileOp(p.job_id);
+        void refresh();
+      } else if (p.done) {
         const text = p.status === "done" ? `${p.moving ? "Moved" : "Copied"} ${p.copied} file${p.copied === 1 ? "" : "s"}` : p.status === "cancelled" ? "Copy stopped" : p.status === "done_with_errors" ? `Copied ${p.copied}, ${p.failed} failed` : "Copy failed";
         toast(text, p.status === "done" ? "success" : p.status === "cancelled" ? "info" : "error");
         // One with something to read stays until it is dismissed.
         if (p.status === "done" || p.status === "cancelled") window.setTimeout(() => { if (!errorsRef.current[p.job_id]) dismissFileOp(p.job_id); }, 6000);
       }
     }).then(keep);
+    void api.onReformatsChanged(() => { void refreshReformats(); }).then(keep);
     void api.onFilesErrors((e) => {
+      if (e.op_id.startsWith("format:")) {
+        toast(e.errors[e.errors.length - 1], "error");
+        return;
+      }
       setFileErrors((m) => ({ ...m, [e.op_id]: e.errors }));
     }).then(keep);
     void api.onDeniedFiles((d) => {
@@ -409,9 +424,9 @@ export default function App() {
       if ((PAGES as string[]).includes(p)) setPage(p as Page);
     }).then(keep);
     return () => { disposed = true; unlisteners.forEach((u) => u()); };
-  }, [refresh, toast, pushPrompt, clearEject, showFinishReport, dismissFileOp]);
+  }, [refresh, refreshReformats, toast, pushPrompt, clearEject, showFinishReport, dismissFileOp]);
 
-  const store: Store = { locations, ejects, clearEject, jobs, scans, runs, applies, fileOps, fileErrors, dismissFileOp, opStates, setPaused, finish, setFinish, finishNow, plan, focusVault, setFocusVault, focusDrive, setFocusDrive, focusPath, setFocusPath, focusRoutine, setFocusRoutine, health, checkHealth, loading, refresh, refreshPlan, toast, prompt: pushPrompt, go: setPage };
+  const store: Store = { locations, ejects, clearEject, jobs, scans, runs, applies, fileOps, fileErrors, dismissFileOp, reformats, refreshReformats, opStates, setPaused, finish, setFinish, finishNow, plan, focusVault, setFocusVault, focusDrive, setFocusDrive, focusPath, setFocusPath, focusRoutine, setFocusRoutine, health, checkHealth, loading, refresh, refreshPlan, toast, prompt: pushPrompt, go: setPage };
   const busy =
     Object.values(scans).filter((s) => !s.done).length +
     Object.values(runs).filter((r) => !r.done).length +

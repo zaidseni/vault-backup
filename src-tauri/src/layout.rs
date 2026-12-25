@@ -43,6 +43,7 @@ pub fn is_standard(name: &str) -> bool {
 fn is_untouchable(path: &Path, name: &str) -> bool {
     if name == MARKER
         || name == TRASH_DIR
+        || name == crate::reformat::HELD
         || name.eq_ignore_ascii_case("$RECYCLE.BIN")
         || name.eq_ignore_ascii_case("System Volume Information")
         || name.eq_ignore_ascii_case("desktop.ini")

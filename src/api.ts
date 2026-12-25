@@ -560,13 +560,45 @@ export interface DriveToolsInfo {
   removable: boolean;
   can_convert: boolean;
   blockers: string[];
+  /** What the app uses it for: such a drive is formatted by a `Reformat`. */
+  registered: string[];
+}
+
+export type FileSystem = "NTFS" | "exFAT" | "FAT32";
+
+/** A registered drive that is being formatted; its files are safe first. */
+export interface Reformat {
+  id: string;
+  location_id: string;
+  name: string;
+  root: string;
+  holder_id: string | null;
+  fs: FileSystem;
+  old_fs: string;
+  keep: boolean;
+  /** "short": files are only here and have nowhere to go yet. "ready": waits for the typed name. */
+  state: "saving" | "short" | "ready" | "formatting" | "back";
+  files: number;
+  bytes: number;
+  left_files: number;
+  left_bytes: number;
+  note: string;
+}
+
+export interface ReformatAsk {
+  location_id: string;
+  fs: FileSystem;
+  label: string;
+  quick: boolean;
+  keep: boolean;
+  holder_id: string | null;
 }
 
 export type DriveOp =
   | { op: "label"; letter: string; label: string }
   | { op: "check"; letter: string; fix: boolean }
   | { op: "convert"; letter: string }
-  | { op: "format"; letter: string; fs: "NTFS" | "exFAT" | "FAT32"; label: string; quick: boolean };
+  | { op: "format"; letter: string; fs: FileSystem; label: string; quick: boolean };
 
 export interface DirEntry {
   name: string;
@@ -1116,7 +1148,7 @@ export interface ScanProgress {
 export interface JobProgress {
   run_id: number;
   job_id: string;
-  phase: "scanning" | "copying" | "mirroring" | "removing";
+  phase: "scanning" | "copying" | "mirroring" | "removing" | "comparing" | "saving" | "checking" | "formatting" | "back";
   files_done: number;
   files_total: number;
   bytes_done: number;
@@ -1283,6 +1315,12 @@ export const api = {
   retryElevated: (d: DeniedFiles) => invoke<WorkerResult>("retry_elevated", { items: d.items, isMove: d.is_move, verify: d.verify, trashRoot: d.trash_root }),
   driveInfo: (drive: string) => invoke<DriveToolsInfo>("drive_info", { drive }),
   driveTool: (op: DriveOp, typed?: string) => invoke<string>("drive_tool", { op, typed: typed ?? null }),
+  /** Give the drive in Windows the name it has here. */
+  matchLabel: (locationId: string) => invoke<string>("match_label", { locationId }),
+  listReformats: () => invoke<Reformat[]>("list_reformats"),
+  startReformat: (ask: ReformatAsk) => invoke<string>("start_reformat", { ask }),
+  resumeReformat: (id: string, holderId?: string, typed?: string) => invoke<string>("resume_reformat", { id, holderId: holderId ?? null, typed: typed ?? null }),
+  dropReformat: (id: string) => invoke<string>("drop_reformat", { id }),
   restoreTrash: (locationId: string, base: string, stamp: string) =>
     invoke<TrashReport>("restore_trash", { locationId, base, stamp }),
   purgeTrash: (locationId: string, base?: string, stamp?: string) =>
@@ -1305,6 +1343,7 @@ export const api = {
     listen<DeniedFiles>("denied-files", (e) => cb(e.payload)),
   onFilesProgress: (cb: (p: JobProgress) => void): Promise<UnlistenFn> =>
     listen<JobProgress>("files-progress", (e) => cb(e.payload)),
+  onReformatsChanged: (cb: () => void): Promise<UnlistenFn> => listen("reformats-changed", () => cb()),
   onFilesErrors: (cb: (e: FilesErrors) => void): Promise<UnlistenFn> =>
     listen<FilesErrors>("files-errors", (e) => cb(e.payload)),
   onConflictQuestion: (cb: (q: ConflictQuestion) => void): Promise<UnlistenFn> =>

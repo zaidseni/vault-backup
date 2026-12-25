@@ -18,6 +18,63 @@ pub struct OpFlags {
     pub paths: Arc<Vec<String>>,
 }
 
+/// Held from the last look at the files until the drive is formatted: every
+/// other operation on these drives is refused.
+const WIPE: &str = "wipe:";
+const FORMATTING: &str = "A drive is being formatted; try again in a moment";
+const AWAY: &str = "The files of this drive are on another one while it is formatted; finish that first";
+
+/// Given back when dropped.
+pub struct Alone {
+    app: AppHandle,
+    key: String,
+}
+
+impl Drop for Alone {
+    fn drop(&mut self) {
+        unregister(&self.app, &self.key);
+    }
+}
+
+/// Have these drives for the format `id` alone: nothing new starts on them
+/// from now on, and what runs is waited for. `None` when stopped.
+pub fn alone(app: &AppHandle, id: &str, paths: Vec<String>, cancel: &AtomicBool, wait: &mut dyn FnMut()) -> Result<Option<Alone>, String> {
+    let key = format!("{WIPE}{id}");
+    let flags = OpFlags { paths: Arc::new(paths), ..Default::default() };
+    let mine = letters_of(&flags);
+    {
+        let state = app.state::<AppState>();
+        let mut ops = state.ops.lock().map_err(|e| e.to_string())?;
+        if ops.iter().any(|(k, f)| k.starts_with("disconnect:") && letters_of(f).iter().any(|l| mine.contains(l))) {
+            return Err("The drive is being ejected".to_string());
+        }
+        ops.insert(key.clone(), flags);
+    }
+    let alone = Alone { app: app.clone(), key: key.clone() };
+    let own = format!("format:{id}");
+    while ops_on(app, &mine).iter().any(|k| *k != own && *k != key) {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        wait();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    Ok(Some(alone))
+}
+
+/// For the commands that change files at once, without an operation.
+pub fn may_change(app: &AppHandle, path: &std::path::Path) -> Result<(), String> {
+    if crate::reformat::files_are_away(path) {
+        return Err(AWAY.to_string());
+    }
+    if crate::reformat::is_held(path) {
+        return Err("Files wait here for their drive to be formatted; they go back by themselves".to_string());
+    }
+    let letter = path.to_string_lossy().chars().next().map(|c| c.to_ascii_uppercase());
+    let wiping = app.state::<AppState>().ops.lock().map(|o| o.iter().any(|(k, f)| k.starts_with(WIPE) && letter.is_some_and(|l| letters_of(f).contains(&l)))).unwrap_or(true);
+    if wiping { Err(FORMATTING.to_string()) } else { Ok(()) }
+}
+
 pub fn register(app: &AppHandle, key: &str) -> Result<OpFlags, String> {
     register_with(app, key, Vec::new())
 }
@@ -31,9 +88,16 @@ pub fn register_with(app: &AppHandle, key: &str, paths: Vec<String>) -> Result<O
     let flags = OpFlags { paths: Arc::new(paths), ..Default::default() };
     // Nothing new starts on a drive that is being ejected.
     let mine = letters_of(&flags);
-    let leaving = |k: &String, f: &OpFlags| k.starts_with("disconnect:") && (key == "hash-candidates" || letters_of(f).iter().any(|l| mine.contains(l)));
-    if ops.iter().any(|(k, f)| leaving(k, f)) {
+    let taken = |kind: &str| ops.iter().any(|(k, f)| k.starts_with(kind) && (key == "hash-candidates" || letters_of(f).iter().any(|l| mine.contains(l))));
+    if taken("disconnect:") {
         return Err("The drive is being ejected".to_string());
+    }
+    if taken(WIPE) {
+        return Err(FORMATTING.to_string());
+    }
+    // A drive that waits for its files would be recorded as empty.
+    if !key.starts_with("format:") && flags.paths.iter().any(|p| crate::reformat::files_are_away(std::path::Path::new(p))) {
+        return Err(AWAY.to_string());
     }
     ops.insert(key.to_string(), flags.clone());
     drop(ops);
@@ -74,7 +138,7 @@ pub fn states(app: &AppHandle) -> Vec<OpState> {
     s.ops
         .lock()
         .ok()
-        .map(|o| o.iter().map(|(k, f)| OpState { key: k.clone(), paused: f.pause.load(Ordering::Relaxed), waiting: waiting.contains(k) }).collect())
+        .map(|o| o.iter().filter(|(k, _)| !k.starts_with(WIPE)).map(|(k, f)| OpState { key: k.clone(), paused: f.pause.load(Ordering::Relaxed), waiting: waiting.contains(k) }).collect())
         .unwrap_or_default()
 }
 
@@ -269,7 +333,7 @@ fn ops_on(app: &AppHandle, letters: &[char]) -> Vec<String> {
 
 /// An operation that writes files; the rest only read and are stopped freely.
 fn writes(key: &str) -> bool {
-    ["apply:", "job:", "files:"].iter().any(|p| key.starts_with(p))
+    ["apply:", "job:", "files:", "format:"].iter().any(|p| key.starts_with(p))
 }
 
 /// Safe disconnect. What Windows ejects is a device, which may carry several
@@ -321,6 +385,9 @@ pub fn start_disconnect(app: &AppHandle, loc: Location, refresh: bool, writing: 
         if ops.iter().any(|(k, f)| k.starts_with("disconnect:") && letters_of(f).iter().any(|l| unit.letters.contains(l))) {
             return Err(format!("{} is already being ejected.", eject::join(&drives)));
         }
+        if ops.iter().any(|(k, f)| k.starts_with(WIPE) && letters_of(f).iter().any(|l| unit.letters.contains(l))) {
+            return Err(FORMATTING.to_string());
+        }
         for k in &keys {
             ops.insert(k.clone(), flags.clone());
         }
@@ -355,7 +422,7 @@ pub fn start_disconnect(app: &AppHandle, loc: Location, refresh: bool, writing: 
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         // 2. The record, when asked.
-        if refresh && !cancel.load(Ordering::Relaxed) {
+        if refresh && !cancel.load(Ordering::Relaxed) && !crate::reformat::files_are_away(std::path::Path::new(&loc.root_path)) {
             say("refreshing", format!("Updating the record of {}", loc.name), &[]);
             let db = app2.state::<AppState>().db.clone();
             scan::scan_location(&db, &app2, &keys[0], &loc, false, cancel.clone());
@@ -404,7 +471,7 @@ pub fn start_disconnect(app: &AppHandle, loc: Location, refresh: bool, writing: 
 }
 
 /// A Windows notification, when nobody is looking at the window.
-fn notify_unseen(app: &AppHandle, title: &str, body: &str) {
+pub fn notify_unseen(app: &AppHandle, title: &str, body: &str) {
     if !app.get_webview_window("main").is_some_and(|w| w.is_focused().unwrap_or(false)) {
         crate::tray::notify(app, title, body);
     }
@@ -417,6 +484,10 @@ fn notify_unseen(app: &AppHandle, title: &str, body: &str) {
 /// here: only then is an unfinished copy on it sure to be a leftover.
 pub fn on_attached(app: &AppHandle, loc: &Location, connected: Option<std::time::SystemTime>) -> Option<LayoutReport> {
     let root = std::path::Path::new(&loc.root_path);
+    // It waits for its files: nothing is tidied, scanned or sorted yet.
+    if crate::reformat::files_are_away(root) {
+        return None;
+    }
     crate::locations::refresh_marker(root, loc);
     // A location registered without a marker that now has one is identified
     // by the marker from here on.

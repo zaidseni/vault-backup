@@ -37,7 +37,8 @@ pub fn list(root: &Path) -> Result<Vec<TrashBatch>> {
     let mut out = Vec::new();
     for entry in WalkDir::new(root).min_depth(0).max_depth(MAX_DEPTH).into_iter().filter_entry(|e| {
         // Do not descend into a trash folder (it is listed, not walked).
-        e.depth() == 0 || e.path().parent().and_then(|p| p.file_name()).is_none_or(|n| n != TRASH_DIR)
+        // Nor into files that wait for their drive to be formatted.
+        e.depth() == 0 || (e.file_name() != crate::reformat::HELD && e.path().parent().and_then(|p| p.file_name()).is_none_or(|n| n != TRASH_DIR))
     }) {
         let Ok(entry) = entry else { continue };
         if !entry.file_type().is_dir() || entry.file_name() != TRASH_DIR {
@@ -186,7 +187,7 @@ pub fn clean_temp(root: &Path, connected: SystemTime) -> usize {
     let mut n = 0;
     for entry in WalkDir::new(root)
         .into_iter()
-        .filter_entry(|e| e.file_name() != TRASH_DIR)
+        .filter_entry(|e| e.file_name() != TRASH_DIR && e.file_name() != crate::reformat::HELD)
         .filter_map(Result::ok)
         .filter(|e| e.file_type().is_file())
     {

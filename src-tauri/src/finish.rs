@@ -251,6 +251,7 @@ pub fn copy_ended(app: &AppHandle, what: &str, p: &JobProgress) {
     let name = match what {
         "apply" => name_of(app, &p.job_id),
         "job" => "Backup job".into(),
+        "format" => "Formatting a drive".into(),
         _ => "Copying files".into(),
     };
     let (text, bad) = copy_line(&name, p);

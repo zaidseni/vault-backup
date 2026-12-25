@@ -170,6 +170,7 @@ pub fn update_location(app: AppHandle, state: State<AppState>, id: String, name:
         if ops::is_running(&app, &format!("scan:{id}")) || ops::is_running(&app, &format!("apply:{id}")) {
             return Err("Stop the running scan or apply first".to_string());
         }
+        no_format(&conn, &id)?;
         let changed = roles::change_role(&conn, &loc, &kind).map_err(err)?;
         if changed.records_reset {
             eprintln!("{}: role changed to {}, folder moved to {}, records reset", changed.location.name, kind, changed.location.root_path);
@@ -276,17 +277,21 @@ pub fn make_dir(parent: String, name: String) -> CmdResult<String> {
 }
 
 #[tauri::command(async)]
-pub fn rename_path(path: String, new_name: String) -> CmdResult<String> {
+pub fn rename_path(app: AppHandle, path: String, new_name: String) -> CmdResult<String> {
+    ops::may_change(&app, Path::new(path.trim()))?;
     crate::files::rename(&path, &new_name).map_err(err)
 }
 
 /// To the trash of the registered location that holds the file (shown on
 /// Drives), else of its drive.
 #[tauri::command]
-pub async fn delete_to_trash(state: State<'_, AppState>, paths: Vec<String>) -> CmdResult<TrashReport> {
+pub async fn delete_to_trash(app: AppHandle, state: State<'_, AppState>, paths: Vec<String>) -> CmdResult<TrashReport> {
     let _busy = crate::finish::Busy::hold();
     let db = state.db.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        for p in &paths {
+            ops::may_change(&app, Path::new(p.trim()))?;
+        }
         let roots = db.conn().map(|c| crate::files::registered_roots(&c)).unwrap_or_default();
         crate::files::delete_to_trash(&paths, &roots).map_err(err)
     })
@@ -387,6 +392,88 @@ pub async fn drive_tool(app: AppHandle, state: State<'_, AppState>, op: crate::d
     tauri::async_runtime::spawn_blocking(move || crate::drives::run_as_admin(&conn, op, typed.as_deref())).await.map_err(err)?.map_err(err)
 }
 
+/// Give the drive in Windows the name it has here. May ask for an
+/// administrator.
+#[tauri::command]
+pub async fn match_label(app: AppHandle, state: State<'_, AppState>, location_id: String) -> CmdResult<String> {
+    let _busy = crate::finish::Busy::hold();
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = db.conn().map_err(err)?;
+        let (loc, root) = online_root(&conn, &location_id)?;
+        ops::may_change(&app, &root)?;
+        let base = roles::base_of(&loc);
+        if crate::files::drive_root(&base) != base {
+            return Err(format!("{} is a folder, not a whole drive", loc.name));
+        }
+        crate::drives::match_label(&conn, &base.to_string_lossy(), &loc.name).map_err(err)
+    })
+    .await
+    .map_err(err)?
+}
+
+// ------------------------------------------- formatting a registered drive
+
+fn no_format(conn: &rusqlite::Connection, id: &str) -> CmdResult<()> {
+    match crate::reformat::tied(conn, id).map_err(err)? {
+        Some(j) => Err(format!("Finish the format of {} first", j.name)),
+        None => Ok(()),
+    }
+}
+
+/// Formats that are not over.
+#[tauri::command(async)]
+pub fn list_reformats(state: State<AppState>) -> CmdResult<Vec<Reformat>> {
+    let conn = state.db.conn().map_err(err)?;
+    crate::reformat::open_jobs(&conn).map_err(err)
+}
+
+/// Bring the files to safety. The drive is formatted by a later
+/// `resume_reformat` with its typed name.
+#[tauri::command]
+pub async fn start_reformat(app: AppHandle, state: State<'_, AppState>, ask: ReformatAsk) -> CmdResult<String> {
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = db.conn().map_err(err)?;
+        let locs = resolved_locations(&conn).map_err(err)?;
+        let mut j = crate::reformat::new_job(&conn, &locs, &ask).map_err(err)?;
+        crate::reformat::save(&conn, &mut j).map_err(err)?;
+        crate::reformat::start(&app, &j.id, crate::reformat::Go::On(None))
+    })
+    .await
+    .map_err(err)?
+}
+
+/// Go on where it stands. `typed`: the drive's name, for the format itself.
+#[tauri::command]
+pub async fn resume_reformat(app: AppHandle, state: State<'_, AppState>, id: String, holder_id: Option<String>, typed: Option<String>) -> CmdResult<String> {
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = db.conn().map_err(err)?;
+        let mut j = crate::reformat::get(&conn, &id).map_err(err)?.ok_or("This format is over")?;
+        if let Some(h) = holder_id {
+            if j.holder_id.is_some() || !matches!(j.state.as_str(), "saving" | "short") {
+                return Err("The files have their drive already".to_string());
+            }
+            let locs = resolved_locations(&conn).map_err(err)?;
+            let loc = locs.iter().find(|l| l.id == j.location_id).ok_or("This drive is not registered")?;
+            crate::reformat::fit_holder(&conn, &locs, loc, &h).map_err(err)?;
+            j.holder_id = Some(h);
+            crate::reformat::save(&conn, &mut j).map_err(err)?;
+        }
+        crate::reformat::start(&app, &id, crate::reformat::Go::On(typed))
+    })
+    .await
+    .map_err(err)?
+}
+
+/// Call it off: before the format the copies go to the trash, after it they
+/// stay as a folder on the drive they are on.
+#[tauri::command(async)]
+pub fn drop_reformat(app: AppHandle, id: String) -> CmdResult<String> {
+    crate::reformat::start(&app, &id, crate::reformat::Go::Off)
+}
+
 // --------------------------------------------------------------------- trash
 
 fn online_root(conn: &rusqlite::Connection, id: &str) -> CmdResult<(Location, std::path::PathBuf)> {
@@ -419,6 +506,7 @@ pub async fn restore_trash(app: AppHandle, state: State<'_, AppState>, location_
     tauri::async_runtime::spawn_blocking(move || {
         let conn = db.conn().map_err(err)?;
         let (loc, root) = online_root(&conn, &location_id)?;
+        ops::may_change(&app, &root.join(locations::TRASH_DIR))?;
         if ops::is_running(&app, &format!("apply:{}", loc.id)) {
             return Err("Wait for the running changes on this drive to finish first".to_string());
         }
@@ -435,12 +523,13 @@ pub async fn restore_trash(app: AppHandle, state: State<'_, AppState>, location_
 
 /// Delete one batch (or, with no stamp, every batch) for good.
 #[tauri::command]
-pub async fn purge_trash(state: State<'_, AppState>, location_id: String, base: Option<String>, stamp: Option<String>) -> CmdResult<TrashReport> {
+pub async fn purge_trash(app: AppHandle, state: State<'_, AppState>, location_id: String, base: Option<String>, stamp: Option<String>) -> CmdResult<TrashReport> {
     let _busy = crate::finish::Busy::hold();
     let db = state.db.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let conn = db.conn().map_err(err)?;
         let (_, root) = online_root(&conn, &location_id)?;
+        ops::may_change(&app, &root.join(locations::TRASH_DIR))?;
         trash::purge(&root, base.as_deref(), stamp.as_deref()).map_err(err)
     })
     .await
@@ -458,6 +547,7 @@ pub async fn remove_location(app: AppHandle, state: State<'_, AppState>, id: Str
     let db = state.db.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let conn = db.conn().map_err(err)?;
+        no_format(&conn, &id)?;
         if let Some(loc) = db::get_location(&conn, &id).map_err(err)? {
             let root = Path::new(&loc.root_path);
             if locations::read_marker(root).as_deref() == Some(id.as_str()) {
@@ -582,6 +672,10 @@ pub fn pending_questions(state: State<AppState>) -> CmdResult<Vec<ConflictQuesti
 pub fn reset_catalog(app: AppHandle, state: State<AppState>) -> CmdResult<String> {
     if !ops::active(&app).is_empty() {
         return Err("Wait for the running operations to finish (or stop them) first".to_string());
+    }
+    // The list of what waits where is in it.
+    if let Some(j) = state.db.conn().and_then(|c| crate::reformat::open_jobs(&c)).unwrap_or_default().first() {
+        return Err(format!("Finish the format of {} first", j.name));
     }
     let stamp = state.db.quarantine().map_err(err)?;
     drop(state);
@@ -1320,7 +1414,8 @@ pub async fn undo_change(app: AppHandle, state: State<'_, AppState>, change_id: 
     tauri::async_runtime::spawn_blocking(move || -> CmdResult<String> {
         let conn = db.conn().map_err(err)?;
         let mut ch = db::get_change(&conn, change_id).map_err(err)?.ok_or_else(|| "no such change".to_string())?;
-        let (loc, _) = online_root(&conn, &ch.location_id)?;
+        let (loc, root) = online_root(&conn, &ch.location_id)?;
+        ops::may_change(&app, &root.join(&ch.rel_path))?;
         if ops::is_running(&app, &format!("apply:{}", loc.id)) {
             return Err("Wait for the running changes on this drive to finish first".to_string());
         }
@@ -1361,6 +1456,9 @@ pub async fn undo_session(app: AppHandle, state: State<'_, AppState>, session_id
         let mut locs = db::list_locations(&conn).map_err(err)?;
         for l in locs.iter_mut() {
             locations::resolve(l, &disks);
+        }
+        if let Some(l) = locs.iter().find(|l| l.id == s.location_id) {
+            ops::may_change(&app, &Path::new(&l.root_path).join(locations::TRASH_DIR))?;
         }
         drop(conn);
         let report = crate::undo::undo_session(&db, &locs, session_id).map_err(err)?;
@@ -1433,6 +1531,7 @@ pub async fn readopt_location(app: AppHandle, state: State<'_, AppState>, id: St
     let db = state.db.clone();
     let loc = tauri::async_runtime::spawn_blocking(move || -> CmdResult<Location> {
         let conn = db.conn().map_err(err)?;
+        no_format(&conn, &id)?;
         let mut loc = load_location(&conn, &id)?;
         if loc.online {
             return Err(format!("'{}' is already connected", loc.name));

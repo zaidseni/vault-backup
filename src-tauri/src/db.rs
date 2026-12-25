@@ -247,6 +247,7 @@ impl Db {
         }
         let conn = db.conn()?;
         conn.execute_batch(SCHEMA)?;
+        conn.execute_batch(crate::reformat::SCHEMA)?;
         migrate(&conn)?;
         Ok(db)
     }
@@ -292,6 +293,7 @@ impl Db {
         }
         let conn = self.conn()?;
         conn.execute_batch(SCHEMA)?;
+        conn.execute_batch(crate::reformat::SCHEMA)?;
         migrate(&conn)?;
         eprintln!("catalog was moved aside (.corrupt-{stamp}) and recreated");
         Ok(stamp)
@@ -661,6 +663,7 @@ pub fn delete_location(c: &Connection, id: &str) -> Result<()> {
     c.execute("DELETE FROM mismatches WHERE location_id=?1", params![id])?;
     // The change log keeps its rows: they say what happened, the drive name becomes "a removed drive".
     c.execute("DELETE FROM role_history WHERE location_id=?1", params![id])?;
+    c.execute("DELETE FROM reformats WHERE location_id=?1", params![id])?;
     c.execute("DELETE FROM folder_vaults WHERE location_id=?1", params![id])?;
     c.execute("DELETE FROM keep_pairs WHERE keep_location_id=?1 OR other_location_id=?1", params![id])?;
     c.execute("DELETE FROM keep_files WHERE keep_location_id=?1 OR other_location_id=?1", params![id])?;
@@ -1474,6 +1477,9 @@ pub fn drive_history(c: &Connection, location_id: &str, limit: i64) -> Result<Ve
             UNION ALL
             SELECT r.started_at, 'job', 'Manual job ' || j.name || ': ' || r.status || ', ' || r.copied || ' copied'
               FROM runs r JOIN jobs j ON j.id = r.job_id WHERE j.source_location_id = ?1 OR j.dest_location_id = ?1
+            UNION ALL
+            SELECT updated_at, 'format', 'Formatted as ' || fs || ' (was ' || old_fs || ')' || (CASE WHEN keep = 1 THEN ', ' || files || ' files kept' ELSE '' END)
+              FROM reformats WHERE location_id = ?1 AND state = 'done' AND new_serial IS NOT NULL
             UNION ALL
             SELECT changed_at, 'role', 'Role changed: ' || old_kind || ' to ' || new_kind FROM role_history WHERE location_id = ?1
          ) ORDER BY at DESC LIMIT ?2",

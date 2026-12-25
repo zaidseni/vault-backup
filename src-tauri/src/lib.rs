@@ -25,6 +25,7 @@ mod plan;
 mod planned;
 mod power;
 mod ready;
+mod reformat;
 mod review;
 mod roles;
 mod routines;
@@ -85,6 +86,9 @@ pub fn run() {
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             let db = db::Db::open(&dir)?;
+            if let Ok(c) = db.conn() {
+                reformat::know(&c);
+            }
             app.manage(AppState {
                 db,
                 ops: Mutex::new(HashMap::new()),
@@ -139,6 +143,11 @@ pub fn run() {
             commands::retry_elevated,
             commands::drive_info,
             commands::drive_tool,
+            commands::match_label,
+            commands::list_reformats,
+            commands::start_reformat,
+            commands::resume_reformat,
+            commands::drop_reformat,
             commands::active_ops,
             commands::list_jobs,
             commands::save_job,

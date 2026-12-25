@@ -118,6 +118,7 @@ pub const DEFAULT_EXCLUDES: &[&str] = &[
     "$RECYCLE.BIN",
     "System Volume Information",
     TRASH_DIR,
+    crate::reformat::HELD,
     MARKER,
     "Thumbs.db",
     "desktop.ini",

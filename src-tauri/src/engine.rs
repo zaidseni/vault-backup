@@ -123,13 +123,14 @@ pub fn resolve(policy: Policy, existing: Existing) -> Resolution {
     }
 }
 
-/// "photo.jpg" -> "photo (2).jpg", then "(3)" and so on, whichever is free.
-pub fn unique_name(dst: &Path) -> PathBuf {
+/// "photo.jpg" -> "photo (2).jpg", then "(3)" and so on, whichever is free
+/// on the disk and not `taken` by a file that is still to be copied.
+pub fn unique_name(dst: &Path, taken: &dyn Fn(&Path) -> bool) -> PathBuf {
     let stem = dst.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
     let ext = dst.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
     for n in 2..10_000 {
         let candidate = dst.with_file_name(format!("{stem} ({n}){ext}"));
-        if !candidate.exists() {
+        if !candidate.exists() && !taken(&candidate) {
             return candidate;
         }
     }
@@ -157,6 +158,51 @@ impl std::fmt::Debug for Check {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Check")
     }
+}
+
+/// The destination is still what it was when the copy was decided on: `was`
+/// (size and date), or nothing. Copies wait in line, and what another one
+/// has put there meanwhile is not swept aside.
+pub fn as_decided(dst: PathBuf, was: Option<(i64, i64)>) -> Check {
+    Check(Arc::new(move || match fs::metadata(&dst) {
+        Ok(md) if was == Some((md.len() as i64, crate::scan::mtime_secs(&md))) => Ok(()),
+        Ok(_) => bail!("a file appeared or changed at the destination while the copy was waiting; it was left as it is"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }))
+}
+
+/// Is the copy in its place, whole, and written out to the disk? Asked right
+/// before an original goes: a rename may still be on its way when a drive is
+/// pulled.
+pub fn landed(dst: &Path, size: i64, mtime: i64) -> Result<()> {
+    let md = fs::metadata(dst)?;
+    if !md.is_file() || md.len() as i64 != size || (crate::scan::mtime_secs(&md) - mtime).abs() > MTIME_TOLERANCE {
+        bail!("the copy is not there as it was made");
+    }
+    let read_only = md.permissions().readonly();
+    if read_only {
+        set_readonly(dst, false)?;
+    }
+    let flushed = fs::File::options().write(true).open(dst).and_then(|f| f.sync_all());
+    if read_only {
+        set_readonly(dst, true)?;
+    }
+    flushed.map_err(|e| anyhow!("the copy could not be written out to the disk: {e}"))
+}
+
+/// The end of a move: the original goes for good, once its copy is surely
+/// there, on the drives it was made on, and only as the file that was copied.
+pub fn remove_moved(src: &Path, dst: &Path, size: i64, mtime: i64, places: &Places) -> Result<()> {
+    let here = || places.gone([src, dst]).map_or(Ok(()), |r| Err(DriveGone(r.display().to_string())));
+    here()?;
+    landed(dst, size, mtime)?;
+    let md = fs::metadata(src)?;
+    if md.len() as i64 != size || crate::scan::mtime_secs(&md) != mtime {
+        bail!("it changed after it was copied");
+    }
+    here()?;
+    Ok(remove_file_force(src)?)
 }
 
 #[derive(Debug, Clone)]
@@ -212,7 +258,7 @@ pub fn trash_file(root: &Path, rel: &str, stamp: &str) -> std::io::Result<PathBu
         fs::create_dir_all(parent)?;
     }
     if target.exists() {
-        target = unique_name(&target);
+        target = unique_name(&target, &|_| false);
     }
     fs::rename(root.join(rel), &target)?;
     Ok(target)
@@ -710,34 +756,86 @@ fn drive_of(p: &Path) -> PathBuf {
     p.ancestors().find(|a| a.file_name().is_some_and(|n| n.to_string_lossy().starts_with("pulled-"))).map_or_else(|| crate::files::drive_root(p), Path::to_path_buf)
 }
 
-/// The volumes a batch works on, as they were when it started.
-struct Places(Vec<(PathBuf, Option<String>)>);
+/// The volumes some work is about, by the serial number each had when it was
+/// decided on. Work waits in line, for an answer or for a drive, and a letter
+/// can belong to another drive by then.
+#[derive(Debug, Clone, Default)]
+pub struct Places(Arc<Vec<(PathBuf, Option<String>)>>);
 
 impl Places {
-    fn of<T>(tasks: &[CopyTask<T>]) -> Places {
-        let mut out: Vec<(PathBuf, Option<String>)> = Vec::new();
-        for p in tasks.iter().flat_map(|t| [&t.src, &t.dst]) {
+    /// As the drives are now.
+    pub fn of<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Places {
+        Places::default().and(paths)
+    }
+
+    /// The drives of these places, as the app recognised them.
+    pub fn located<'a>(locs: impl IntoIterator<Item = &'a crate::models::Location>) -> Places {
+        let mut out = Vec::new();
+        for l in locs.into_iter().filter(|l| l.online) {
+            out.push((drive_of(Path::new(&l.root_path)), l.volume_serial.clone()));
+        }
+        // Without a serial on record: as it is now.
+        let known: Vec<_> = out.iter().filter(|(_, s)| s.is_some()).cloned().collect();
+        Places(Arc::new(known)).and(out.iter().map(|(r, _)| r.as_path()))
+    }
+
+    /// The drive of `path` had this serial number.
+    pub fn expect(self, path: &Path, serial: Option<String>) -> Places {
+        let root = drive_of(path);
+        if serial.is_none() || self.find(&root).is_some() {
+            return self;
+        }
+        let mut all = (*self.0).clone();
+        all.push((root, serial));
+        Places(Arc::new(all))
+    }
+
+    /// With the drives of these paths too, as they are now.
+    fn and<'a>(self, paths: impl IntoIterator<Item = &'a Path>) -> Places {
+        let mut all = (*self.0).clone();
+        for p in paths {
             let root = drive_of(p);
-            if !out.iter().any(|(r, _)| *r == root) {
+            if !all.iter().any(|(r, _)| same_root(r, &root)) {
                 let serial = crate::health::volume_serial(&root.to_string_lossy());
-                out.push((root, serial));
+                all.push((root, serial));
             }
         }
-        Places(out)
+        Places(Arc::new(all))
+    }
+
+    fn find(&self, root: &Path) -> Option<&(PathBuf, Option<String>)> {
+        self.0.iter().find(|(r, _)| same_root(r, root))
+    }
+
+    /// The serial number the drive of `path` had.
+    pub fn serial(&self, path: &Path) -> Option<String> {
+        self.find(&drive_of(path)).and_then(|(_, s)| s.clone())
     }
 
     /// The same volume, not another drive that got its letter.
     fn there(&self, root: &Path) -> bool {
-        self.0.iter().find(|(r, _)| r == root).is_none_or(|(r, was)| r.is_dir() && (was.is_none() || crate::health::volume_serial(&r.to_string_lossy()) == *was))
+        self.find(root).is_none_or(|(r, was)| r.is_dir() && crate::health::volume_serial(&r.to_string_lossy()) == *was)
     }
 
-    fn gone(&self, paths: [&Path; 2]) -> Option<PathBuf> {
+    /// The first of the two drives that is not there any more.
+    pub fn gone(&self, paths: [&Path; 2]) -> Option<PathBuf> {
         paths.into_iter().map(drive_of).find(|r| !self.there(r))
     }
 }
 
+fn same_root(a: &Path, b: &Path) -> bool {
+    a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
+}
+
+/// A file during which the drive goes away this often is not tried again:
+/// reading it may be what makes the drive drop out.
+const TIMES_AWAY: u8 = 3;
+
 /// Errors that come from the drive or its cable, not from the file.
 fn is_drive_error(e: &anyhow::Error) -> bool {
+    if e.is::<DriveGone>() {
+        return true;
+    }
     // Not ready, bad unit, general failure, no such device, timeout, volume
     // changed, device I/O error, not connected, device gone.
     const CODES: [i32; 10] = [20, 21, 31, 55, 121, 433, 1006, 1117, 1167, 1617];
@@ -748,12 +846,15 @@ fn is_drive_error(e: &anyhow::Error) -> bool {
 /// at a time, when it is this batch's turn on the disks it needs (see
 /// `lanes`). A drive that goes away stops the batch where it is; when the
 /// same drive is back, the file it was at starts over and the rest follows.
+/// `places` are the drives the copies were decided for: another one with the
+/// same letter is never written to.
 ///
 /// `on_event` runs on the calling thread: `Some(outcome)` as each file
 /// finishes, `None` several times a second so progress can be shown; `meter`
 /// knows how far it is.
 pub fn run_copies<T: Send>(
     tasks: Vec<CopyTask<T>>,
+    places: &Places,
     opts: &EngineOptions,
     cancel: &AtomicBool,
     pause: &AtomicBool,
@@ -767,7 +868,7 @@ pub fn run_copies<T: Send>(
     meter.to_check.fetch_add(tasks.iter().filter(|t| verify(t)).map(|t| t.size).sum(), Ordering::Relaxed);
     let lanes = lanes::of(tasks.iter().flat_map(|t| [t.src.as_path(), t.dst.as_path()]));
     let big_file = if lanes::spins(&lanes) { opts.big_file.min(BIG_ON_SPINNING) } else { opts.big_file };
-    let places = Places::of(&tasks);
+    let places = places.clone().and(tasks.iter().flat_map(|t| [t.src.as_path(), t.dst.as_path()]));
     let turn = Turn::ask(lanes::Kind::Copy, lanes);
     // Closed while it is paused, not its turn, or a drive is away: the
     // threads stand still wherever they are, also inside a file.
@@ -776,44 +877,71 @@ pub fn run_copies<T: Send>(
     let given_up = AtomicBool::new(false);
     let ids = AtomicU64::new(0);
     let workers = opts.parallel.clamp(1, 16).min(tasks.len());
-    // With the tries so far and the name of the unfinished copy.
-    let queue: Mutex<VecDeque<(CopyTask<T>, u8, PathBuf)>> = Mutex::new(tasks.into_iter().map(|t| { let tmp = tmp_for(&t.dst); (t, 0, tmp) }).collect());
+    // With the tries so far and what an earlier one may have left behind.
+    let queue: Mutex<VecDeque<(CopyTask<T>, u8, Option<PathBuf>)>> = Mutex::new(tasks.into_iter().map(|t| (t, 0, None)).collect());
     // How often a drive went away: a file that was on the way at such a
     // moment starts over, whatever its error says.
     let losses = AtomicU64::new(0);
+    let missing = |root: PathBuf| {
+        losses.fetch_add(1, Ordering::Relaxed);
+        *gone.lock().unwrap_or_else(|e| e.into_inner()) = Some(root);
+        closed.store(true, Ordering::Relaxed);
+    };
     let big = Mutex::new(());
     let (tx, rx) = mpsc::channel::<CopyOutcome<T>>();
     std::thread::scope(|s| {
         for _ in 0..workers {
             let tx = tx.clone();
-            let (queue, big, closed, gone, given_up, places, ids, losses) = (&queue, &big, &closed, &gone, &given_up, &places, &ids, &losses);
+            let (queue, big, closed, missing, given_up, places, ids, losses) = (&queue, &big, &closed, &missing, &given_up, &places, &ids, &losses);
             s.spawn(move || loop {
                 let _guard;
                 while closed.load(Ordering::Relaxed) && !cancel.load(Ordering::Relaxed) {
                     std::thread::sleep(Duration::from_millis(50));
                 }
-                let Some((task, tries, tmp)) = queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front() else { break };
+                let Some((task, tries, left)) = queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front() else { break };
+                // Its drive may have gone, or changed, while it was waiting.
+                if !cancel.load(Ordering::Relaxed) && !given_up.load(Ordering::Relaxed) {
+                    if let Some(root) = places.gone([&task.src, &task.dst]) {
+                        queue.lock().unwrap_or_else(|e| e.into_inner()).push_front((task, tries, left));
+                        missing(root);
+                        continue;
+                    }
+                }
+                // A new name for every try: Windows gives a name used again
+                // within seconds its old age, and a scan clears old ones.
+                let tmp = tmp_for(&task.dst);
                 let id = ids.fetch_add(1, Ordering::Relaxed);
                 let lost = losses.load(Ordering::Relaxed);
                 let work = task.size + if verify(&task) { task.size } else { 0 };
                 let (mut copied, mut checked) = (0i64, 0i64);
-                let result = if cancel.load(Ordering::Relaxed) {
+                let mut result = if cancel.load(Ordering::Relaxed) {
                     Err(Cancelled.into())
                 } else if given_up.load(Ordering::Relaxed) {
                     Err(DriveGone(places.gone([&task.src, &task.dst]).map_or("A drive".into(), |p| p.display().to_string())).into())
                 } else {
                     _guard = (task.size as u64 >= big_file).then(|| big.lock().unwrap_or_else(|e| e.into_inner()));
+                    // Asked before the file and again before anything at the
+                    // destination is touched: the same drives, then the rest.
+                    let check = {
+                        let (places, src, dst, then) = (places.clone(), task.src.clone(), task.dst.clone(), task.check.clone());
+                        Check(Arc::new(move || match places.gone([&src, &dst]) {
+                            Some(r) => Err(DriveGone(r.display().to_string()).into()),
+                            None => then.as_ref().map_or(Ok(()), |c| (c.0)()),
+                        }))
+                    };
                     let copy_opts = CopyOptions {
                         verify: verify(&task),
                         unbuffered_over: opts.unbuffered_over,
                         known_src_hash: task.known_hash.clone(),
                         on_existing: task.on_existing.clone(),
-                        check: task.check.clone(),
+                        check: Some(check),
                         tmp: Some(tmp.clone()),
                     };
                     meter.start(id, &task.name, task.size);
                     // Left behind when the drive went away in the middle.
-                    let _ = remove_file_force(&tmp);
+                    if let Some(old) = &left {
+                        let _ = remove_file_force(old);
+                    }
                     copy_telling(&task.src, &task.dst, task.mtime, &copy_opts, cancel, closed, &mut |m| match m {
                         Moved::Copied(n) => {
                             copied += n;
@@ -825,25 +953,28 @@ pub fn run_copies<T: Send>(
                         }
                     })
                 };
-                if let Err(e) = &result {
-                    if !e.is::<Cancelled>() && !given_up.load(Ordering::Relaxed) {
-                        let away = places.gone([&task.src, &task.dst]);
+                if let Err(e) = &mut result {
+                    let away = if e.is::<Cancelled>() { None } else { places.gone([&task.src, &task.dst]) };
+                    if let Some(root) = away.as_ref().filter(|_| given_up.load(Ordering::Relaxed)) {
+                        // Caught in the middle of a file when the wait ended.
+                        *e = DriveGone(root.display().to_string()).into();
+                    } else if !e.is::<Cancelled>() && !given_up.load(Ordering::Relaxed) {
                         // A drive that resets is back before anyone looks:
                         // the same file gets another try, but not for ever.
-                        let again = away.is_some() || lost != losses.load(Ordering::Relaxed) || (tries < 2 && is_drive_error(e));
+                        let dropped = away.is_some() || lost != losses.load(Ordering::Relaxed);
+                        let again = if dropped { tries < TIMES_AWAY } else { tries < 2 && is_drive_error(e) };
                         if again {
                             meter.copied.fetch_sub(copied, Ordering::Relaxed);
                             meter.checked.fetch_sub(checked, Ordering::Relaxed);
-                            queue.lock().unwrap_or_else(|e| e.into_inner()).push_front((task, if away.is_some() { tries } else { tries.saturating_add(1) }, tmp));
+                            queue.lock().unwrap_or_else(|e| e.into_inner()).push_front((task, tries + 1, Some(tmp)));
                             match away {
-                                Some(root) => {
-                                    losses.fetch_add(1, Ordering::Relaxed);
-                                    *gone.lock().unwrap_or_else(|e| e.into_inner()) = Some(root);
-                                    closed.store(true, Ordering::Relaxed);
-                                }
+                                Some(root) => missing(root),
                                 None => std::thread::sleep(Duration::from_secs(2)),
                             }
                             continue;
+                        }
+                        if dropped {
+                            *e = anyhow!("a drive went away each of the {} times this file was tried: {e}", tries + 1);
                         }
                     }
                     if !e.is::<Cancelled>() {
@@ -1057,10 +1188,10 @@ mod tests {
         let dir = tmp_dir("names");
         let p = dir.join("photo.jpg");
         fs::write(&p, b"1").unwrap();
-        assert_eq!(unique_name(&p), dir.join("photo (2).jpg"));
+        assert_eq!(unique_name(&p, &|_| false), dir.join("photo (2).jpg"));
         fs::write(dir.join("photo (2).jpg"), b"2").unwrap();
-        assert_eq!(unique_name(&p), dir.join("photo (3).jpg"));
-        assert_eq!(unique_name(&dir.join("noext")), dir.join("noext (2)"));
+        assert_eq!(unique_name(&p, &|_| false), dir.join("photo (3).jpg"));
+        assert_eq!(unique_name(&dir.join("noext"), &|_| false), dir.join("noext (2)"));
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1079,7 +1210,7 @@ mod tests {
         let bytes = Meter::default();
         let mut done = 0;
         let mut ticks = 0;
-        run_copies(tasks, &opts, &cancel, &pause, &bytes, |ev| match ev {
+        run_copies(tasks, &Places::default(), &opts, &cancel, &pause, &bytes, |ev| match ev {
             Some(o) => {
                 o.result.unwrap();
                 done += 1;
@@ -1102,6 +1233,125 @@ mod tests {
 
     /// The drive goes in the middle of the third file and comes back: every
     /// file arrives, nothing fails, and nothing half done stays behind.
+    fn move_task(src: PathBuf, dst: PathBuf, root: &Path, check: Option<Check>) -> CopyTask<usize> {
+        let md = fs::metadata(&src).unwrap();
+        CopyTask {
+            tag: 0,
+            name: "a file".into(),
+            size: md.len() as i64,
+            mtime: mtime_secs(&md),
+            src,
+            dst,
+            known_hash: None,
+            on_existing: OnExisting::Trash { root: root.to_path_buf(), stamp: "s".into() },
+            check,
+            sure: true,
+        }
+    }
+
+    /// The copy was decided for a drive whose letter another one has now.
+    #[test]
+    fn another_drive_with_the_same_letter_is_not_written_to() {
+        let dir = tmp_dir("stranger");
+        let drive = dir.join("pulled-s");
+        fs::create_dir_all(&drive).unwrap();
+        let src = dir.join("a.txt");
+        fs::write(&src, b"mine").unwrap();
+        fs::write(drive.join("a.txt"), b"someone else's").unwrap();
+        let places = Places::default().expect(&drive, Some("0000-0001".into()));
+        let (cancel, pause) = flags();
+        let (meter, mut p, mut events) = (Meter::default(), crate::models::JobProgress::default(), 0);
+        run_copies(vec![move_task(src.clone(), drive.join("a.txt"), &drive, None)], &places, &EngineOptions::default(), &cancel, &pause, &meter, |ev| {
+            if let Some(o) = ev {
+                assert!(o.result.unwrap_err().is::<Cancelled>());
+                return;
+            }
+            events += 1;
+            meter.fill(&mut p, 0, false);
+            if events == 15 {
+                assert_eq!(p.step, "gone");
+                cancel.store(true, Ordering::Relaxed);
+            }
+        });
+        assert_eq!(fs::read(drive.join("a.txt")).unwrap(), b"someone else's");
+        assert_eq!(fs::read_dir(&drive).unwrap().count(), 1, "nothing was left there");
+        assert!(remove_moved(&src, &drive.join("a.txt"), 4, 0, &places).unwrap_err().is::<DriveGone>());
+        assert!(src.exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Two copies to one place, both decided while nothing was there.
+    #[test]
+    fn a_file_that_came_while_waiting_is_not_replaced() {
+        let dir = tmp_dir("came");
+        fs::write(dir.join("one.txt"), b"one").unwrap();
+        fs::write(dir.join("two.txt"), b"two").unwrap();
+        let dst = dir.join("out").join("a.txt");
+        let tasks = ["one.txt", "two.txt"].map(|n| move_task(dir.join(n), dst.clone(), &dir, Some(as_decided(dst.clone(), None)))).into();
+        let (cancel, pause) = flags();
+        let mut said = Vec::new();
+        run_copies(tasks, &Places::default(), &EngineOptions { parallel: 1, ..Default::default() }, &cancel, &pause, &Meter::default(), |ev| said.extend(ev.map(|o| o.result.map(|_| ()).map_err(|e| e.to_string()))));
+        assert_eq!(said.len(), 2);
+        assert!(said[0].is_ok(), "{said:?}");
+        assert!(said[1].as_ref().is_err_and(|e| e.contains("appeared")), "{said:?}");
+        assert_eq!(fs::read(&dst).unwrap(), b"one");
+        assert!(dir.join("two.txt").exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// One bad file that takes the drive down does not hold up the rest.
+    #[test]
+    fn a_file_that_always_loses_the_drive_is_given_up() {
+        let dir = tmp_dir("bad");
+        let (drive, aside) = (dir.join("pulled-b"), dir.join("aside"));
+        fs::create_dir_all(&drive).unwrap();
+        for n in ["bad.txt", "good.txt"] {
+            fs::write(dir.join(n), n).unwrap();
+        }
+        let pull = {
+            let (drive, aside) = (drive.clone(), aside.clone());
+            Check(Arc::new(move || {
+                fs::rename(&drive, &aside)?;
+                bail!("the read failed")
+            }))
+        };
+        let tasks = vec![move_task(dir.join("bad.txt"), drive.join("bad.txt"), &drive, Some(pull)), move_task(dir.join("good.txt"), drive.join("good.txt"), &drive, None)];
+        let (cancel, pause) = flags();
+        let mut said = Vec::new();
+        run_copies(tasks, &Places::default(), &EngineOptions { parallel: 1, ..Default::default() }, &cancel, &pause, &Meter::default(), |ev| {
+            said.extend(ev.map(|o| o.result.map(|_| ()).map_err(|e| e.to_string())));
+            if aside.exists() {
+                fs::rename(&aside, &drive).unwrap();
+            }
+        });
+        assert!(said[0].as_ref().is_err_and(|e| e.contains("each of the 4 times")), "{said:?}");
+        assert!(said[1].is_ok(), "{said:?}");
+        assert!(drive.join("good.txt").exists() && !drive.join("bad.txt").exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The original of a move goes only for a copy that is whole and there.
+    #[test]
+    fn an_original_stays_unless_its_copy_is_there() {
+        let dir = tmp_dir("landed");
+        let (src, dst) = (dir.join("a.txt"), dir.join("b.txt"));
+        fs::write(&src, b"content").unwrap();
+        let mtime = mtime_secs(&fs::metadata(&src).unwrap());
+        let places = Places::of([dir.as_path()]);
+        assert!(remove_moved(&src, &dst, 7, mtime, &places).is_err(), "no copy");
+        fs::write(&dst, b"cont").unwrap();
+        assert!(remove_moved(&src, &dst, 7, mtime, &places).is_err(), "half a copy");
+        fs::write(&dst, b"content").unwrap();
+        set_readonly(&dst, true).unwrap();
+        assert!(remove_moved(&src, &dst, 7, mtime - 10, &places).is_err(), "another date");
+        assert!(src.exists());
+        remove_moved(&src, &dst, 7, mtime, &places).unwrap();
+        assert!(!src.exists());
+        assert!(fs::metadata(&dst).unwrap().permissions().readonly());
+        set_readonly(&dst, false).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn a_drive_that_goes_away_is_waited_for() {
         let dir = tmp_dir("away");
@@ -1124,7 +1374,7 @@ mod tests {
         let (cancel, pause) = flags();
         let meter = Meter::default();
         let (mut done, mut told, mut back) = (0, false, None);
-        run_copies(tasks, &EngineOptions { parallel: 1, ..Default::default() }, &cancel, &pause, &meter, |ev| match ev {
+        run_copies(tasks, &Places::default(), &EngineOptions { parallel: 1, ..Default::default() }, &cancel, &pause, &meter, |ev| match ev {
             Some(o) => {
                 o.result.unwrap();
                 done += 1;
@@ -1170,7 +1420,7 @@ mod tests {
         let (cancel, pause) = flags();
         let meter = Meter::default();
         let mut ok = [false; 3];
-        run_copies(tasks, &EngineOptions::default(), &cancel, &pause, &meter, |ev| {
+        run_copies(tasks, &Places::default(), &EngineOptions::default(), &cancel, &pause, &meter, |ev| {
             if let Some(o) = ev {
                 ok[o.tag] = o.result.is_ok();
             }

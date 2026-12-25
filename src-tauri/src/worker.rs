@@ -116,12 +116,30 @@ fn result_path(job_path: &Path) -> PathBuf {
     job_path.with_extension("result.json")
 }
 
+/// A copy Windows refused, with all it takes to make it later: the drives it
+/// was for and what stood at the destination.
+pub fn again(src: &Path, dst: &Path, size: i64, mtime: i64, places: &engine::Places) -> CopyItem {
+    CopyItem {
+        src: src.display().to_string(),
+        dst: dst.display().to_string(),
+        size,
+        mtime,
+        was: std::fs::metadata(dst).ok().map(|m| (m.len() as i64, crate::scan::mtime_secs(&m))),
+        volumes: (places.serial(src), places.serial(dst)),
+    }
+}
+
 /// Do a job in this process (the worker calls this; tests do too).
 pub fn run_job(job: WorkerJob) -> WorkerResult {
     match job {
         WorkerJob::Copy { items, is_move, verify, trash_root } => {
             let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
             let root = PathBuf::from(trash_root);
+            let places = items.iter().fold(engine::Places::default(), |p, it| p.expect(Path::new(&it.src), it.volumes.0.clone()).expect(Path::new(&it.dst), it.volumes.1.clone()));
+            // Nobody sees this wait: another drive, or none, is said at once.
+            if let Some(gone) = items.iter().find_map(|it| places.gone([Path::new(&it.src), Path::new(&it.dst)])) {
+                return WorkerResult { message: format!("nothing copied: the drive that was {} is not connected there any more", gone.display()), ..Default::default() };
+            }
             let tasks: Vec<CopyTask<usize>> = items
                 .iter()
                 .enumerate()
@@ -132,7 +150,7 @@ pub fn run_job(job: WorkerJob) -> WorkerResult {
                     size: it.size,
                     mtime: it.mtime,
                     name: it.src.clone(),
-                    check: None,
+                    check: Some(engine::as_decided(PathBuf::from(&it.dst), it.was)),
                     sure: is_move,
                     known_hash: None,
                     on_existing: OnExisting::Trash { root: root.clone(), stamp: stamp.clone() },
@@ -143,13 +161,13 @@ pub fn run_job(job: WorkerJob) -> WorkerResult {
             let pause = AtomicBool::new(false);
             let bytes = crate::meter::Meter::default();
             let mut r = WorkerResult::default();
-            engine::run_copies(tasks, &opts, &cancel, &pause, &bytes, |event| {
+            engine::run_copies(tasks, &places, &opts, &cancel, &pause, &bytes, |event| {
                 if let Some(o) = event {
                     match o.result {
                         Ok(_) => {
                             r.copied += 1;
                             if is_move {
-                                if let Err(e) = engine::remove_file_force(Path::new(&items[o.tag].src)) {
+                                if let Err(e) = engine::remove_moved(&o.src, &o.dst, o.size, o.mtime, &places) {
                                     r.errors.push(format!("{}: copied, but the original could not be removed: {e}", items[o.tag].src));
                                 }
                             }
@@ -296,10 +314,22 @@ mod tests {
         fs::create_dir_all(dir.join("dst")).unwrap();
         fs::write(dir.join("a.txt"), b"alpha").unwrap();
         fs::write(dir.join("dst/a.txt"), b"old").unwrap();
+        let known = again(&dir.join("a.txt"), &dir.join("dst/a.txt"), 5, 1_700_000_000, &engine::Places::of([dir.as_path()]));
+        assert_eq!(known.was.map(|w| w.0), Some(3), "what stands there goes along");
+
+        // Asked for while nothing was there, or for another drive: refused.
+        let one = |item: CopyItem| run_job(WorkerJob::Copy { items: vec![item], is_move: true, verify: true, trash_root: dir.to_string_lossy().into() });
+        let r = one(CopyItem { was: None, ..known.clone() });
+        assert!(r.failed == 1 && r.errors[0].contains("appeared"), "{r:?}");
+        let r = one(CopyItem { volumes: (None, Some("0000-0001".into())), ..known.clone() });
+        assert!(!r.ok && r.copied == 0 && r.message.contains("not connected"), "{r:?}");
+        assert_eq!(fs::read(dir.join("dst/a.txt")).unwrap(), b"old");
+        assert!(dir.join("a.txt").exists());
+
         let job = WorkerJob::Copy {
             items: vec![
-                CopyItem { src: dir.join("a.txt").to_string_lossy().into(), dst: dir.join("dst/a.txt").to_string_lossy().into(), size: 5, mtime: 1_700_000_000 },
-                CopyItem { src: dir.join("missing.txt").to_string_lossy().into(), dst: dir.join("dst/missing.txt").to_string_lossy().into(), size: 1, mtime: 1 },
+                known,
+                CopyItem { src: dir.join("missing.txt").to_string_lossy().into(), dst: dir.join("dst/missing.txt").to_string_lossy().into(), size: 1, mtime: 1, was: None, volumes: Default::default() },
             ],
             is_move: false,
             verify: true,

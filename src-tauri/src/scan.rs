@@ -779,8 +779,8 @@ fn scan_inner(
     let mut to_verify: Vec<(Walked, String)> = Vec::new(); // unchanged and hashed: read back on a verify
     let mut last_emit = Instant::now();
     let mut unfinished: Vec<PathBuf> = Vec::new();
-    let walk = walk_noting(root, &ex, cancel, &mut unfinished, |w| {
-        stand_still(cancel, pause)?;
+    let walk = lanes::while_going(&turn, pause, |closed| walk_noting(root, &ex, cancel, &mut unfinished, |w| {
+        stand_still(cancel, closed)?;
         prog.files += 1;
         prog.bytes += w.size;
         let key = w.rel.to_lowercase();
@@ -805,7 +805,7 @@ fn scan_inner(
             last_emit = Instant::now();
         }
         Ok(true)
-    });
+    }));
 
     // Twins get no record, and nothing is read of them (see twins.rs).
     if !twins.is_empty() {

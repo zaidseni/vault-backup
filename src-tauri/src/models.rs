@@ -1148,6 +1148,13 @@ pub struct CopyItem {
     pub dst: String,
     pub size: i64,
     pub mtime: i64,
+    /// Size and date of what stood at the destination, if anything did, and
+    /// the serial numbers of both volumes: the answer to the question can be
+    /// hours away.
+    #[serde(default)]
+    pub was: Option<(i64, i64)>,
+    #[serde(default)]
+    pub volumes: (Option<String>, Option<String>),
 }
 
 /// Files an operation could not write because Windows refused access; the

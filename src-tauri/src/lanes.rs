@@ -172,6 +172,36 @@ impl Turn {
     }
 }
 
+/// Do `work` while it is this one's turn. It gets a flag to stand still by:
+/// up while it is paused, when others may use the disks, and until the way is
+/// free again after that. The turn has to be taken already.
+pub fn while_going<R>(turn: &Turn, pause: &AtomicBool, work: impl FnOnce(&AtomicBool) -> R) -> R {
+    /// Ends the watch, also when `work` panics.
+    struct Done<'a>(&'a AtomicBool, std::thread::Thread);
+    impl Drop for Done<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+            self.1.unpark();
+        }
+    }
+    let (closed, done) = (AtomicBool::new(pause.load(Ordering::Relaxed)), AtomicBool::new(false));
+    std::thread::scope(|s| {
+        let watch = s.spawn(|| {
+            while !done.load(Ordering::Acquire) {
+                if pause.load(Ordering::Relaxed) {
+                    closed.store(true, Ordering::Relaxed);
+                    turn.rest();
+                } else {
+                    closed.store(turn.take().is_err(), Ordering::Relaxed);
+                }
+                std::thread::park_timeout(Duration::from_millis(50));
+            }
+        });
+        let _done = Done(&done, watch.thread().clone());
+        work(&closed)
+    })
+}
+
 impl Drop for Turn {
     fn drop(&mut self) {
         road().all.retain(|e| e.id != self.id);
@@ -257,6 +287,25 @@ mod tests {
     use super::*;
 
     use super::named as lane;
+
+    #[test]
+    fn paused_work_lets_others_go_and_waits_for_its_turn_again() {
+        let me = Turn::ask(Kind::Copy, vec![named("paused disk", 1)]);
+        let other = Turn::ask(Kind::Copy, vec![named("paused disk", 1)]);
+        me.take().unwrap();
+        assert!(other.take().is_err());
+        let pause = AtomicBool::new(false);
+        let until = |ok: &dyn Fn() -> bool| (0..100).any(|_| { std::thread::sleep(Duration::from_millis(20)); ok() });
+        while_going(&me, &pause, |closed| {
+            pause.store(true, Ordering::Relaxed);
+            assert!(until(&|| closed.load(Ordering::Relaxed) && other.take().is_ok()), "the way is free while it is paused");
+            pause.store(false, Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(closed.load(Ordering::Relaxed), "it stands still while the other goes");
+            other.rest();
+            assert!(until(&|| !closed.load(Ordering::Relaxed)), "and goes on after it");
+        });
+    }
 
     #[test]
     fn a_spinning_disk_takes_one_copy_and_flash_a_few() {

@@ -528,6 +528,9 @@ export interface CopyItem {
   dst: string;
   size: number;
   mtime: number;
+  /** What stood there, and the serial numbers of both volumes: handed back as they came. */
+  was: [number, number] | null;
+  volumes: [string | null, string | null];
 }
 
 export interface DeniedFiles {

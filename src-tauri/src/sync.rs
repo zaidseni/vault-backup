@@ -102,6 +102,11 @@ fn execute(
     if src_root == dst_root || dst_root.starts_with(&src_root) {
         bail!("Destination must not be inside the source folder");
     }
+    // The drives this job is about, whatever has their letters later.
+    let places = engine::Places::located([src, dst]);
+    if let Some(gone) = places.gone([&src_root, &dst_root]) {
+        bail!("another drive is at {} now", gone.display());
+    }
     fs::create_dir_all(&dst_root)?;
     let ex = Excluder::new(&job.excludes)?;
     let conn = db.conn()?;
@@ -158,6 +163,7 @@ fn execute(
     }
     let mut tasks: Vec<CopyTask<Planned>> = Vec::new();
     let total = list.len();
+    let mut names: HashSet<String> = list.iter().map(|w| w.rel.to_lowercase()).collect();
     let mut twins = crate::twins::Guard::load(&conn)?;
     for (i, w) in list.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
@@ -215,21 +221,24 @@ fn execute(
         match res {
             Resolution::Copy | Resolution::Replace | Resolution::KeepBoth => {
                 let (dst_file, dst_rel) = if res == Resolution::KeepBoth {
-                    let unique = engine::unique_name(&dst_path);
-                    let rel = unique.strip_prefix(&dst_root).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_else(|_| w.rel.clone());
+                    let rel = |p: &Path| p.strip_prefix(&dst_root).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_else(|_| w.rel.clone());
+                    let unique = engine::unique_name(&dst_path, &|p| names.contains(&rel(p).to_lowercase()));
+                    let rel = rel(&unique);
+                    names.insert(rel.to_lowercase());
                     (unique, join_rel(&job.dest_subpath, &rel))
                 } else {
                     (dst_path, dst_rel)
                 };
+                let was = dst_md.as_ref().filter(|_| res != Resolution::KeepBoth).map(|m| (m.len() as i64, mtime_secs(m)));
                 tasks.push(CopyTask {
                     name: w.rel.clone(),
                     sure: false,
                     tag: Planned { rel: w.rel.clone(), src_rel, dst_rel, size: w.size, mtime: w.mtime },
                     src: w.path.clone(),
+                    check: Some(engine::as_decided(dst_file.clone(), was)),
                     dst: dst_file,
                     size: w.size,
                     mtime: w.mtime,
-                    check: None,
                     known_hash: None,
                     on_existing: OnExisting::Trash { root: dst_root.clone(), stamp: stamp.clone() },
                 });
@@ -277,7 +286,8 @@ fn execute(
     let mut db_error: Option<anyhow::Error> = None;
     let mut denied: Vec<CopyItem> = Vec::new();
     let mut last_flush = Instant::now();
-    engine::run_copies(tasks, opts, cancel, pause, &moved, |event| {
+    let mut lost = false;
+    engine::run_copies(tasks, &places, opts, cancel, pause, &moved, |event| {
         if let Some(o) = event {
             match o.result {
                 Ok(c) => {
@@ -294,8 +304,9 @@ fn execute(
                 Err(e) if e.is::<Cancelled>() => {}
                 Err(e) => {
                     prog.failed += 1;
+                    lost |= e.is::<engine::DriveGone>();
                     if crate::worker::is_access_denied(&e) {
-                        denied.push(CopyItem { src: o.src.display().to_string(), dst: o.dst.display().to_string(), size: o.size, mtime: o.mtime });
+                        denied.push(crate::worker::again(&o.src, &o.dst, o.size, o.mtime, &places));
                     }
                     if errors.len() < 2000 {
                         errors.push(format!("{}: {e}", o.tag.rel));
@@ -327,6 +338,9 @@ fn execute(
         // destination loses.
         errors.push("mirroring skipped: part of the source could not be read, so nothing was moved to the trash".to_string());
         prog.failed += 1;
+    } else if job.mode == "mirror" && (lost || places.gone([&src_root, &dst_root]).is_some()) && !cancel.load(Ordering::Relaxed) {
+        errors.push("mirroring skipped: a drive went away, so nothing was moved to the trash".to_string());
+        prog.failed += 1;
     } else if job.mode == "mirror" && !cancel.load(Ordering::Relaxed) {
         prog.phase = "mirroring".to_string();
         emit(app, prog);
@@ -344,6 +358,12 @@ fn execute(
         conn.execute_batch("BEGIN")?;
         for w in extras {
             if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            // Not on a drive that took the letter during the walk.
+            if let Some(gone) = places.gone([&src_root, &dst_root]) {
+                prog.failed += 1;
+                errors.push(format!("mirroring stopped: the drive at {} went away", gone.display()));
                 break;
             }
             prog.current = w.rel.clone();

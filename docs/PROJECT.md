@@ -78,7 +78,7 @@ vault B:\Pictures\x.jpg          <- copied in a backup session, verified by chec
 3. **An approval is for the file as it was.** Size, date and checksum are kept with it. A file that changed since is asked about again; one that is gone is not acted on.
 4. **Verify before trusting.** A copy is complete only when the destination's checksum matches the source. Until then the source copy is not released.
 5. **Never prune on a bad scan.** A scan that finds nothing, or far fewer files than the record (less than half), is treated as a drive problem: the record is kept and the scan is flagged.
-6. **One full read at a time.** Parallel deep scans over USB have already caused Windows timeouts. A drive that connects gets the light scan only; full checksums are asked for or scheduled.
+6. **One job per hard disk, one full read at a time.** Copies, scans and checksums share one queue per physical disk (`lanes.rs`); parallel deep scans over USB have already caused Windows timeouts. A drive that connects gets the light scan only; full checksums are asked for or scheduled.
 7. **Eject at once, safely.** Eject stops the app's own work on the drive and asks Windows until it lets go; it never forces. Updating the record first is a choice (Drives, right-click), since every connection starts with a scan anyway.
 8. **Minimal vault traffic.** New files go to staging first; a vault is written in sessions, in batches, as rarely as the user chooses. Direct device-to-vault copies are the exception, never the default.
 9. **The catalog is a cache.** If it is lost or damaged, drives are recognised again from their markers and rescanned. Nothing on any drive depends on the catalog.
@@ -159,6 +159,14 @@ Changing a choice withdraws open erases the other way round, so the two sides ne
 
 **Keep on a drive that has no copy yet** (`keep_on.rs`): the files are copied there first, to the same path, if they fit by the space on record less what is already planned to go there. What goes to a trash frees nothing until the trash is emptied, so it does not count. Until the new copy has arrived and was read back, no erase of the old ones exists. Then the approval of the copy covers them: on drives that are here and scanned they go at once, elsewhere they wait, approved. Each is still compared in full first. A place taken by another file is never touched; those files stay as they were. If the file got there some other way, the erases are asked about.
 
+### How the drives are shared, and how a file is copied
+
+- **A queue per physical disk** (`lanes.rs`). A spinning or unknown disk does one job at a time, flash three. Copies come before listing a drive, listing before checksums; a checksum pass steps aside between two files. A job asks for all its disks at once, and gives them back while it is paused.
+- **From 64 MB on, a file is hashed while it is copied**, past Windows' cache (`stream.rs`), then read back from the destination, also past the cache; the original is read once. Smaller files, and those with extra streams or special attributes, go through Windows' own copy and are read for their checksum. When a checksum is on record, what was read must match it.
+- **A drive that goes away** holds the copy at the file it was at. When the same volume is back (its serial number is compared, not the letter), it goes on; after 30 minutes it gives up, and approved changes stay approved. An error of the drive gets two more tries, and a file during which the drive goes away four times is given up.
+- **The drives and files a run was decided for** (`Places`, `as_decided`, `landed` in `engine.rs`). Work waits in line or for an answer, so before each file, and again right before anything is replaced or erased, the volumes must be the same ones and the destination what it was. The original of a move goes only when its copy is there, whole and written out. A mirror job that lost a drive clears nothing up.
+- **One kind of progress** (`meter.rs`): speed over 4 seconds, time left over a minute, what is read and written, and why nothing moves.
+
 ### A backup session (vault connected)
 
 1. Full scan of the vault, record refreshed.
@@ -179,6 +187,7 @@ Changing a choice withdraws open erases the other way round, so the two sides ne
 | `keep`, `keep_on`, `library` | Which copy stays; the *Keep on* choice, with a copy to another drive first; duplicates and versions for Find. |
 | `planned`, `approvals`, `ready`, `fresh` | Copies planned by hand; what an approval was given for; what can be done now and the notice; which drives were scanned since they were connected. |
 | `apply` | Executes approved changes with temp-file copy, checksum verification and trash moves. |
+| `engine`, `stream`, `lanes`, `meter` | The one copy engine for changes, manual jobs and the copier; copying a large file while hashing it; the queue per disk; speed and time left. |
 | `schedule` (new) | Computes the next recommendation date, builds the recommendation, raises notifications. |
 | `sessions` (new) | Backup session log. |
 | `db` | SQLite catalog, schema migrations, integrity check and quarantine. |
@@ -198,6 +207,10 @@ Why Rust + Tauri: file hashing and walking millions of files need native speed a
 | **Duplicates** | Same content across and within drives, one short line per pair of folders; a click brings the whole paths and the files. Filters (kind, type, size, date, drive, folder, match, asked) and ticks on rows or single files say what the bar acts on; an erase asked for there never covers a file the filters hide. The same *Keep on* menu per row and for the ticked ones. |
 | **Settings** (new) | Schedule, start with Windows, trash retention, exclusions. |
 
+**What runs** is shown the same way everywhere (`components/Work.tsx`): a strip under every page with speed, time left, the file at hand, pause and stop, and what waits and for which drive. It stays in view under the copier and is left out only on *Running now*, which shows the same cards.
+
+**The copier** (`pages/Files.tsx`) shows two trees: folders open in place with their number of files and size (from the last scan), the drive's kind and what it would have free after the copy, and what is arriving. *Copy* and *Move* stand in the middle and point away from the side with the selection; the rest is on the right-click menu.
+
 Prompts (modal, one at a time): new drive role, scan now, what the connected drives allow, record updated / eject failed, catalog reset.
 
 ## 10. Data model (SQLite)
@@ -216,14 +229,14 @@ Prompts (modal, one at a time): new drive role, scan now, what the connected dri
 
 | Risk | Handling |
 |---|---|
-| USB drive stops answering mid-scan (seen as Windows error 121) | One scan at a time; the record is never pruned on a suspicious result; the scan is marked failed or incomplete with the reason. |
-| Pulling a drive during a copy | Copies go to a temporary file and are renamed only after verification; a half copy is deleted on the next connection. |
+| USB drive stops answering mid-scan (seen as Windows error 121) | One full read at a time, and one job per hard disk; the record is never pruned on a suspicious result; the scan is marked failed or incomplete with the reason. |
+| Pulling a drive during a copy | Copies go to a temporary file and are renamed only after verification; a half copy is deleted on the next connection. The copy waits for the same volume to come back instead of failing file after file. |
 | Wrong "newest" decision because two devices' clocks differ, or FAT's 2-second timestamps | 2-second tolerance; when size and checksum are equal nothing is proposed; the user sees both dates before approving. An older file on another vault is never proposed for erasing. |
 | Same file name, different content | Checksums decide, not names. |
 | A vault dies (no RAID, one copy per file) | Accepted for everything except `Documents`, which has its second copy in OneDrive. Staging keeps its copy until the vault copy is verified; devices keep their files. |
 | Accidental erase approval | Erase is a move to the vault's trash; trash is listed and restorable; purge is a separate explicit action. |
 | Catalog damaged or lost | Integrity check at startup; damaged file moved aside; drives re-adopted from markers; everything rescannable. |
-| Drive letters change | Markers identify drives, not letters. |
+| Drive letters change | Markers identify drives, not letters; a run also holds on to the volume serial numbers it started with, so a drive that takes a letter meanwhile is never written to. |
 | Long paths, reserved names, case differences | Long-path aware APIs; case-insensitive comparison on Windows; names that cannot exist on the destination are reported, not silently renamed. |
 | Two files in one folder whose names differ only in capitals | Paths compare without case, so one record cannot stand for both. A scan lists them apart; nothing is copied, replaced or erased under either name until one is renamed (`twins.rs`). |
 | A slow, sleeping or busy drive freezes the window | No command runs on the window's own thread (a test holds this); the question which disk is behind which letter, seconds long, is answered from the last answer and renewed in the background; long lists draw only the rows in view; a part that cannot be drawn says so instead of blanking the window. |

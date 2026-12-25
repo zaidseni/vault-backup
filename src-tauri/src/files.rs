@@ -377,6 +377,8 @@ fn run_transfer(app: &AppHandle, key: &str, t: &Transfer, opts: &EngineOptions, 
     // the destination (visible on Drives), else of the drive.
     let roots = app.try_state::<AppState>().and_then(|s| s.db.conn().ok()).map(|c| registered_roots(&c)).unwrap_or_default();
     let trash_root = trash_root_for(&dest, &roots);
+    // The drives this was asked for, whatever has their letters later.
+    let places = engine::Places::of(t.sources.iter().map(Path::new).chain([dest.as_path()]));
     let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
     let mut last_emit = Instant::now();
     let emit = |prog: &JobProgress| {
@@ -472,6 +474,8 @@ fn run_transfer(app: &AppHandle, key: &str, t: &Transfer, opts: &EngineOptions, 
     }
     let mut tasks: Vec<CopyTask<Tag>> = Vec::new();
     let mut seen_dst: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let lower = |p: &Path| p.to_string_lossy().to_lowercase();
+    let mut names: std::collections::HashSet<String> = items.iter().map(|it| lower(&it.dst)).collect();
     for (i, it) in items.into_iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             return Err(Cancelled.into());
@@ -479,7 +483,7 @@ fn run_transfer(app: &AppHandle, key: &str, t: &Transfer, opts: &EngineOptions, 
         let rel = it.dst.strip_prefix(&dest).map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| it.dst.display().to_string());
         // Two selected items with the same name would land on one file and
         // the second would silently replace the first: refuse the second.
-        if !seen_dst.insert(it.dst.to_string_lossy().to_lowercase()) {
+        if !seen_dst.insert(lower(&it.dst)) {
             prog.skipped += 1;
             prog.files_done += 1;
             prog.bytes_done += it.size;
@@ -496,7 +500,7 @@ fn run_transfer(app: &AppHandle, key: &str, t: &Transfer, opts: &EngineOptions, 
             continue;
         }
         // Same drive and moving a single file: rename when the way is clear.
-        if t.is_move && same_file_case_change(&drive_root(&it.src), &dest_root) && !it.dst.exists() && !twins::opens_another(&it.src) {
+        if t.is_move && same_file_case_change(&drive_root(&it.src), &dest_root) && !it.dst.exists() && !twins::opens_another(&it.src) && places.gone([&it.src, &it.dst]).is_none() {
             if let Some(parent) = it.dst.parent() {
                 let _ = fs::create_dir_all(parent);
             }
@@ -543,17 +547,24 @@ fn run_transfer(app: &AppHandle, key: &str, t: &Transfer, opts: &EngineOptions, 
         }
         match res {
             Resolution::Copy | Resolution::Replace | Resolution::KeepBoth => {
-                let dst = if res == Resolution::KeepBoth { engine::unique_name(&it.dst) } else { it.dst.clone() };
+                // A second name is free on the disk and among the selected.
+                let (dst, was) = if res == Resolution::KeepBoth {
+                    let free = engine::unique_name(&it.dst, &|p| names.contains(&lower(p)));
+                    names.insert(lower(&free));
+                    (free, None)
+                } else {
+                    (it.dst.clone(), dst_md.as_ref().map(|m| (m.len() as i64, mtime_secs(m))))
+                };
                 tasks.push(CopyTask {
                     name: rel.clone(),
                     // The original goes for good: its copy is always read back.
                     sure: t.is_move,
                     tag: Tag { src: it.src.clone(), rel },
                     src: it.src,
+                    check: Some(engine::as_decided(dst.clone(), was)),
                     dst,
                     size: it.size,
                     mtime: it.mtime,
-                    check: None,
                     known_hash: None,
                     on_existing: OnExisting::Trash { root: trash_root.clone(), stamp: stamp.clone() },
                 });
@@ -584,22 +595,22 @@ fn run_transfer(app: &AppHandle, key: &str, t: &Transfer, opts: &EngineOptions, 
 
     let base = prog.bytes_done;
     let moved = crate::meter::Meter::default();
-    let mut moved_sources: Vec<(PathBuf, i64, i64)> = Vec::new();
+    let mut moved_sources: Vec<(PathBuf, PathBuf, i64, i64)> = Vec::new();
     let mut denied: Vec<CopyItem> = Vec::new();
-    engine::run_copies(tasks, opts, cancel, pause, &moved, |event| {
+    engine::run_copies(tasks, &places, opts, cancel, pause, &moved, |event| {
         if let Some(o) = event {
             match o.result {
                 Ok(_) => {
                     prog.copied += 1;
                     if t.is_move {
-                        moved_sources.push((o.tag.src, o.size, o.mtime));
+                        moved_sources.push((o.tag.src, o.dst, o.size, o.mtime));
                     }
                 }
                 Err(e) if e.is::<Cancelled>() => {}
                 Err(e) => {
                     prog.failed += 1;
                     if crate::worker::is_access_denied(&e) {
-                        denied.push(CopyItem { src: o.src.display().to_string(), dst: o.dst.display().to_string(), size: o.size, mtime: o.mtime });
+                        denied.push(crate::worker::again(&o.src, &o.dst, o.size, o.mtime, &places));
                     }
                     if errors.len() < 2000 {
                         errors.push(format!("{}: {e}", o.tag.rel));
@@ -622,15 +633,8 @@ fn run_transfer(app: &AppHandle, key: &str, t: &Transfer, opts: &EngineOptions, 
     // Phase 3: a move removes what was copied, then the emptied folders.
     if t.is_move && !cancel.load(Ordering::Relaxed) && !moved_sources.is_empty() {
         prog.phase = "removing".into();
-        for (s, size, mtime) in moved_sources {
-            // What was changed since is not what was copied: it stays.
-            let same = fs::metadata(&s).map(|m| m.len() as i64 == size && mtime_secs(&m) == mtime);
-            let gone = match same {
-                Ok(true) => engine::remove_file_force(&s),
-                Ok(false) => Err(std::io::Error::other("it changed after it was copied")),
-                Err(e) => Err(e),
-            };
-            if let Err(e) = gone {
+        for (s, dst, size, mtime) in moved_sources {
+            if let Err(e) = engine::remove_moved(&s, &dst, size, mtime, &places) {
                 prog.failed += 1;
                 if errors.len() < 2000 {
                     errors.push(format!("{}: copied, but the original could not be removed: {e}", s.display()));

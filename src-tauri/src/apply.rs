@@ -175,6 +175,18 @@ fn settle(conn: &rusqlite::Connection, prog: &mut JobProgress, id: i64, e: &anyh
     db::set_action_result(conn, id, "failed", Some(&e.to_string()))
 }
 
+/// Both drives are still the ones this run started with. A letter that went
+/// to another drive meanwhile, even to a copy of the first, is not touched.
+fn here(places: &engine::Places, a: &Location, b: &Location) -> Result<()> {
+    match places.gone([Path::new(&a.root_path), Path::new(&b.root_path)]) {
+        None => Ok(()),
+        Some(root) => {
+            let l = if a.root_path.to_lowercase().starts_with(&root.to_string_lossy().to_lowercase()) { a } else { b };
+            Err(Waiting(l.name.clone()).into())
+        }
+    }
+}
+
 /// The checksum of a file as it is now: the one on record while size and
 /// date still match and no verify has disputed it, else a full read (which
 /// then goes into the record).
@@ -211,7 +223,7 @@ fn check_same_content(conn: &rusqlite::Connection, a: &Action, target: &Location
 
 /// One erase or release, from the checks to the trash.
 #[allow(clippy::too_many_arguments)]
-fn erase(conn: &rusqlite::Connection, a: &Action, target: &Location, keeper: Option<&Location>, gone: &Seen, kept: Option<&Seen>, stamp: &str, cancel: &AtomicBool, pause: &AtomicBool, tell: &mut dyn FnMut(i64)) -> Result<()> {
+fn erase(conn: &rusqlite::Connection, places: &engine::Places, a: &Action, target: &Location, keeper: Option<&Location>, gone: &Seen, kept: Option<&Seen>, stamp: &str, cancel: &AtomicBool, pause: &AtomicBool, tell: &mut dyn FnMut(i64)) -> Result<()> {
     if let Some(keeper) = keeper {
         two_files(&Path::new(&target.root_path).join(&a.target_rel), &Path::new(&keeper.root_path).join(&a.source_rel))?;
     }
@@ -226,13 +238,14 @@ fn erase(conn: &rusqlite::Connection, a: &Action, target: &Location, keeper: Opt
     if let (Some(keeper), Some(kept)) = (keeper, kept) {
         still(conn, keeper, &a.source_rel, kept)?;
     }
+    here(places, target, keeper.unwrap_or(target))?;
     move_to_trash(Path::new(&target.root_path), &a.target_rel, stamp)?;
     db::delete_file(conn, &target.id, &a.target_rel)
 }
 
 /// Once the copy of a move has landed and been read back, the original goes
 /// to the trash of its own drive.
-fn retire_original(conn: &rusqlite::Connection, a: &Action, src: &Location, target: &Location, was: &Seen, stamp: &str) -> Result<()> {
+fn retire_original(conn: &rusqlite::Connection, places: &engine::Places, a: &Action, src: &Location, target: &Location, was: &Seen, stamp: &str) -> Result<()> {
     let root = Path::new(&src.root_path);
     two_files(&root.join(&a.source_rel), &Path::new(&target.root_path).join(&a.target_rel))?;
     let _one_at_a_time = ERASING.lock().unwrap_or_else(|e| e.into_inner());
@@ -241,6 +254,8 @@ fn retire_original(conn: &rusqlite::Connection, a: &Action, src: &Location, targ
         Some(now) if now.size == was.size => {}
         _ => return Err(anyhow!("the copy on {} is not there any more", target.name)),
     }
+    engine::landed(&Path::new(&target.root_path).join(&a.target_rel), was.size, was.mtime)?;
+    here(places, src, target)?;
     crate::trash::mark_planner_batch(root, stamp);
     move_to_trash(root, &a.source_rel, stamp)?;
     db::delete_file(conn, &src.id, &a.source_rel)?;
@@ -308,6 +323,7 @@ fn apply_inner(
     for l in locs.iter_mut() {
         locations::resolve(l, &disks);
     }
+    let places = engine::Places::located(&locs);
     prog.files_total = actions.len() as i64;
     prog.bytes_total = actions.iter().map(|a| a.size).sum();
     let root = Path::new(&vault.root_path);
@@ -329,7 +345,7 @@ fn apply_inner(
     }
     let mut moves_from: HashMap<String, bool> = HashMap::new();
     // One file per place and run; a second one for it is a new question.
-    let mut places: HashSet<String> = HashSet::new();
+    let mut taken: HashSet<String> = HashSet::new();
     // For the last look at each copy, which happens on the copy threads.
     let looks = Arc::new(Mutex::new(db.conn()?));
 
@@ -382,6 +398,7 @@ fn apply_inner(
                 anyhow::bail!("this change was planned by an older version and names no other file; scan a drive and approve it again");
             }
             let src = locs.iter().find(|l| l.id == a.source_location_id).ok_or_else(|| anyhow!("the other drive is no longer registered"))?;
+            here(&places, vault, src)?;
             // Both files must still be the ones the approval was given for.
             let source = on_disk(&conn, src, &a.source_rel)?;
             let target = on_disk(&conn, vault, &a.target_rel)?;
@@ -403,7 +420,7 @@ fn apply_inner(
                     crate::trash::mark_planner_batch(root, &stamp);
                     planner_batch_marked = true;
                 }
-                erase(&conn, &a, vault, (!alone).then_some(src), &gone, source.as_ref(), &stamp, cancel, pause, &mut |n| {
+                let mut tell = |n| {
                     read += n;
                     if last_emit.elapsed() > EMIT_EVERY {
                         speed.note(read);
@@ -411,7 +428,9 @@ fn apply_inner(
                         app.apply(prog);
                         last_emit = Instant::now();
                     }
-                })?;
+                };
+                // Paused in the middle of comparing, others may use the disks.
+                lanes::while_going(&turn, pause, |closed| erase(&conn, &places, &a, vault, (!alone).then_some(src), &gone, source.as_ref(), &stamp, cancel, closed, &mut tell))?;
                 prog.deleted += 1;
                 let note = if a.kind == "release" {
                     counts.released += 1;
@@ -427,7 +446,7 @@ fn apply_inner(
                 anyhow::bail!("unknown change type '{}'", a.kind);
             }
             let source = source.ok_or_else(|| anyhow!("the file is no longer there"))?;
-            if places.contains(&a.target_rel.to_lowercase()) {
+            if taken.contains(&a.target_rel.to_lowercase()) {
                 return Err(fault("in_way", "another file was copied to this place in the same run").into());
             }
             let is_move = a.kind == "move";
@@ -442,7 +461,13 @@ fn apply_inner(
             if is_move && *moves_from.entry(src.id.clone()).or_insert_with(|| flagged(src)) {
                 return Err(Waiting(checkup(src)).into());
             }
-            places.insert(a.target_rel.to_lowercase());
+            taken.insert(a.target_rel.to_lowercase());
+            // What a plan displaces is purged by hand only: said before it
+            // is moved, so that a drive pulled right then does not matter.
+            if target.is_some() && !planner_batch_marked {
+                crate::trash::mark_planner_batch(root, &stamp);
+                planner_batch_marked = true;
+            }
             let check = {
                 let (looks, a, src, vault, source) = (looks.clone(), a.clone(), src.clone(), vault.clone(), source.clone());
                 engine::Check(Arc::new(move || {
@@ -510,7 +535,7 @@ fn apply_inner(
                         .and_then(|_| {
                             // A twin that appeared during the copy is caught
                             // by the trash step, like any other change.
-                            let original = locs.iter().find(|l| a.kind == "move" && l.id == o.tag.source_id).map(|src| retire_original(&conn, a, src, vault, &o.tag.source, &stamp));
+                            let original = locs.iter().find(|l| a.kind == "move" && l.id == o.tag.source_id).map(|src| retire_original(&conn, &places, a, src, vault, &o.tag.source, &stamp));
                             prog.copied += 1;
                             if a.kind == "copy" && !c.replaced {
                                 counts.copied += 1;
@@ -539,7 +564,7 @@ fn apply_inner(
                 Err(e) if e.is::<Cancelled>() => Ok(()),
                 Err(e) => {
                     if crate::worker::is_access_denied(&e) {
-                        denied.push(CopyItem { src: o.src.display().to_string(), dst: o.dst.display().to_string(), size: o.size, mtime: o.mtime });
+                        denied.push(crate::worker::again(&o.src, &o.dst, o.size, o.mtime, &places));
                     }
                     settle(&conn, prog, a.id, &e)
                 }
@@ -555,7 +580,7 @@ fn apply_inner(
             last_emit = Instant::now();
         }
     };
-    engine::run_copies(tasks, opts, cancel, pause, &moved, &mut on_event);
+    engine::run_copies(tasks, &places, opts, cancel, pause, &moved, &mut on_event);
     if !denied.is_empty() {
         app.denied(&DeniedFiles { op_id: format!("apply:{}", vault.id), items: denied, is_move: false, verify: opts.verify, trash_root: vault.root_path.clone() });
     }

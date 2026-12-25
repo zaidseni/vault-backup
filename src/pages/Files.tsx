@@ -130,7 +130,7 @@ function Tree({ rows, selected, atRoot, error, dropOn, act }: { rows: Row[]; sel
           {rows.slice(w.from, w.to).map((r) => {
             if (r.kind === "note") return <tr key={r.key} data-row><td colSpan={4} className={r.bad ? "warn" : "muted"} style={pad(r.depth)}><span className="f-twist" />{r.text}</td></tr>;
             if (r.kind === "coming") {
-              return <tr key={r.key} data-row className="coming"><td style={pad(r.depth)}><span className="f-twist" /><Icon kind={r.isDir ? "folder" : "file"} />{r.name}</td><td colSpan={2} /><td>{r.coming}</td></tr>;
+              return <tr key={r.key} data-row className="coming" title={r.coming}><td style={pad(r.depth)}><span className="f-twist" /><Icon kind={r.isDir ? "folder" : "file"} />{r.name}</td><td /><td /><td>{r.coming}</td></tr>;
             }
             const e = r.e;
             return (

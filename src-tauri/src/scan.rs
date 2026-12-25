@@ -892,6 +892,8 @@ fn scan_inner(
         conn.execute_batch("COMMIT")?;
     }
     crate::fresh::mark(loc);
+    prog.phase = "planning".to_string();
+    app.scan(prog);
     app.catalog_changed(loc);
     if skipped > 0 {
         // Folders that could not be read: what was found is kept, but

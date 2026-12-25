@@ -11,7 +11,7 @@ use rusqlite::{params, Connection};
 use std::collections::{HashMap, HashSet};
 
 /// As many rows as the planner ever makes: the review must count them all.
-const MAX_ROWS: i64 = 50_000;
+const MAX_ROWS: i64 = 300_000;
 
 /// Changes no bulk approval may include: the vault's copy is newer, a
 /// different file is in the way, or the erased file is not a copy of the one

@@ -272,6 +272,8 @@ export interface OpState {
   paused: boolean;
   /** A conflict question of this operation waits for an answer. */
   waiting: boolean;
+  /** Not begun: it follows the scans of these drives (ids). */
+  after: string[];
 }
 
 export type FinishAction = "none" | "sleep" | "hibernate" | "shutdown";
@@ -1132,7 +1134,7 @@ export interface ScanProgress {
   /** Verify scans: files read back against their checksum, and how many differed. */
   verified: number;
   mismatches: number;
-  /** "looking" | "writing" | "comparing" | "waiting" | "checksumming" | "verifying"; empty until the first report. */
+  /** "looking" | "writing" | "planning" | "comparing" | "waiting" | "checksumming" | "verifying"; empty until the first report. */
   phase: string;
   /** The checksum phase: files and bytes done of those to read, the rate and the time left. */
   hash_done: number;

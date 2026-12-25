@@ -336,6 +336,17 @@ pub fn queued() -> bool {
     queue(|q| !q.is_empty())
 }
 
+/// What waits, for the list of running work: the target, and the drives that
+/// are scanned first.
+pub fn waiting() -> Vec<(String, Vec<String>)> {
+    queue(|q| q.iter().map(|w| (w.target.clone(), w.drives.clone())).collect())
+}
+
+/// The owner stopped it before it began. The changes stay approved.
+pub fn withdraw(target: &str) {
+    queue(|q| q.retain(|w| w.target != target));
+}
+
 /// Start what waited for a scan. Called on every pass of the drive watcher.
 pub fn run_queue(app: &AppHandle, locs: &[Location]) {
     let free = queue(|q| {
@@ -365,9 +376,15 @@ mod tests {
     fn started_work_is_queued_until_its_scan_ends_or_is_stopped() {
         assert!(!queued());
         queue(|q| q.push(Queued { target: "v".into(), drives: vec!["p".into(), "v".into()] }));
+        assert_eq!(waiting(), [("v".to_string(), vec!["p".to_string(), "v".to_string()])]);
         scan_stopped("other");
         assert!(queued());
         scan_stopped("p");
+        assert!(!queued());
+        queue(|q| q.push(Queued { target: "v".into(), drives: vec!["p".into()] }));
+        withdraw("other");
+        assert!(queued());
+        withdraw("v");
         assert!(!queued());
     }
 

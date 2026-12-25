@@ -433,6 +433,13 @@ fn migrate(c: &Connection) -> Result<()> {
         c.execute_batch("ALTER TABLE files ADD COLUMN fingerprint TEXT")?;
     }
     c.execute_batch("CREATE INDEX IF NOT EXISTS idx_files_fingerprint ON files(fingerprint)")?;
+    // The planner asks about every file on a device whether its change was
+    // refused; without these each question reads the whole list.
+    c.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_actions_source ON actions(source_location_id, source_rel, status);
+         CREATE INDEX IF NOT EXISTS idx_actions_target ON actions(target_location_id, target_rel COLLATE NOCASE);
+         CREATE INDEX IF NOT EXISTS idx_actions_refused ON actions(target_location_id, target_rel) WHERE status = 'rejected';",
+    )?;
     Ok(())
 }
 
@@ -1234,6 +1241,19 @@ pub fn replace_pending_actions(c: &Connection, desired: &[NewAction]) -> Result<
             Err(e)
         }
     }
+}
+
+/// `name` at the top of a device went into `Unprocessed`: what was planned
+/// for it under the old path is dropped, approved or not, and the next plan
+/// asks about the new one. Changes the owner planned by hand stay; they
+/// follow the file (see `approvals::recheck`).
+pub fn forget_moved(c: &Connection, location_id: &str, name: &str) -> Result<usize> {
+    Ok(c.execute(
+        "DELETE FROM actions WHERE source_location_id = ?1 AND seen_stamp <> 'user' AND status IN ('pending', 'scheduled', 'approved', 'failed')
+         AND kind IN ('copy', 'replace', 'move', 'conflict')
+         AND (source_rel = ?2 COLLATE NOCASE OR substr(source_rel, 1, length(?2) + 1) = ?2 || '/' COLLATE NOCASE)",
+        params![location_id, name],
+    )?)
 }
 
 /// Changes the owner asked for directly (Library erases): pending rows the

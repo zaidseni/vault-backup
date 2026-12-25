@@ -72,7 +72,7 @@ function held(store: Store, key: string, busy: string | null, gone: string | nul
 const DOING: Record<string, string> = {
   scanning: "Counting", mirroring: "Clearing up", removing: "Removing the originals",
   saving: "Copying the files out", formatting: "Formatting", back: "Bringing the files back", checking: "Checking",
-  looking: "Listing", writing: "Updating the record", comparing: "Looking for duplicates", checksumming: "Checksums", verifying: "Verifying",
+  looking: "Listing", writing: "Updating the record", planning: "Working out what to copy", comparing: "Looking for duplicates", checksumming: "Checksums", verifying: "Verifying",
 };
 
 export function copyWork(store: Store, key: string, title: string, p: JobProgress): Work {
@@ -116,13 +116,14 @@ export function scanWork(store: Store, id: string, s: ScanProgress): Work {
     done: s.done,
     ok: s.done && !s.error,
     doing: DOING[s.phase] ?? "",
-    part: reads ? pct(s.hash_bytes_done, s.hash_bytes_total) : pct(Math.min(s.files, s.expected_files), s.expected_files),
+    // What follows the walk has no count: a full bar would look finished.
+    part: s.phase === "writing" || s.phase === "planning" ? null : reads ? pct(s.hash_bytes_done, s.hash_bytes_total) : pct(Math.min(s.files, s.expected_files), s.expected_files),
     counts: reads ? `${formatCount(s.hash_done)} of ${formatCount(s.hash_total)} files · ${formatBytes(s.hash_bytes_done)} of ${formatBytes(s.hash_bytes_total)}` : `${formatCount(s.files)} files · ${formatBytes(s.bytes)}`,
-    file: s.phase === "looking" || s.phase === "writing" ? "" : s.current,
+    file: s.phase === "looking" || s.phase === "writing" || s.phase === "planning" ? "" : s.current,
     filePart: null,
     rate: h.still ? 0 : s.rate,
     left: h.still ? "" : formatEta(s.eta_secs),
-    pausable: true,
+    pausable: s.phase !== "writing" && s.phase !== "planning",
     messages: s.error ? [s.error] : [],
   };
 }
@@ -141,7 +142,8 @@ export function allWork(store: Store): Work[] {
     if (out.some((w) => w.key === s.key)) continue;
     const [kind, id = ""] = s.key.split(":");
     const title = kind === "disconnect" ? `Ejecting ${name(id)}` : kind === "scan" ? `Scan of ${name(id)}` : kind === "apply" ? `Changes on ${name(id)}` : kind === "hash-candidates" ? "Checking likely duplicates" : kind === "format" ? `Format of ${formatOf(s.key)?.name ?? "a drive"}` : "Copying";
-    out.push({ key: s.key, title, ...held(store, s.key, null, null, false), done: false, ok: false, doing: "", part: null, counts: "", file: "", filePart: null, rate: 0, left: "", pausable: false, messages: [] });
+    const after = s.after.length > 0 ? { still: `Starts after the scan of ${s.after.map(name).join(" and ")}` } : {};
+    out.push({ key: s.key, title, ...held(store, s.key, null, null, false), ...after, done: false, ok: false, doing: "", part: null, counts: "", file: "", filePart: null, rate: 0, left: "", pausable: false, messages: [] });
   }
   // A format that is not over, and nothing works on it.
   for (const r of store.reformats) {

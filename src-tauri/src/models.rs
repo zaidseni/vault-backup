@@ -329,6 +329,9 @@ pub struct OpState {
     /// A conflict question of this operation is waiting for the user.
     #[serde(default)]
     pub waiting: bool,
+    /// Not begun: it follows the scans of these drives (ids).
+    #[serde(default)]
+    pub after: Vec<String>,
 }
 
 /// What the computer does when everything is done (`finish.rs`).

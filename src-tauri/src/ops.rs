@@ -138,11 +138,18 @@ pub fn set_paused(app: &AppHandle, key: &str, paused: bool) {
 pub fn states(app: &AppHandle) -> Vec<OpState> {
     let Some(s) = app.try_state::<AppState>() else { return Vec::new() };
     let waiting: Vec<String> = s.questions.lock().map(|q| q.values().map(|(_, q)| q.op_id.clone()).collect()).unwrap_or_default();
-    s.ops
+    let mut out: Vec<OpState> = s.ops
         .lock()
         .ok()
-        .map(|o| o.iter().filter(|(k, _)| !k.starts_with(WIPE)).map(|(k, f)| OpState { key: k.clone(), paused: f.pause.load(Ordering::Relaxed), waiting: waiting.contains(k) }).collect())
-        .unwrap_or_default()
+        .map(|o| o.iter().filter(|(k, _)| !k.starts_with(WIPE)).map(|(k, f)| OpState { key: k.clone(), paused: f.pause.load(Ordering::Relaxed), waiting: waiting.contains(k), after: Vec::new() }).collect())
+        .unwrap_or_default();
+    for (target, after) in crate::ready::waiting() {
+        let key = format!("apply:{target}");
+        if !out.iter().any(|o| o.key == key) {
+            out.push(OpState { key, paused: false, waiting: false, after });
+        }
+    }
+    out
 }
 
 pub fn unregister(app: &AppHandle, key: &str) {
@@ -167,6 +174,9 @@ fn cancel_op(app: &AppHandle, key: &str) {
 }
 
 pub fn cancel(app: &AppHandle, key: &str) {
+    if let Some(target) = key.strip_prefix("apply:") {
+        crate::ready::withdraw(target);
+    }
     if let Some(state) = app.try_state::<AppState>() {
         if let Ok(ops) = state.ops.lock() {
             if let Some(f) = ops.get(key) {
@@ -222,6 +232,37 @@ pub fn start_scan_mode(app: &AppHandle, loc: Location, mode: scan::ScanMode) -> 
     scan_then(app, loc, mode, None, |_| {})
 }
 
+/// The folders for the role, and on a device everything else into
+/// `Unprocessed`. What was planned for it is planned anew.
+pub fn lay_out(app: &AppHandle, loc: &Location) -> anyhow::Result<LayoutReport> {
+    let r = crate::roles::layout_for(&loc.kind, std::path::Path::new(&loc.root_path))?;
+    if !r.moved.is_empty() {
+        let conn = app.state::<AppState>().db.conn()?;
+        for name in &r.moved {
+            db::forget_moved(&conn, &loc.id, name)?;
+        }
+    }
+    Ok(r)
+}
+
+/// Files put into "to Backup" since the drive came are sorted before they
+/// are listed, not only when it connects. Never under a copy that reads them;
+/// a folder that is still being filled is in use, and stays for the next scan.
+fn sort_strays(app: &AppHandle, loc: &Location, own: &str) {
+    let mine = letters_of(&OpFlags { paths: Arc::new(vec![loc.root_path.clone()]), ..Default::default() });
+    if loc.kind != crate::roles::DEVICE || ops_on(app, &mine).iter().any(|k| k != own) || !std::path::Path::new(&loc.root_path).is_dir() {
+        return;
+    }
+    match lay_out(app, loc) {
+        Ok(r) if !r.moved.is_empty() => {
+            let n = r.moved.len();
+            let _ = app.emit("rule-run", format!("{}: {n} {} outside the standard folders moved into Unprocessed.", loc.name, if n == 1 { "thing" } else { "things" }));
+        }
+        Ok(_) => {}
+        Err(e) => eprintln!("layout check failed for {}: {e}", loc.name),
+    }
+}
+
 /// Scans in the background. `connected` is given for a drive that just came
 /// (see `scan::scan_tidying`); `after` runs on the same thread when the scan
 /// ends, unless it was stopped.
@@ -240,6 +281,7 @@ fn scan_then(app: &AppHandle, loc: Location, mode: scan::ScanMode, connected: Op
     let key2 = key.clone();
     std::thread::spawn(move || {
         let db = app2.state::<AppState>().db.clone();
+        sort_strays(&app2, &loc, &key2);
         // The plan is rebuilt (and a device's report sent) as soon as the
         // walk is written, through the sink; the rebuild here folds in the
         // checksums a deep scan added after that.
@@ -504,7 +546,7 @@ pub fn on_attached(app: &AppHandle, loc: &Location, connected: Option<std::time:
             let _ = db::set_has_marker(&c, &loc.id, true);
         }
     }
-    let report = match crate::roles::layout_for(&loc.kind, root) {
+    let report = match lay_out(app, loc) {
         Ok(r) => Some(r),
         Err(e) => {
             eprintln!("layout check failed for {}: {e}", loc.name);

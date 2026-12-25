@@ -31,7 +31,9 @@ use rusqlite::{params, Connection};
 use std::collections::{HashMap, HashSet};
 
 const MTIME_TOLERANCE: i64 = 2;
-const MAX_ACTIONS: usize = 50_000;
+/// Only against a runaway plan: what is over it is not planned, and a drive
+/// with more files than this would be backed up in parts.
+const MAX_ACTIONS: usize = 300_000;
 
 struct Ctx<'a> {
     vaults: Vec<&'a Location>,
@@ -728,6 +730,91 @@ fn drop_opposites(conn: &Connection, out: &mut Vec<NewAction>) -> Result<()> {
 mod tests {
     use super::*;
     use crate::db::Db;
+
+    /// Times a rebuild on a copy of a real catalog, never the catalog itself.
+    #[test]
+    #[ignore]
+    fn real_plan() {
+        let Ok(dir) = std::env::var("VB_CATALOG_DIR") else { return };
+        let t = std::time::Instant::now();
+        let dbh = Db::open(std::path::Path::new(&dir)).unwrap();
+        println!("open {:?}", t.elapsed());
+        let c = dbh.conn().unwrap();
+        let mut locs = db::list_locations(&c).unwrap();
+        locs.iter_mut().for_each(|l| l.online = true);
+        for round in 1..=2 {
+            let t = std::time::Instant::now();
+            let n = rebuild_with(&dbh, locs.clone()).unwrap();
+            println!("rebuild {round}: {n} changes, {:?}", t.elapsed());
+        }
+        let t = std::time::Instant::now();
+        db::plan_summary(&c, &locs).unwrap();
+        println!("summary {:?}", t.elapsed());
+        for l in locs.iter().filter(|l| l.kind == roles::DEVICE) {
+            let t = std::time::Instant::now();
+            let r = crate::rules::device_report(&c, &locs, &l.id).unwrap();
+            println!("report: {} files wait, {:?}", r.waiting_files, t.elapsed());
+        }
+    }
+
+    /// 20,000 files on a device beside a long list of changes: a question to
+    /// the whole list for each file took half an hour.
+    #[test]
+    fn a_long_list_of_changes_does_not_slow_the_plan() {
+        let (dbh, c) = {
+            let d = Db::open(&std::env::temp_dir().join(format!("vault-backup-long-{}", uuid::Uuid::new_v4()))).unwrap();
+            let c = d.conn().unwrap();
+            (d, c)
+        };
+        let locs = vec![loc("d", "device", 0, true), loc("v", "vault", 1 << 40, true)];
+        for l in &locs {
+            db::insert_location(&c, l).unwrap();
+        }
+        c.execute_batch("BEGIN").unwrap();
+        for i in 0..20_000 {
+            db::upsert_file(&c, "d", &format!("Pictures/{i}.jpg"), 10 + i, 1_600_000_000, None, "s").unwrap();
+        }
+        c.execute_batch("COMMIT").unwrap();
+        assert_eq!(rebuild_with(&dbh, locs.clone()).unwrap(), 20_000);
+        c.execute("UPDATE actions SET status = 'approved'", []).unwrap();
+        for sql in [
+            "SELECT 1 FROM files d WHERE NOT EXISTS (SELECT 1 FROM actions r WHERE r.status = 'rejected' AND r.source_location_id = d.location_id AND r.source_rel = d.rel_path)",
+            "SELECT 1 FROM actions WHERE status = 'rejected' AND target_location_id = ?1 AND target_rel = ?2 LIMIT 1",
+        ] {
+            let mut st = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let n = st.parameter_count();
+            let steps: Vec<String> = st.query_map(rusqlite::params_from_iter(vec!["x"; n]), |r| r.get(3)).unwrap().map(Result::unwrap).collect();
+            assert!(steps.iter().any(|s| s.contains("idx_actions_")), "{steps:?}");
+        }
+        assert_eq!(rebuild_with(&dbh, locs).unwrap(), 20_000);
+    }
+
+    /// Sorted into Unprocessed by the app: asked again under the new path.
+    #[test]
+    fn what_was_planned_for_a_sorted_folder_is_planned_anew() {
+        let dbh = Db::open(&std::env::temp_dir().join(format!("vault-backup-sorted-{}", uuid::Uuid::new_v4()))).unwrap();
+        let c = dbh.conn().unwrap();
+        let locs = vec![loc("d", "device", 0, true), loc("v", "vault", 1 << 40, true)];
+        for l in &locs {
+            db::insert_location(&c, l).unwrap();
+        }
+        let files = ["Trip/a.jpg", "Trip 2/b.jpg", "Pictures/c.jpg", "loose.txt"];
+        for f in files {
+            db::upsert_file(&c, "d", f, 5, 1_600_000_000, None, "s").unwrap();
+        }
+        rebuild_with(&dbh, locs.clone()).unwrap();
+        c.execute("UPDATE actions SET status = 'approved'", []).unwrap();
+        for name in ["trip", "loose.txt"] {
+            assert_eq!(db::forget_moved(&c, "d", name).unwrap(), 1, "{name}");
+        }
+        for (from, to) in [("Trip/a.jpg", "Unprocessed/Trip/a.jpg"), ("loose.txt", "Unprocessed/loose.txt")] {
+            c.execute("UPDATE files SET rel_path = ?2 WHERE rel_path = ?1", params![from, to]).unwrap();
+        }
+        rebuild_with(&dbh, locs).unwrap();
+        let mut st = c.prepare("SELECT target_rel || ' ' || status FROM actions ORDER BY 1").unwrap();
+        let now: Vec<String> = st.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+        assert_eq!(now, ["Pictures/c.jpg approved", "Trip 2/b.jpg approved", "Unprocessed/Trip/a.jpg pending", "Unprocessed/loose.txt pending"]);
+    }
 
     fn loc(id: &str, kind: &str, free: i64, online: bool) -> Location {
         Location {

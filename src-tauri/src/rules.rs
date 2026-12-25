@@ -103,8 +103,13 @@ pub fn device_report(conn: &Connection, locs: &[Location], device_id: &str) -> R
     device.twins = db::count_twins(conn, device_id)?;
     let covering = routines::list_raw(conn)?;
     let mut folders = Vec::new();
-    let mut waiting_files = 0;
-    let mut waiting_bytes = 0;
+    // The whole drive, also what is not in a standard folder (yet).
+    let (waiting_files, waiting_bytes): (i64, i64) = conn.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(f.size), 0) FROM files f WHERE f.location_id = ?1 AND NOT EXISTS (
+            SELECT 1 FROM files v JOIN locations lv ON lv.id = v.location_id WHERE lv.kind = 'vault' AND v.rel_path = f.rel_path AND v.size = f.size)",
+        params![device_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
     for folder in device_folders(conn, device_id)? {
         let prefix = like_prefix(&folder);
         let (files, bytes): (i64, i64) = conn.query_row(
@@ -128,8 +133,6 @@ pub fn device_report(conn: &Connection, locs: &[Location], device_id: &str) -> R
         };
         let vault = r.and_then(|r| r.action.target_location_id.clone());
         let v = vault.as_deref().and_then(|id| locs.iter().find(|l| l.id == id));
-        waiting_files += wf;
-        waiting_bytes += wb;
         folders.push(DeviceFolder {
             folder,
             files,
@@ -257,7 +260,7 @@ mod tests {
         assert!(routines::Router::load(&c).unwrap().skips(&c, &facts("Music/s.mp3")), "a dismissed suggestion is a skip");
         let report = device_report(&c, &locs, "ph").unwrap();
         assert_eq!(report.folders.len(), 3);
-        assert_eq!(report.waiting_files, 2, "a.jpg and d.pdf");
+        assert_eq!(report.waiting_files, 3, "a.jpg, d.pdf and the loose one");
         assert_eq!(report.new_rules, 1, "only Documents is still suggested");
         let st = |f: &str| report.folders.iter().find(|x| x.folder == f).unwrap().rule_status.clone();
         assert_eq!((st("Pictures"), st("Music"), st("Documents")), ("active".into(), "dismissed".into(), "proposed".into()));

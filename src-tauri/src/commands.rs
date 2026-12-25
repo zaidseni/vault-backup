@@ -577,7 +577,7 @@ pub fn check_layout(app: AppHandle, state: State<AppState>, location_id: String)
         return Err(format!("'{}' is offline.", loc.name));
     }
     ops::may_change(&app, &Path::new(&loc.root_path).join(locations::MARKER))?;
-    roles::layout_for(&loc.kind, Path::new(&loc.root_path)).map_err(err)
+    ops::lay_out(&app, &loc).map_err(err)
 }
 
 #[tauri::command(async)]

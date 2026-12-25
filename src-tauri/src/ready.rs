@@ -331,6 +331,11 @@ pub fn start(app: &AppHandle, target: Location) -> Result<String, String> {
     Ok(key)
 }
 
+/// Is work the owner started still waiting for its scan?
+pub fn queued() -> bool {
+    queue(|q| !q.is_empty())
+}
+
 /// Start what waited for a scan. Called on every pass of the drive watcher.
 pub fn run_queue(app: &AppHandle, locs: &[Location]) {
     let free = queue(|q| {
@@ -354,6 +359,17 @@ pub fn scan_stopped(id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The computer is not turned off between the scan and what waits for it.
+    #[test]
+    fn started_work_is_queued_until_its_scan_ends_or_is_stopped() {
+        assert!(!queued());
+        queue(|q| q.push(Queued { target: "v".into(), drives: vec!["p".into(), "v".into()] }));
+        scan_stopped("other");
+        assert!(queued());
+        scan_stopped("p");
+        assert!(!queued());
+    }
 
     #[test]
     fn one_notice_once_every_drive_that_came_is_listed() {

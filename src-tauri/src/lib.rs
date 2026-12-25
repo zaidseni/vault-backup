@@ -7,6 +7,7 @@ mod drives;
 mod eject;
 mod engine;
 mod files;
+mod finish;
 mod fresh;
 mod health;
 mod keep;
@@ -124,6 +125,10 @@ pub fn run() {
             commands::cancel_op,
             commands::pause_op,
             commands::op_states,
+            commands::finish_state,
+            commands::set_finish,
+            commands::finish_now,
+            commands::take_finish_report,
             commands::answer_conflict,
             commands::pending_questions,
             commands::retry_elevated,

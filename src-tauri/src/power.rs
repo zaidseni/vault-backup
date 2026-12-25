@@ -66,8 +66,13 @@ pub fn holding() -> bool {
 }
 
 /// Called whenever the set of running operations changes: hold while any
-/// runs and the setting allows it, release otherwise.
+/// runs and the setting allows it, release otherwise. A computer that is to
+/// be turned off at the end is always held until then.
 pub fn sync(app: &tauri::AppHandle, any_running: bool) {
+    if crate::finish::holding() {
+        hold(true);
+        return;
+    }
     if !any_running {
         hold(false);
         return;

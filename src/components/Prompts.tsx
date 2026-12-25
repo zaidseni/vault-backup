@@ -1,11 +1,12 @@
 import { TWINS_WHY } from "./ui";
 import { useState } from "react";
 import { confirm } from "@tauri-apps/plugin-dialog";
-import { api, errorText, type ConflictAnswer, type ConflictQuestion, type DeniedFiles, type DeviceReport, type DiskInfo, type EjectBlocker, type Location, type LocationKind, type ReadyReport, type Recommendation } from "../api";
+import { api, errorText, type ConflictAnswer, type ConflictQuestion, type DeniedFiles, type DeviceReport, type DiskInfo, type EjectBlocker, type FinishReport, type Location, type LocationKind, type ReadyReport, type Recommendation } from "../api";
 import { formatMtime } from "../format";
 import { describeTarget } from "./Recommendation";
 import { formatBytes, formatCount } from "../format";
 import { locationById, type Store } from "../store";
+import { FinishSummary } from "./Finish";
 
 export type Prompt =
   | { id: number; kind: "unknown-drive"; mount: string; disk: DiskInfo | null }
@@ -16,6 +17,7 @@ export type Prompt =
   | { id: number; kind: "notice"; title: string; text: string; tone: "info" | "warn" }
   | { id: number; kind: "catalog-corrupt"; text: string }
   | { id: number; kind: "backup-day"; rec: Recommendation }
+  | { id: number; kind: "finish-report"; r: FinishReport }
   | { id: number; kind: "conflict"; q: ConflictQuestion }
   | { id: number; kind: "denied"; d: DeniedFiles }
   | { id: number; kind: "disconnect"; locationId: string; name: string; refresh: boolean; drives: string[]; ask: boolean };
@@ -42,6 +44,7 @@ export default function Prompts({ prompts, dismiss, store }: { prompts: Prompt[]
         {current.kind === "conflict" && <ConflictPrompt p={current} dismiss={dismiss} store={store} />}
         {current.kind === "denied" && <DeniedPrompt p={current} dismiss={dismiss} store={store} />}
         {current.kind === "disconnect" && <DisconnectPrompt key={current.id} p={current} dismiss={dismiss} store={store} />}
+        {current.kind === "finish-report" && <FinishSummary r={current.r} close={() => dismiss(current.id)} store={store} />}
         {current.kind === "backup-day" && (
           <>
             <h3>Backup day</h3>

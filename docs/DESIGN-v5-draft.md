@@ -700,3 +700,26 @@ same-path copies only.
   what a routine erases; those are approved on their own row.
 - Unchanged: nothing is written before Copy, an erase compares both files in
   full first, and erased files go to the drive's trash.
+
+## When everything is done (M22)
+
+For work left running overnight: Stay on, Sleep, Hibernate or Shut down,
+chosen at the foot of the sidebar or under Running now (`finish.rs`).
+
+- It holds for one time and is not saved. Chosen while nothing runs, it waits
+  for the next scan or backup. The app's own rescans of a changed folder do
+  not count as that work.
+- One job ending is not the end: routines and the copies they release follow
+  it. The computer must be quiet for a minute, then a countdown of a minute
+  is shown over every window. Work that starts puts it back to waiting; so
+  does waking from sleep.
+- "Do it now" on a drive that is still to be scanned is work under way: the
+  computer stays on until the changes that wait for that scan are done.
+  Approved changes nobody started do not hold it on; they are kept.
+- Nothing is interrupted. A paused operation or an unanswered question keeps
+  the computer on. Stopping the last operation by hand waits for new work.
+- Windows is kept awake until the end, whatever the keep-awake setting says.
+- Shut down is a full one, so the drives are let go of. It does not close
+  programs with unsaved work unless told to. Where a locked screen makes
+  Windows refuse, the computer hibernates instead.
+- What ran, and what failed, is shown the next time the app is open.

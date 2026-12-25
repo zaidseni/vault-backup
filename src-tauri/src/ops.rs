@@ -37,6 +37,7 @@ pub fn register_with(app: &AppHandle, key: &str, paths: Vec<String>) -> Result<O
     }
     ops.insert(key.to_string(), flags.clone());
     drop(ops);
+    crate::finish::worked();
     crate::power::sync(app, true);
     Ok(flags)
 }
@@ -115,8 +116,16 @@ pub fn active(app: &AppHandle) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Is anything running that was not told to stop? Ejects are left out.
+pub fn working(app: &AppHandle) -> bool {
+    app.try_state::<AppState>()
+        .and_then(|s| s.ops.lock().ok().map(|o| o.iter().any(|(k, f)| !k.starts_with("disconnect:") && !f.cancel.load(Ordering::Relaxed))))
+        .unwrap_or(false)
+}
+
 /// Recompute the plan from the catalog and tell the window.
 pub fn rebuild_plan(app: &AppHandle) -> Option<PlanSummary> {
+    let _busy = crate::finish::Busy::hold();
     let state = app.try_state::<AppState>()?;
     if let Err(e) = plan::rebuild(&state.db) {
         eprintln!("plan rebuild failed: {e}");

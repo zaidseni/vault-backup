@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { applyAppearance, applySavedAppearance } from "./theme";
-import { api, errorText, type DriveEvent, type DriveHealth, type EjectProgress, type Job, type JobProgress, type Location, type OpState, type PlanSummary, type ScanProgress } from "./api";
+import { api, errorText, type DriveEvent, type DriveHealth, type EjectProgress, type FinishAction, type FinishState, type Job, type JobProgress, type Location, type OpState, type PlanSummary, type ScanProgress } from "./api";
 import { askDisconnect, type Page, type Store, type Toast } from "./store";
 import Prompts, { type Prompt, type PromptInput } from "./components/Prompts";
+import { FinishButton, FinishCountdown } from "./components/Finish";
 import Dashboard from "./pages/Dashboard";
 import Locations from "./pages/Locations";
 import Pending from "./pages/Pending";
@@ -164,6 +165,22 @@ export default function App() {
     });
   }, []);
   const dismiss = useCallback((id: number) => setPrompts((q) => q.filter((p) => p.id !== id)), []);
+
+  const [finish, setFinishState] = useState<FinishState | null>(null);
+  const setFinish = useCallback(async (action: FinishAction, force: boolean) => {
+    try {
+      const s = await api.setFinish(action, force);
+      setFinishState(s);
+    } catch (e) {
+      toast(errorText(e), "error");
+    }
+  }, [toast]);
+  const finishNow = useCallback(() => api.finishNow().catch((e) => toast(errorText(e), "error")), [toast]);
+  const showFinishReport = useCallback(() => api.takeFinishReport().then((r) => { if (r) pushPrompt({ kind: "finish-report", r }); }).catch(() => {}), [pushPrompt]);
+  useEffect(() => {
+    void api.finishState().then(setFinishState).catch(() => {});
+    void showFinishReport();
+  }, [showFinishReport]);
 
   const refreshPlan = useCallback(async () => {
     try {
@@ -335,6 +352,8 @@ export default function App() {
         if (l) void askDisconnect({ prompt: pushPrompt, toast, clearEject }, l);
       }).catch((e) => toast(errorText(e), "error"));
     }).then(keep);
+    void api.onFinishState(setFinishState).then(keep);
+    void api.onFinishReport(() => void showFinishReport()).then(keep);
     void api.onPlanUpdated(setPlan).then(keep);
     void api.onWorkReady((report) => {
       pushPrompt({ kind: "work-ready", report });
@@ -376,9 +395,9 @@ export default function App() {
       if ((PAGES as string[]).includes(p)) setPage(p as Page);
     }).then(keep);
     return () => { disposed = true; unlisteners.forEach((u) => u()); };
-  }, [refresh, toast, pushPrompt, clearEject]);
+  }, [refresh, toast, pushPrompt, clearEject, showFinishReport]);
 
-  const store: Store = { locations, ejects, clearEject, jobs, scans, runs, applies, fileOps, fileErrors, dismissFileOp, opStates, setPaused, plan, focusVault, setFocusVault, focusDrive, setFocusDrive, focusPath, setFocusPath, focusRoutine, setFocusRoutine, health, checkHealth, loading, refresh, refreshPlan, toast, prompt: pushPrompt, go: setPage };
+  const store: Store = { locations, ejects, clearEject, jobs, scans, runs, applies, fileOps, fileErrors, dismissFileOp, opStates, setPaused, finish, setFinish, finishNow, plan, focusVault, setFocusVault, focusDrive, setFocusDrive, focusPath, setFocusPath, focusRoutine, setFocusRoutine, health, checkHealth, loading, refresh, refreshPlan, toast, prompt: pushPrompt, go: setPage };
   const busy =
     Object.values(scans).filter((s) => !s.done).length +
     Object.values(runs).filter((r) => !r.done).length +
@@ -411,6 +430,7 @@ export default function App() {
             : update.phase === "available" ? <button className="link-btn" title="Open Settings to install it" onClick={() => setPage("settings")}>Update {update.version} is ready</button>
             : <span className="muted">Watching for drives</span>}
         </div>
+        <FinishButton store={store} compact={collapsed} />
       </aside>
       <main className="content">
         {sectionOf(page).tabs && (
@@ -429,6 +449,7 @@ export default function App() {
         {page === "settings" && <Settings store={store} />}
       </main>
       <Prompts prompts={prompts} dismiss={dismiss} store={store} />
+      <FinishCountdown store={store} />
       <div className="toasts">
         {toasts.map((t) => (
           <div key={t.id} className={`toast toast-${t.kind}`} onClick={() => setToasts((x) => x.filter((y) => y.id !== t.id))}>

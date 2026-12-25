@@ -12,24 +12,27 @@ export type MenuItem =
   | "-";
 
 export function useContextMenu() {
-  const [state, setState] = useState<{ x: number; y: number; items: MenuItem[] } | null>(null);
-  const open = (e: ReactMouseEvent, items: MenuItem[]) => {
+  const [state, setState] = useState<{ x: number; y: number; items: MenuItem[]; under?: DOMRect } | null>(null);
+  /** At the pointer, or under a button (above it when there is no room). */
+  const open = (e: ReactMouseEvent, items: MenuItem[], under?: DOMRect) => {
     e.preventDefault();
     e.stopPropagation();
-    setState({ x: e.clientX, y: e.clientY, items });
+    setState({ x: e.clientX, y: e.clientY, items, under });
   };
-  const menu = state ? <ContextMenu x={state.x} y={state.y} items={state.items} close={() => setState(null)} /> : null;
+  const menu = state ? <ContextMenu x={state.x} y={state.y} items={state.items} under={state.under} close={() => setState(null)} /> : null;
   return { open, menu };
 }
 
-function ContextMenu({ x, y, items, close }: { x: number; y: number; items: MenuItem[]; close: () => void }) {
+function ContextMenu({ x, y, items, under, close }: { x: number; y: number; items: MenuItem[]; under?: DOMRect; close: () => void }) {
   const ref = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState({ x, y });
   useLayoutEffect(() => {
     const r = ref.current?.getBoundingClientRect();
     if (!r) return;
-    setPos({ x: Math.max(4, Math.min(x, window.innerWidth - r.width - 4)), y: Math.max(4, Math.min(y, window.innerHeight - r.height - 4)) });
-  }, [x, y]);
+    const left = under ? under.left : x;
+    const top = !under ? y : under.bottom + 4 + r.height <= window.innerHeight - 4 ? under.bottom + 4 : under.top - 4 - r.height;
+    setPos({ x: Math.max(4, Math.min(left, window.innerWidth - r.width - 4)), y: Math.max(4, Math.min(top, window.innerHeight - r.height - 4)) });
+  }, [x, y, under]);
   useEffect(() => {
     const down = (e: MouseEvent) => { if (!ref.current?.contains(e.target as Node)) close(); };
     const key = (e: KeyboardEvent) => { if (e.key === "Escape") { e.stopPropagation(); close(); } };

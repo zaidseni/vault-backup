@@ -1,4 +1,4 @@
-import { api, errorText, type DriveHealth, type EjectProgress, type Job, type JobProgress, type Location, type OpState, type PlanSummary, type ScanProgress } from "./api";
+import { api, errorText, type DriveHealth, type EjectProgress, type FinishAction, type FinishState, type Job, type JobProgress, type Location, type OpState, type PlanSummary, type ScanProgress } from "./api";
 import type { PromptInput } from "./components/Prompts";
 
 export type Page = "dashboard" | "locations" | "pending" | "routines" | "library" | "sessions" | "changes" | "settings" | "activity";
@@ -31,6 +31,11 @@ export interface Store {
   ejects: Record<string, EjectProgress>;
   /** Forget the last eject of a drive, before a new one starts. */
   clearEject: (id: string) => void;
+  /** What the computer does when everything is done. */
+  finish: FinishState | null;
+  setFinish: (action: FinishAction, force: boolean) => Promise<void>;
+  /** Skip the rest of the countdown. */
+  finishNow: () => Promise<void>;
   plan: PlanSummary | null;
   /** Vault the Pending page should open on. */
   focusVault: string | null;

@@ -274,6 +274,32 @@ export interface OpState {
   waiting: boolean;
 }
 
+export type FinishAction = "none" | "sleep" | "hibernate" | "shutdown";
+
+export interface FinishLine {
+  key: string;
+  text: string;
+  bad: boolean;
+}
+
+/** What the computer does when everything is done; holds for one time. */
+export interface FinishState {
+  action: FinishAction;
+  /** Shut down even when another program has unsaved work. */
+  force: boolean;
+  phase: "off" | "idle" | "working" | "settling" | "countdown";
+  seconds: number;
+  options: FinishAction[];
+  lines: FinishLine[];
+}
+
+export interface FinishReport {
+  action: FinishAction;
+  at: string;
+  lines: FinishLine[];
+  error: string | null;
+}
+
 export type ActionKind = "copy" | "move" | "replace" | "delete" | "release" | "conflict";
 /** `scheduled`: from a routine that acts without asking, waiting for its trigger. `void`: approved once, no longer valid. */
 export type ActionStatus = "pending" | "scheduled" | "approved" | "rejected" | "done" | "failed" | "void";
@@ -1057,6 +1083,11 @@ export const api = {
   cancelOp: (opId: string) => invoke<void>("cancel_op", { opId }),
   activeOps: () => invoke<string[]>("active_ops"),
   opStates: () => invoke<OpState[]>("op_states"),
+  finishState: () => invoke<FinishState>("finish_state"),
+  setFinish: (action: FinishAction, force: boolean) => invoke<FinishState>("set_finish", { action, force }),
+  finishNow: () => invoke<void>("finish_now"),
+  /** What ran before the computer turned itself off; answered once. */
+  takeFinishReport: () => invoke<FinishReport | null>("take_finish_report"),
   pauseOp: (opId: string, paused: boolean) => invoke<void>("pause_op", { opId, paused }),
   answerConflict: (id: string, answer: ConflictAnswer) => invoke<void>("answer_conflict", { id, answer }),
   pendingQuestions: () => invoke<ConflictQuestion[]>("pending_questions"),
@@ -1201,6 +1232,10 @@ export const api = {
   /** Eject chosen from the tray menu; carries the location's id. */
   onEjectRequest: (cb: (locationId: string) => void): Promise<UnlistenFn> =>
     listen<string>("eject-request", (e) => cb(e.payload)),
+  onFinishState: (cb: (s: FinishState) => void): Promise<UnlistenFn> =>
+    listen<FinishState>("finish-state", (e) => cb(e.payload)),
+  onFinishReport: (cb: () => void): Promise<UnlistenFn> =>
+    listen<null>("finish-report", () => cb()),
   onNavigate: (cb: (page: string) => void): Promise<UnlistenFn> =>
     listen<string>("navigate", (e) => cb(e.payload)),
   onPlanUpdated: (cb: (p: PlanSummary) => void): Promise<UnlistenFn> =>

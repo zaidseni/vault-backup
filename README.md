@@ -135,6 +135,7 @@ src-tauri/src/
   planned.rs        Copies and moves planned while drives are away
   approvals.rs      What an approval was given for, checked after every scan
   ready.rs          What can be done now, and the notice about it
+  finish.rs         When everything is done: sleep, hibernate or shut down
   fresh.rs          Which drives were scanned since they were connected
   twins.rs          Files whose names differ only in capitals: listed, never touched
   library.rs        Library browsing, space and duplicate folders

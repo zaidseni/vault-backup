@@ -273,6 +273,7 @@ pub fn rename_path(path: String, new_name: String) -> CmdResult<String> {
 /// Drives), else of its drive.
 #[tauri::command]
 pub async fn delete_to_trash(state: State<'_, AppState>, paths: Vec<String>) -> CmdResult<TrashReport> {
+    let _busy = crate::finish::Busy::hold();
     let db = state.db.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let roots = db.conn().map(|c| crate::files::registered_roots(&c)).unwrap_or_default();
@@ -304,6 +305,7 @@ pub fn start_transfer(app: AppHandle, state: State<AppState>, sources: Vec<Strin
 /// Plan a copy or move for when the drives are here.
 #[tauri::command]
 pub async fn plan_transfer(app: AppHandle, state: State<'_, AppState>, sources: Vec<String>, dest_dir: String, is_move: bool) -> CmdResult<PlannedReport> {
+    let _busy = crate::finish::Busy::hold();
     let db = state.db.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let conn = db.conn().map_err(err)?;
@@ -338,6 +340,8 @@ pub fn reveal_in(app: AppHandle, state: State<AppState>, location_id: String, re
 /// locations are rescanned afterwards so the catalog follows.
 #[tauri::command]
 pub async fn retry_elevated(app: AppHandle, items: Vec<CopyItem>, is_move: bool, verify: bool, trash_root: String) -> CmdResult<crate::worker::WorkerResult> {
+    let _busy = crate::finish::Busy::hold();
+    crate::finish::worked();
     let touched: Vec<String> = items.iter().map(|i| i.dst.clone()).collect();
     let job = crate::worker::WorkerJob::Copy { items, is_move, verify, trash_root };
     let r = tauri::async_runtime::spawn_blocking(move || crate::worker::run_elevated(&job)).await.map_err(err)?.map_err(err)?;
@@ -364,6 +368,7 @@ pub fn drive_info(app: AppHandle, state: State<AppState>, drive: String) -> CmdR
 /// Run a drive tool as administrator after the guards; `typed` confirms a format.
 #[tauri::command]
 pub async fn drive_tool(app: AppHandle, state: State<'_, AppState>, op: crate::drives::DriveOp, typed: Option<String>) -> CmdResult<String> {
+    let _busy = crate::finish::Busy::hold();
     if let Some(b) = drive_busy(&app, op.letter()) {
         return Err(b);
     }
@@ -398,6 +403,7 @@ pub async fn list_trash(state: State<'_, AppState>, location_id: String) -> CmdR
 /// knows the files again.
 #[tauri::command]
 pub async fn restore_trash(app: AppHandle, state: State<'_, AppState>, location_id: String, base: String, stamp: String) -> CmdResult<TrashReport> {
+    let _busy = crate::finish::Busy::hold();
     let db = state.db.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let conn = db.conn().map_err(err)?;
@@ -419,6 +425,7 @@ pub async fn restore_trash(app: AppHandle, state: State<'_, AppState>, location_
 /// Delete one batch (or, with no stamp, every batch) for good.
 #[tauri::command]
 pub async fn purge_trash(state: State<'_, AppState>, location_id: String, base: Option<String>, stamp: Option<String>) -> CmdResult<TrashReport> {
+    let _busy = crate::finish::Busy::hold();
     let db = state.db.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let conn = db.conn().map_err(err)?;
@@ -491,7 +498,37 @@ pub fn end_blocker(pid: u32) -> CmdResult<String> {
 #[tauri::command]
 pub fn cancel_op(app: AppHandle, op_id: String) -> CmdResult<()> {
     ops::cancel(&app, &op_id);
+    crate::finish::stopped(&app);
     Ok(())
+}
+
+/// What the computer does when everything is done.
+#[tauri::command]
+pub fn finish_state(app: AppHandle) -> CmdResult<FinishState> {
+    Ok(crate::finish::state(&app))
+}
+
+/// `action`: "sleep", "hibernate", "shutdown", or "none" to stay on.
+#[tauri::command]
+pub fn set_finish(app: AppHandle, action: String, force: bool) -> CmdResult<FinishState> {
+    let act = match action.as_str() {
+        "none" => None,
+        a => Some(crate::finish::Act::parse(a).ok_or_else(|| format!("Unknown action: {a}"))?),
+    };
+    crate::finish::choose(&app, act, force).map_err(err)
+}
+
+/// Do not wait for the rest of the countdown.
+#[tauri::command]
+pub fn finish_now() -> CmdResult<()> {
+    crate::finish::now();
+    Ok(())
+}
+
+#[tauri::command]
+pub fn take_finish_report(state: State<AppState>) -> CmdResult<Option<FinishReport>> {
+    let conn = state.db.conn().map_err(err)?;
+    crate::finish::take_report(&conn).map_err(err)
 }
 
 #[tauri::command]
@@ -614,6 +651,7 @@ pub async fn catalog_info(app: AppHandle, state: State<'_, AppState>) -> CmdResu
 /// on a drive; only the app's own records and temp files.
 #[tauri::command]
 pub async fn maintain(app: AppHandle, state: State<'_, AppState>, kind: String) -> CmdResult<String> {
+    let _busy = crate::finish::Busy::hold();
     let db = state.db.clone();
     let busy = !ops::active(&app).is_empty();
     let app2 = app.clone();
@@ -680,6 +718,7 @@ pub async fn maintain(app: AppHandle, state: State<'_, AppState>, kind: String) 
 /// only in the catalog.
 #[tauri::command]
 pub async fn backup_catalog(state: State<'_, AppState>, dest_dir: String) -> CmdResult<String> {
+    let _busy = crate::finish::Busy::hold();
     let db = state.db.clone();
     tauri::async_runtime::spawn_blocking(move || -> CmdResult<String> {
         let dir = std::path::PathBuf::from(dest_dir.trim());
@@ -1042,6 +1081,7 @@ pub async fn dedup_pairs(state: State<'_, AppState>, opts: DedupOptions, limit: 
 /// Pending page, never a direct delete.
 #[tauri::command]
 pub async fn dedup_erase(app: AppHandle, state: State<'_, AppState>, opts: DedupOptions, key: String) -> CmdResult<usize> {
+    let _busy = crate::finish::Busy::hold();
     let db = state.db.clone();
     let n = tauri::async_runtime::spawn_blocking(move || {
         let conn = db.conn().map_err(err)?;
@@ -1074,6 +1114,7 @@ pub async fn version_pairs(state: State<'_, AppState>, opts: DedupOptions) -> Cm
 
 #[tauri::command]
 pub async fn decide_versions(app: AppHandle, state: State<'_, AppState>, opts: DedupOptions, key: String, keep: String) -> CmdResult<usize> {
+    let _busy = crate::finish::Busy::hold();
     let db = state.db.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let conn = db.conn().map_err(err)?;
@@ -1228,6 +1269,7 @@ pub async fn list_changes(state: State<'_, AppState>, location_id: Option<String
 /// Undo one change on a connected drive.
 #[tauri::command]
 pub async fn undo_change(app: AppHandle, state: State<'_, AppState>, change_id: i64) -> CmdResult<String> {
+    let _busy = crate::finish::Busy::hold();
     let db = state.db.clone();
     tauri::async_runtime::spawn_blocking(move || -> CmdResult<String> {
         let conn = db.conn().map_err(err)?;
@@ -1261,6 +1303,7 @@ pub fn undo_session_plan(state: State<AppState>, session_id: i64) -> CmdResult<U
 /// Undo every change of a session that still can be, newest first.
 #[tauri::command]
 pub async fn undo_session(app: AppHandle, state: State<'_, AppState>, session_id: i64) -> CmdResult<UndoReport> {
+    let _busy = crate::finish::Busy::hold();
     let db = state.db.clone();
     tauri::async_runtime::spawn_blocking(move || -> CmdResult<UndoReport> {
         let conn = db.conn().map_err(err)?;

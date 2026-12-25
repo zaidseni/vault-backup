@@ -287,6 +287,7 @@ pub fn start_transfer(app: &AppHandle, t: Transfer) -> Result<String, String> {
                 "failed".into()
             }
         };
+        crate::finish::copy_ended(&app2, "files", &prog);
         let _ = app2.emit("files-progress", &prog);
         if !errors.is_empty() {
             let _ = app2.emit("files-errors", &FilesErrors { op_id: key2.clone(), errors: errors.clone() });

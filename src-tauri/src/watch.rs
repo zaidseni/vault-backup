@@ -315,7 +315,7 @@ fn run(app: AppHandle) -> Result<()> {
             }
             dirty.remove(&id);
             if let Some(l) = locs.iter().find(|l| l.id == id) {
-                let _ = ops::start_scan(&app, l.clone(), false);
+                let _ = crate::finish::as_upkeep(|| ops::start_scan(&app, l.clone(), false));
             }
         }
 

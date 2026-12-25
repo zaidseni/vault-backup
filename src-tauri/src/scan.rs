@@ -35,12 +35,15 @@ pub trait Sink: Sync {
 
 impl Sink for AppHandle {
     fn scan(&self, p: &ScanProgress) {
+        crate::finish::scan_ended(self, p);
         let _ = self.emit("scan-progress", p);
     }
     fn job(&self, p: &JobProgress) {
+        crate::finish::copy_ended(self, "job", p);
         let _ = self.emit("job-progress", p);
     }
     fn apply(&self, p: &JobProgress) {
+        crate::finish::copy_ended(self, "apply", p);
         let _ = self.emit("apply-progress", p);
     }
     fn denied(&self, d: &DeniedFiles) {

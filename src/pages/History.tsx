@@ -3,6 +3,7 @@ import { confirm } from "@tauri-apps/plugin-dialog";
 import { api, errorText, type Change, type JobProgress, type ScanProgress, type Session } from "../api";
 import { actionLabel, formatBytes, formatCount, formatDate, scanPhaseText, scanReads } from "../format";
 import { locationById, type Page, type Store } from "../store";
+import { FinishButton } from "../components/Finish";
 import { Empty, Help, PageHead, Progress } from "../components/ui";
 import { sortBy, Th, useContextMenu, useSort, type MenuItem } from "../components/desk";
 
@@ -79,7 +80,7 @@ function RunningNow({ store }: { store: Store }) {
   };
   return (
     <section>
-      <div className="section-head"><h2>Running now</h2></div>
+      <div className="section-head row-between"><h2>Running now</h2><FinishButton store={store} /></div>
       {rows.length === 0 ? (
         <div className="small muted">Nothing is running.</div>
       ) : (

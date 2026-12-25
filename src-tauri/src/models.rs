@@ -331,6 +331,39 @@ pub struct OpState {
     pub waiting: bool,
 }
 
+/// What the computer does when everything is done (`finish.rs`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct FinishState {
+    /// "none" | "sleep" | "hibernate" | "shutdown"
+    pub action: String,
+    /// Shut down even when another program has unsaved work.
+    pub force: bool,
+    /// "off" | "idle" (nothing has run yet) | "working" | "settling" | "countdown"
+    pub phase: String,
+    /// Seconds left of the countdown.
+    pub seconds: u64,
+    /// The actions this computer can do.
+    pub options: Vec<String>,
+    /// What has finished since the choice was made.
+    pub lines: Vec<FinishLine>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct FinishLine {
+    pub key: String,
+    pub text: String,
+    pub bad: bool,
+}
+
+/// What ran before the computer turned itself off, shown the next time.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FinishReport {
+    pub action: String,
+    pub at: String,
+    pub lines: Vec<FinishLine>,
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Run {
     pub id: i64,

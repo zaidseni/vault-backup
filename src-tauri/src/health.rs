@@ -196,6 +196,34 @@ pub fn volume_serial(root: &str) -> Option<String> {
     Some(format!("{:04X}-{:04X}", serial >> 16, serial & 0xFFFF))
 }
 
+/// Windows' own name for the partition behind a letter. Formatting changes the
+/// serial number and leaves this.
+#[cfg(windows)]
+pub fn volume_name(root: &str) -> Option<String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetVolumeNameForVolumeMountPointW;
+    let root = format!("{}\\", root.trim_end_matches(['\\', '/']));
+    let root_w: Vec<u16> = std::ffi::OsStr::new(&root).encode_wide().chain(std::iter::once(0)).collect();
+    let mut name = [0u16; 64];
+    // SAFETY: the path is NUL-terminated and the buffer is as long as said.
+    if unsafe { GetVolumeNameForVolumeMountPointW(root_w.as_ptr(), name.as_mut_ptr(), name.len() as u32) } == 0 {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&name[..name.iter().position(|&c| c == 0).unwrap_or(name.len())]))
+}
+
+#[cfg(not(windows))]
+pub fn volume_name(_root: &str) -> Option<String> {
+    None
+}
+
+/// Is there a drive with nothing on it that Windows knows? Not so for one that
+/// is locked, damaged or away.
+pub fn has_no_file_system(root: &str) -> bool {
+    const ERROR_UNRECOGNIZED_VOLUME: i32 = 1005;
+    std::fs::read_dir(root).is_err_and(|e| e.raw_os_error() == Some(ERROR_UNRECOGNIZED_VOLUME))
+}
+
 #[cfg(not(windows))]
 pub fn volume_serial(_root: &str) -> Option<String> {
     None

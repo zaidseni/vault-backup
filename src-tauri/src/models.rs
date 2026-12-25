@@ -1199,6 +1199,8 @@ pub struct Reformat {
     pub serial: String,
     pub new_serial: Option<String>,
     pub hardware_id: Option<String>,
+    /// Windows' name for the partition, which a format does not change.
+    pub volume: String,
     pub total_bytes: i64,
     /// The drive the files wait on.
     pub holder_id: Option<String>,
@@ -1210,7 +1212,8 @@ pub struct Reformat {
     pub keep: bool,
     /// "saving" (files go to the other drive) | "short" (files are only here
     /// and have nowhere to go yet) | "ready" (waits for the name to be typed)
-    /// | "formatting" | "back" (files return) | "done".
+    /// | "formatting" | "back" (files return) | "done" | "left" (over, but the
+    /// drive with the copies was away).
     pub state: String,
     pub files: i64,
     pub bytes: i64,

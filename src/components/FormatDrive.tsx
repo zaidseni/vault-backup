@@ -125,8 +125,14 @@ function Job({ store, l, j }: { store: Store; l: Location; j: Reformat }) {
   const goOn = (name?: string, to?: string) => act(() => api.resumeReformat(j.id, to, name));
   const wiped = j.state === "back" || j.state === "formatting";
   const callOff = async () => {
-    const text = wiped ? `Leave the files on ${other}? They stay there in a folder called "From ${j.name}".` : `Call off the format of ${j.name}? Nothing on it changes.${j.holder_id ? ` The copies on ${other} go to its trash.` : ""}`;
-    if (await confirm(text, { title: "Format", kind: "warning", okLabel: wiped ? "Leave them there" : "Call it off", cancelLabel: "Go back" })) await act(() => api.dropReformat(j.id));
+    const lost = !!j.holder_id && !locationById(store, j.holder_id)?.online;
+    const text = lost && !l.online ? `${j.name} and ${other} are both away. Stop looking after this format? When ${other} is connected again, the files on it show up in a folder "From ${j.name}".`
+      : lost && wiped ? `${other} is away, and it has ${j.keep ? `the files of ${j.name}` : "files that were only here"}. End the format without them? If ${other} is connected again they show up on it in a folder "From ${j.name}"; if it never is, they are gone.`
+      : lost ? `Call off the format of ${j.name}? Nothing on it changes. The copies on ${other} go to its trash when it is connected again.`
+      : !wiped && !l.online && j.holder_id ? `${j.name} is not connected. Call off its format? The copies stay on ${other}, in a folder called "From ${j.name}".`
+      : wiped && !j.holder_id ? `End the format of ${j.name}?`
+      : wiped ? `Leave the files on ${other}? They stay there in a folder called "From ${j.name}".` : `Call off the format of ${j.name}? Nothing on it changes.${j.holder_id ? ` The copies on ${other} go to its trash.` : ""}`;
+    if (await confirm(text, { title: "Format", kind: "warning", okLabel: lost && wiped ? "End it" : wiped && j.holder_id ? "Leave them there" : "Call it off", cancelLabel: "Go back" })) await act(() => api.dropReformat(j.id, lost));
   };
 
   const off = <button className="btn btn-sm btn-ghost" disabled={busy} onClick={callOff}>{wiped && j.holder_id ? `Leave them on ${other}` : "Call it off"}</button>;
@@ -166,7 +172,7 @@ function Job({ store, l, j }: { store: Store; l: Location; j: Reformat }) {
     body = (
       <>
         <div>{j.keep ? <><b className="warn">{files(j.left_files)}</b> still to come back from {other}.</> : "Formatted; the record is not updated yet."}</div>
-        <div className="row"><button className="btn btn-sm btn-primary" disabled={busy} onClick={() => goOn()}>{j.keep ? "Bring them back" : "Go on"}</button>{j.holder_id && off}</div>
+        <div className="row"><button className="btn btn-sm btn-primary" disabled={busy} onClick={() => goOn()}>{j.keep ? "Bring them back" : "Go on"}</button>{off}</div>
       </>
     );
   } else {
@@ -176,7 +182,7 @@ function Job({ store, l, j }: { store: Store; l: Location; j: Reformat }) {
     <div className={`callout format-job ${wiped && !running ? "warn" : ""}`}>
       <b>Format as {j.fs}</b>
       {body}
-      {!running && j.note && <div className="small muted">Stopped: {j.note}</div>}
+      {!running && j.note && <div className="small muted">{j.note[0].toUpperCase() + j.note.slice(1)}.</div>}
     </div>
   );
 }

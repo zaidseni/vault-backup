@@ -48,6 +48,9 @@ pub fn alone(app: &AppHandle, id: &str, paths: Vec<String>, cancel: &AtomicBool,
         if ops.iter().any(|(k, f)| k.starts_with("disconnect:") && letters_of(f).iter().any(|l| mine.contains(l))) {
             return Err("The drive is being ejected".to_string());
         }
+        if ops.iter().any(|(k, f)| k.starts_with(WIPE) && letters_of(f).iter().any(|l| mine.contains(l))) {
+            return Err(FORMATTING.to_string());
+        }
         ops.insert(key.clone(), flags);
     }
     let alone = Alone { app: app.clone(), key: key.clone() };
@@ -487,6 +490,11 @@ pub fn on_attached(app: &AppHandle, loc: &Location, connected: Option<std::time:
     // It waits for its files: nothing is tidied, scanned or sorted yet.
     if crate::reformat::files_are_away(root) {
         return None;
+    }
+    if let Some(c) = app.try_state::<AppState>().and_then(|s| s.db.conn().ok()) {
+        for (name, at) in crate::reformat::tidy_held(&c, root) {
+            crate::tray::notify(app, "Files were waiting here", &format!("The files of {name} are in {}.", at.display()));
+        }
     }
     crate::locations::refresh_marker(root, loc);
     // A location registered without a marker that now has one is identified

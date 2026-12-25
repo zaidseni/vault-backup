@@ -1320,7 +1320,7 @@ export const api = {
   listReformats: () => invoke<Reformat[]>("list_reformats"),
   startReformat: (ask: ReformatAsk) => invoke<string>("start_reformat", { ask }),
   resumeReformat: (id: string, holderId?: string, typed?: string) => invoke<string>("resume_reformat", { id, holderId: holderId ?? null, typed: typed ?? null }),
-  dropReformat: (id: string) => invoke<string>("drop_reformat", { id }),
+  dropReformat: (id: string, leave: boolean) => invoke<string>("drop_reformat", { id, leave }),
   restoreTrash: (locationId: string, base: string, stamp: string) =>
     invoke<TrashReport>("restore_trash", { locationId, base, stamp }),
   purgeTrash: (locationId: string, base?: string, stamp?: string) =>

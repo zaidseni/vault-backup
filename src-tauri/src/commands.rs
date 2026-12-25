@@ -359,6 +359,12 @@ pub async fn retry_elevated(app: AppHandle, items: Vec<CopyItem>, is_move: bool,
     let _busy = crate::finish::Busy::hold();
     crate::finish::worked();
     let touched: Vec<String> = items.iter().map(|i| i.dst.clone()).collect();
+    for i in &items {
+        ops::may_change(&app, Path::new(&i.dst))?;
+        if is_move {
+            ops::may_change(&app, Path::new(&i.src))?;
+        }
+    }
     let job = crate::worker::WorkerJob::Copy { items, is_move, verify, trash_root };
     let r = tauri::async_runtime::spawn_blocking(move || crate::worker::run_elevated(&job)).await.map_err(err)?.map_err(err)?;
     if r.copied > 0 {
@@ -470,8 +476,8 @@ pub async fn resume_reformat(app: AppHandle, state: State<'_, AppState>, id: Str
 /// Call it off: before the format the copies go to the trash, after it they
 /// stay as a folder on the drive they are on.
 #[tauri::command(async)]
-pub fn drop_reformat(app: AppHandle, id: String) -> CmdResult<String> {
-    crate::reformat::start(&app, &id, crate::reformat::Go::Off)
+pub fn drop_reformat(app: AppHandle, id: String, leave: bool) -> CmdResult<String> {
+    crate::reformat::start(&app, &id, crate::reformat::Go::Off(leave))
 }
 
 // --------------------------------------------------------------------- trash
@@ -564,12 +570,13 @@ pub async fn remove_location(app: AppHandle, state: State<'_, AppState>, id: Str
 }
 
 #[tauri::command(async)]
-pub fn check_layout(state: State<AppState>, location_id: String) -> CmdResult<LayoutReport> {
+pub fn check_layout(app: AppHandle, state: State<AppState>, location_id: String) -> CmdResult<LayoutReport> {
     let conn = state.db.conn().map_err(err)?;
     let loc = load_location(&conn, &location_id)?;
     if !loc.online {
         return Err(format!("'{}' is offline.", loc.name));
     }
+    ops::may_change(&app, &Path::new(&loc.root_path).join(locations::MARKER))?;
     roles::layout_for(&loc.kind, Path::new(&loc.root_path)).map_err(err)
 }
 

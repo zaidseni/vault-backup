@@ -30,6 +30,8 @@ use walkdir::WalkDir;
 /// No scan, layout check, trash list or erase looks into it.
 pub const HELD: &str = ".vault-backup-held";
 const NOTE: &str = "READ ME.txt";
+/// Beside the files: the name of their drive, and the computer whose job it is.
+const TAG: &str = "drive.txt";
 const EMIT_EVERY: Duration = Duration::from_millis(300);
 /// Left free on the drive that takes the files in.
 const SPARE: i64 = 1 << 30;
@@ -43,6 +45,7 @@ CREATE TABLE IF NOT EXISTS reformats (
     serial TEXT NOT NULL,
     new_serial TEXT,
     hardware_id TEXT,
+    volume TEXT NOT NULL DEFAULT '',
     total_bytes INTEGER NOT NULL DEFAULT 0,
     holder_id TEXT,
     fs TEXT NOT NULL,
@@ -72,13 +75,13 @@ CREATE TABLE IF NOT EXISTS reformat_files (
 );
 ";
 
-const COLS: &str = "id, location_id, name, root, serial, new_serial, hardware_id, total_bytes, holder_id, fs, old_fs, label, quick, keep, state, files, bytes, left_files, left_bytes, note, created_at, updated_at";
+const COLS: &str = "id, location_id, name, root, serial, new_serial, hardware_id, volume, total_bytes, holder_id, fs, old_fs, label, quick, keep, state, files, bytes, left_files, left_bytes, note, created_at, updated_at";
 
 fn row(r: &rusqlite::Row) -> rusqlite::Result<Reformat> {
     Ok(Reformat {
-        id: r.get(0)?, location_id: r.get(1)?, name: r.get(2)?, root: r.get(3)?, serial: r.get(4)?, new_serial: r.get(5)?, hardware_id: r.get(6)?,
-        total_bytes: r.get(7)?, holder_id: r.get(8)?, fs: r.get(9)?, old_fs: r.get(10)?, label: r.get(11)?, quick: r.get(12)?, keep: r.get(13)?, state: r.get(14)?,
-        files: r.get(15)?, bytes: r.get(16)?, left_files: r.get(17)?, left_bytes: r.get(18)?, note: r.get(19)?, created_at: r.get(20)?, updated_at: r.get(21)?,
+        id: r.get(0)?, location_id: r.get(1)?, name: r.get(2)?, root: r.get(3)?, serial: r.get(4)?, new_serial: r.get(5)?, hardware_id: r.get(6)?, volume: r.get(7)?,
+        total_bytes: r.get(8)?, holder_id: r.get(9)?, fs: r.get(10)?, old_fs: r.get(11)?, label: r.get(12)?, quick: r.get(13)?, keep: r.get(14)?, state: r.get(15)?,
+        files: r.get(16)?, bytes: r.get(17)?, left_files: r.get(18)?, left_bytes: r.get(19)?, note: r.get(20)?, created_at: r.get(21)?, updated_at: r.get(22)?,
     })
 }
 
@@ -95,8 +98,8 @@ pub fn save(c: &Connection, j: &mut Reformat) -> Result<()> {
 
 fn write(c: &Connection, j: &Reformat) -> Result<()> {
     c.execute(
-        &format!("INSERT OR REPLACE INTO reformats({COLS}) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)"),
-        params![j.id, j.location_id, j.name, j.root, j.serial, j.new_serial, j.hardware_id, j.total_bytes, j.holder_id, j.fs, j.old_fs, j.label, j.quick, j.keep, j.state, j.files, j.bytes, j.left_files, j.left_bytes, j.note, j.created_at, j.updated_at],
+        &format!("INSERT OR REPLACE INTO reformats({COLS}) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)"),
+        params![j.id, j.location_id, j.name, j.root, j.serial, j.new_serial, j.hardware_id, j.volume, j.total_bytes, j.holder_id, j.fs, j.old_fs, j.label, j.quick, j.keep, j.state, j.files, j.bytes, j.left_files, j.left_bytes, j.note, j.created_at, j.updated_at],
     )?;
     Ok(())
 }
@@ -107,7 +110,7 @@ pub fn get(c: &Connection, id: &str) -> Result<Option<Reformat>> {
 
 /// Jobs that are not over, the oldest first.
 pub fn open_jobs(c: &Connection) -> Result<Vec<Reformat>> {
-    let mut st = c.prepare(&format!("SELECT {COLS} FROM reformats WHERE state <> 'done' ORDER BY created_at"))?;
+    let mut st = c.prepare(&format!("SELECT {COLS} FROM reformats WHERE state NOT IN ('done', 'left') ORDER BY created_at"))?;
     let rows = st.query_map([], row)?.collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
 }
@@ -123,10 +126,15 @@ pub fn tied(c: &Connection, location_id: &str) -> Result<Option<Reformat>> {
 /// Volumes whose files are on their way: a scan would take them for lost.
 /// Known without the catalog, because every operation asks.
 static AWAY: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// The places that hold files of a job.
+static WAITS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 /// Read the list again, at the start and after every change of a job.
 pub fn know(c: &Connection) {
-    let list = open_jobs(c).unwrap_or_default().into_iter().filter(|j| matches!(j.state.as_str(), "formatting" | "back")).flat_map(|j| [Some(j.serial), j.new_serial]).flatten().collect();
+    let jobs = open_jobs(c).unwrap_or_default();
+    let waits = db::list_locations(c).unwrap_or_default().into_iter().filter(|l| jobs.iter().any(|j| j.holder_id.as_deref() == Some(l.id.as_str()))).map(|l| PathBuf::from(l.root_path)).collect();
+    *WAITS.lock().unwrap_or_else(|e| e.into_inner()) = waits;
+    let list = jobs.into_iter().filter(|j| matches!(j.state.as_str(), "formatting" | "back")).flat_map(|j| [Some(j.serial), j.new_serial]).flatten().collect();
     *AWAY.lock().unwrap_or_else(|e| e.into_inner()) = list;
 }
 
@@ -142,10 +150,22 @@ pub fn files_are_away(path: &Path) -> bool {
 pub trait Hands {
     /// The volume this path is on.
     fn serial(&self, path: &Path) -> Option<String>;
-    /// Is the disk behind `job.root` the one the job is about? Asked when the
-    /// volume does not tell, which is so once it was formatted.
-    fn same_disk(&self, job: &Reformat) -> bool;
+    /// Is the volume at `job.root`, with another serial number, the one the
+    /// job is about after its format?
+    fn after(&self, job: &Reformat) -> Is;
+    /// Did a format of it begin and break off, so that no file system is left?
+    fn broke_off(&self, job: &Reformat) -> bool;
     fn format(&self, job: &Reformat, typed: &str) -> Result<()>;
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Is {
+    Another,
+    /// The same disk, or the same size where a stick tells no number: it has
+    /// to be empty as well.
+    Likely,
+    /// The same partition.
+    Same,
 }
 
 pub struct Windows;
@@ -154,18 +174,23 @@ impl Hands for Windows {
     fn serial(&self, path: &Path) -> Option<String> {
         health::volume_serial(&crate::files::drive_root(path).to_string_lossy())
     }
-    fn same_disk(&self, job: &Reformat) -> bool {
+    fn after(&self, job: &Reformat) -> Is {
         health::invalidate();
         let disks = locations::list_disks();
         // The drive it was still is one: this is another.
         if disks.iter().any(|d| d.volume_serial.as_deref() == Some(job.serial.as_str())) {
-            return false;
+            return Is::Another;
         }
-        match &job.hardware_id {
-            Some(_) => health::disk_at(&health::physical_disks(), &job.root).is_some_and(|p| p.serial == job.hardware_id),
-            // Many sticks tell no number: the size has to do.
-            None => disks.iter().find(|d| d.mount_point.eq_ignore_ascii_case(&job.root)).is_some_and(|d| (d.total_bytes as i64 - job.total_bytes).abs() <= job.total_bytes / 20),
+        if !job.volume.is_empty() && health::volume_name(&job.root).as_ref() == Some(&job.volume) {
+            return Is::Same;
         }
+        let size = disks.iter().find(|d| d.mount_point.eq_ignore_ascii_case(&job.root)).is_some_and(|d| (d.total_bytes as i64 - job.total_bytes).abs() <= job.total_bytes / 20);
+        let disk = job.hardware_id.is_none() || health::disk_at(&health::physical_disks(), &job.root).is_some_and(|p| p.serial == job.hardware_id);
+        if size && disk { Is::Likely } else { Is::Another }
+    }
+    fn broke_off(&self, job: &Reformat) -> bool {
+        // A locked or damaged drive tells no serial number either.
+        began(&job.id) && !job.volume.is_empty() && health::volume_name(&job.root).as_ref() == Some(&job.volume) && health::has_no_file_system(&job.root)
     }
     fn format(&self, job: &Reformat, typed: &str) -> Result<()> {
         let op = crate::drives::DriveOp::Format { letter: job.root.chars().take(1).collect(), fs: job.fs.clone(), label: job.label.clone(), quick: job.quick, job: Some(job.id.clone()) };
@@ -180,11 +205,44 @@ impl Hands for Windows {
 /// Asked again by the administrator worker, from the catalog, right before
 /// it formats: this job, this volume, every file accounted for.
 pub fn may_format(c: &Connection, id: &str, letter: char, fs: &str, typed: Option<&str>) -> Result<()> {
-    let serial = health::volume_serial(&format!("{letter}:\\"));
-    allowed(c, id, letter, fs, typed, serial)
+    let mut locs = db::list_locations(c)?;
+    let disks = locations::list_disks();
+    for l in locs.iter_mut() {
+        locations::resolve(l, &disks);
+    }
+    allowed(&Look { conn: c, locs: &locs, hands: &Windows }, id, letter, fs, typed)?;
+    // What still is on its way to the drives with the copies.
+    #[cfg(windows)]
+    for l in locs.iter().filter(|l| l.online && !l.root_path.starts_with(letter)) {
+        let drive = format!("\\\\.\\{}:", l.root_path.chars().next().unwrap_or('?'));
+        let _ = fs::File::options().read(true).write(true).open(drive).and_then(|f| f.sync_all());
+    }
+    Ok(())
 }
 
-fn allowed(c: &Connection, id: &str, letter: char, fs: &str, typed: Option<&str>, serial: Option<String>) -> Result<()> {
+/// Written by the worker right before it formats, so that a drive without a
+/// file system is known to be one a format left behind.
+fn began_file(id: &str) -> Result<PathBuf> {
+    Ok(crate::worker::jobs_dir()?.join(format!("{id}.began")))
+}
+
+pub fn begin(id: &str) -> Result<()> {
+    fs::File::create(began_file(id)?)?.sync_all()?;
+    Ok(())
+}
+
+fn began(id: &str) -> bool {
+    began_file(id).is_ok_and(|p| p.is_file())
+}
+
+fn forget_begin(id: &str) {
+    if let Ok(p) = began_file(id) {
+        let _ = fs::remove_file(p);
+    }
+}
+
+fn allowed(look: &Look, id: &str, letter: char, fs: &str, typed: Option<&str>) -> Result<()> {
+    let c = look.conn;
     let j = get(c, id)?.ok_or_else(|| anyhow!("there is no such job"))?;
     if j.state != "formatting" {
         bail!("the files on it are not safe elsewhere yet");
@@ -192,19 +250,24 @@ fn allowed(c: &Connection, id: &str, letter: char, fs: &str, typed: Option<&str>
     if !j.root.starts_with(letter) || !j.fs.eq_ignore_ascii_case(fs) {
         bail!("this is not the drive or the type that was agreed on");
     }
-    match serial {
-        Some(s) if s != j.serial => bail!("another drive has this letter now"),
-        Some(_) => drop(still_as_listed(c, &j)?),
-        // An earlier format broke off and left no volume to ask.
-        None if j.hardware_id.is_some() && health::disk_at(&health::physical_disks(), &j.root).is_some_and(|p| p.serial == j.hardware_id) => {}
-        None => bail!("Windows does not say which drive this is; format it in Windows, then go on here"),
-    }
     if !typed.is_some_and(|t| same_name(t, &j.name)) {
         bail!("type the drive's name ({}) to confirm the format", j.name);
     }
-    let (n, back): (i64, i64) = c.query_row("SELECT COUNT(*), COALESCE(SUM(state NOT IN ('held','elsewhere')), 0) FROM reformat_files WHERE job_id=?1", params![id], |r| Ok((r.get(0)?, r.get(1)?)))?;
-    if n != j.files || back != 0 {
+    let is_it = |j: &Reformat| match look.hands.serial(Path::new(&j.root)) {
+        Some(s) if s == j.serial => Ok(true),
+        Some(_) => bail!("another drive has this letter now"),
+        None if look.hands.broke_off(j) => Ok(false),
+        None => bail!("Windows cannot read this drive; unlock or repair it first"),
+    };
+    let list = if is_it(&j)? { still_as_listed(c, &j)? } else { kept(c, id)?.into_values().collect() };
+    if list.len() as i64 != j.files {
         bail!("not every file on it is accounted for");
+    }
+    look.copies_are_there(&j, list)?;
+    // All that took a while: the job may have been called off meanwhile.
+    is_it(&j)?;
+    if get(c, id)?.is_none_or(|j| j.state != "formatting") {
+        bail!("it was called off");
     }
     Ok(())
 }
@@ -292,7 +355,7 @@ fn walk(root: &Path, loc_root: &Path, fs: &str, cancel: &AtomicBool) -> Result<(
         let path = e.path();
         let rel = path.strip_prefix(root)?.to_str().ok_or_else(|| anyhow!("{}: this name cannot be copied; rename it first", path.display()))?.replace('\\', "/");
         let is_file = e.file_type().is_file();
-        if is_file && (path == marker || crate::trash::is_unfinished(path)) {
+        if is_file && (is_same_path(path, &marker) || is_half_a_copy(&e.file_name().to_string_lossy())) {
             continue;
         }
         if !is_file && !e.file_type().is_dir() {
@@ -316,6 +379,50 @@ fn walk(root: &Path, loc_root: &Path, fs: &str, cancel: &AtomicBool) -> Result<(
         }
     }
     Ok((files, dirs))
+}
+
+/// The name the engine gives a copy until it is whole; anything else that ends
+/// like it is the owner's.
+fn is_half_a_copy(name: &str) -> bool {
+    name.strip_suffix(".vbtmp").is_some_and(|n| n.len() == 32 && n.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn is_same_path(a: &Path, b: &Path) -> bool {
+    crate::files::starts_with_ci(a, b) && crate::files::starts_with_ci(b, a)
+}
+
+/// `rel` as seen from a folder of the drive; the drive itself is "".
+fn inside<'a>(below: &str, rel: &'a str) -> Option<&'a str> {
+    if below.is_empty() {
+        return Some(rel);
+    }
+    rel.get(..below.len()).filter(|h| h.eq_ignore_ascii_case(below)).and_then(|_| rel[below.len()..].strip_prefix('/'))
+}
+
+/// What FAT32 and exFAT cannot hold, found before anything is copied.
+fn fits_type(files: &[Item], dirs: &[String], fs: &str) -> Result<()> {
+    if fs.eq_ignore_ascii_case("NTFS") {
+        return Ok(());
+    }
+    // 1980, and a day for the time zones.
+    if let Some(old) = files.iter().find(|f| f.mtime < 315_619_200) {
+        bail!("{} is dated before 1980, which {fs} cannot hold; choose NTFS", old.rel);
+    }
+    if fs.eq_ignore_ascii_case("FAT32") {
+        if let Some(big) = files.iter().find(|f| f.size > u32::MAX as i64) {
+            bail!("{} is larger than 4 GB, which FAT32 cannot hold; choose exFAT or NTFS", big.rel);
+        }
+        let mut places: HashMap<&str, usize> = HashMap::new();
+        for rel in files.iter().map(|f| f.rel.as_str()).chain(dirs.iter().map(String::as_str)) {
+            let (dir, name) = rel.rsplit_once('/').unwrap_or(("", rel));
+            let n = places.entry(dir).or_default();
+            *n += 1 + name.encode_utf16().count().div_ceil(13);
+            if *n > 65_000 {
+                bail!("{dir} holds more names than FAT32 allows in one folder; choose exFAT or NTFS");
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -370,8 +477,15 @@ pub struct Run<'a> {
     pub tell: &'a mut dyn FnMut(&JobProgress),
 }
 
-impl Run<'_> {
-    fn loc(&self, id: &str) -> Result<&Location> {
+/// What is where, asked by the app and once more by the administrator worker.
+struct Look<'a> {
+    conn: &'a Connection,
+    locs: &'a [Location],
+    hands: &'a dyn Hands,
+}
+
+impl<'a> Look<'a> {
+    fn loc(&self, id: &str) -> Result<&'a Location> {
         let l = self.locs.iter().find(|l| l.id == id).ok_or_else(|| anyhow!("a drive of this job is not registered any more"))?;
         if !l.online {
             bail!("connect {} first", l.name);
@@ -383,6 +497,53 @@ impl Run<'_> {
     fn held(&self, j: &Reformat) -> Result<PathBuf> {
         let h = self.loc(j.holder_id.as_deref().ok_or_else(|| anyhow!("choose a drive for the files first"))?)?;
         Ok(held_dir(Path::new(&h.root_path), &j.id).join("files"))
+    }
+
+    /// Not a folder on the volume that is formatted.
+    fn is_another(&self, j: &Reformat, l: &Location) -> bool {
+        let s = self.hands.serial(Path::new(&l.root_path));
+        l.id != j.location_id && s.is_some_and(|s| s != j.serial)
+    }
+
+    /// Is the copy of this file where the job says?
+    fn is_safe(&self, j: &Reformat, k: &Kept, held: Option<&Path>) -> bool {
+        match k.state.as_str() {
+            "held" => held.is_some_and(|h| is_whole(&at(h, &k.item.rel), k.item.size, k.item.mtime)),
+            "elsewhere" => {
+                // Its date is its own; the record has to agree with the disk,
+                // and nobody may have found it damaged.
+                self.loc(&k.other_id).ok().filter(|l| self.is_another(j, l)).is_some_and(|l| {
+                    let recorded: Option<(i64, i64)> = self.conn.query_row("SELECT size, mtime FROM files WHERE location_id=?1 AND rel_path=?2", params![l.id, k.other_rel], |r| Ok((r.get(0)?, r.get(1)?))).optional().ok().flatten();
+                    recorded.is_some_and(|(s, m)| s == k.item.size && is_whole(&at(Path::new(&l.root_path), &k.other_rel), s, m)) && !db::has_mismatch(self.conn, &l.id, &k.other_rel).unwrap_or(true)
+                })
+            }
+            _ => false,
+        }
+    }
+
+    fn copies_are_there(&self, j: &Reformat, list: Vec<Kept>) -> Result<()> {
+        let held = if j.holder_id.is_some() { Some(self.held(j)?) } else { None };
+        if let Some(h) = &j.holder_id {
+            if !self.is_another(j, self.loc(h)?) {
+                bail!("the files need another drive to wait on");
+            }
+        }
+        for k in list {
+            if !self.is_safe(j, &k, held.as_deref()) {
+                bail!("the copy of {} is not where it was put", k.item.rel);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<'a> Run<'a> {
+    fn look(&self) -> Look<'a> {
+        Look { conn: self.conn, locs: self.locs, hands: self.hands }
+    }
+
+    fn loc(&self, id: &str) -> Result<&'a Location> {
+        self.look().loc(id)
     }
 
     /// The drive still is the one the job started with, not formatted.
@@ -411,10 +572,8 @@ impl Run<'_> {
         let root = PathBuf::from(&j.root);
         let loc = self.loc(&j.location_id)?.clone();
         let (files, dirs) = walk(&root, Path::new(&loc.root_path), &j.fs, self.cancel)?;
-        if j.keep && j.fs.eq_ignore_ascii_case("FAT32") {
-            if let Some(big) = files.iter().find(|f| f.size > u32::MAX as i64) {
-                bail!("{} is larger than 4 GB, which FAT32 cannot hold; choose exFAT or NTFS", big.rel);
-            }
+        if j.keep {
+            fits_type(&files, &dirs, &j.fs)?;
         }
         if j.keep && takes(files.iter().map(|f| f.size), cluster(&j.fs, j.total_bytes)) + dirs.len() as i64 * cluster(&j.fs, j.total_bytes) > j.total_bytes / 100 * 99 {
             bail!("the files would not all fit back on it as {}: many small ones take more room there", j.fs);
@@ -424,15 +583,17 @@ impl Run<'_> {
 
         // What an earlier round saved counts while the file is still the same.
         let mut known = kept(self.conn, &j.id)?;
-        let held = if j.holder_id.is_some() { Some(self.held(j)?) } else { None };
+        let held = if j.holder_id.is_some() { Some(self.look().held(j)?) } else { None };
         let mut todo: Vec<Item> = Vec::new();
         for f in files {
             match known.remove(&f.rel) {
-                Some(k) if k.item == f && self.is_safe(j, &k, held.as_deref()) => {}
+                Some(k) if k.item == f && self.look().is_safe(j, &k, held.as_deref()) => {}
                 _ => todo.push(f),
             }
         }
-        // Gone from the drive since: not something to bring back.
+        // Gone from the drive since. Their copies are not thrown away: they go
+        // to the other drive's trash with the rest, and it is said.
+        let gone = known.values().filter(|k| k.state == "held").count();
         for rel in known.keys() {
             self.conn.execute("DELETE FROM reformat_files WHERE job_id=?1 AND rel=?2", params![j.id, rel])?;
         }
@@ -460,37 +621,15 @@ impl Run<'_> {
         self.all_safe(j)?;
         (j.left_files, j.left_bytes) = (0, 0);
         j.state = "ready".into();
-        j.note.clear();
+        j.note = if gone > 0 { format!("{gone} file{} copied earlier {} not on the drive any more; what was copied will be in the other drive's trash", if gone == 1 { "" } else { "s" }, if gone == 1 { "is" } else { "are" }) } else { String::new() };
         save(self.conn, j)
-    }
-
-    /// Is the copy of this file where the job says?
-    fn is_safe(&self, j: &Reformat, k: &Kept, held: Option<&Path>) -> bool {
-        match k.state.as_str() {
-            "held" => held.is_some_and(|h| is_whole(&at(h, &k.item.rel), k.item.size, k.item.mtime)),
-            "elsewhere" => {
-                let other = self.loc(&k.other_id).ok();
-                // Its date is its own; the record has to agree with the disk.
-                other.filter(|l| self.is_another(j, l)).is_some_and(|l| {
-                    let recorded: Option<(i64, i64)> = self.conn.query_row("SELECT size, mtime FROM files WHERE location_id=?1 AND rel_path=?2", params![l.id, k.other_rel], |r| Ok((r.get(0)?, r.get(1)?))).optional().ok().flatten();
-                    recorded.is_some_and(|(s, m)| s == k.item.size && is_whole(&at(Path::new(&l.root_path), &k.other_rel), s, m))
-                })
-            }
-            _ => false,
-        }
-    }
-
-    /// Not a folder on the volume that is formatted.
-    fn is_another(&self, j: &Reformat, l: &Location) -> bool {
-        let s = self.hands.serial(Path::new(&l.root_path));
-        l.id != j.location_id && s.is_some_and(|s| s != j.serial)
     }
 
     /// Files that a connected vault has as well, by their checksums. The rest
     /// comes back.
     fn find_elsewhere(&mut self, j: &Reformat, loc: &Location, files: Vec<Item>) -> Result<Vec<Item>> {
         self.say("comparing");
-        let others: Vec<Location> = self.locs.iter().filter(|l| l.online && l.checked && matches!(l.kind.as_str(), "vault" | "staging") && self.is_another(j, l)).cloned().collect();
+        let others: Vec<Location> = self.locs.iter().filter(|l| l.online && l.checked && matches!(l.kind.as_str(), "vault" | "staging") && self.look().is_another(j, l)).cloned().collect();
         let below = Path::new(&loc.root_path).strip_prefix(&j.root).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
         let turn = crate::lanes::Turn::ask(crate::lanes::Kind::Copy, crate::lanes::of(others.iter().map(|l| Path::new(&l.root_path)).chain([Path::new(&j.root)])));
         let (cancel, pause) = (self.cancel, self.pause);
@@ -526,18 +665,18 @@ impl Run<'_> {
 
     /// The same content on another drive: checksum, place and path.
     fn twin_of(&self, j: &Reformat, others: &[Location], below: &str, f: &Item, cancel: &AtomicBool, pause: &AtomicBool) -> Result<Option<(String, String, String)>> {
-        let mut st = self.conn.prepare_cached("SELECT location_id, rel_path, mtime, hash FROM files WHERE size=?1")?;
-        let same_size: Vec<(String, String, i64, Option<String>)> = st.query_map(params![f.size], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<rusqlite::Result<_>>()?;
+        let mut st = self.conn.prepare_cached("SELECT location_id, rel_path, mtime FROM files WHERE size=?1")?;
+        let same_size: Vec<(String, String, i64)> = st.query_map(params![f.size], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
         let mut mine: Option<String> = None;
-        for (id, rel, mtime, hash) in same_size {
+        for (id, rel, mtime) in same_size {
             let Some(l) = others.iter().find(|l| l.id == id) else { continue };
             let path = at(Path::new(&l.root_path), &rel);
-            if !is_whole(&path, f.size, mtime) || twins::opens_another(&path) {
+            if !is_whole(&path, f.size, mtime) || twins::opens_another(&path) || db::has_mismatch(self.conn, &id, &rel)? {
                 continue;
             }
             let read = |p: &Path| crate::stream::hash_from_disk(p, cancel, pause, &mut |_| {});
             if mine.is_none() {
-                let rel = if below.is_empty() { Some(f.rel.as_str()) } else { f.rel.strip_prefix(below).and_then(|r| r.strip_prefix('/')) };
+                let rel = inside(below, &f.rel);
                 let recorded: Option<Option<String>> = match rel {
                     Some(rel) => self.conn.query_row("SELECT hash FROM files WHERE location_id=?1 AND rel_path=?2 AND size=?3 AND mtime=?4", params![j.location_id, rel, f.size, f.mtime], |r| r.get(0)).optional()?,
                     None => None,
@@ -547,14 +686,13 @@ impl Run<'_> {
                     None => read(&at(Path::new(&j.root), &f.rel))?,
                 });
             }
-            // One bad file over there does not end the search.
-            let theirs = match hash {
-                Some(h) => h,
-                None => match read(&path) {
-                    Ok(h) => h,
-                    Err(e) if e.is::<Cancelled>() => return Err(e),
-                    Err(_) => continue,
-                },
+            // Read now, whatever the record says: it may have gone bad since,
+            // and it is about to be the only one. A file that cannot be read
+            // does not end the search.
+            let theirs = match read(&path) {
+                Ok(h) => h,
+                Err(e) if e.is::<Cancelled>() => return Err(e),
+                Err(_) => continue,
             };
             if Some(&theirs) == mine.as_ref() {
                 return Ok(Some((theirs, id, rel)));
@@ -565,7 +703,7 @@ impl Run<'_> {
 
     fn copy_out(&mut self, j: &mut Reformat, root: &Path, held: &Path, files: Vec<Item>) -> Result<()> {
         let holder = self.loc(j.holder_id.as_deref().unwrap_or_default())?.clone();
-        if !self.is_another(j, &holder) {
+        if !self.look().is_another(j, &holder) {
             bail!("the files need another drive to wait on");
         }
         let top = PathBuf::from(&holder.root_path);
@@ -575,6 +713,7 @@ impl Run<'_> {
         }
         fs::create_dir_all(held)?;
         fs::write(held_dir(&top, &j.id).join(NOTE), format!("Vault Backup is formatting \"{}\". Its files wait here until they are back on it.\r\nDo not delete this folder: it may hold the only copies.\r\n", j.name))?;
+        fs::write(held_dir(&top, &j.id).join(TAG), format!("{}\n{}\n", j.name, computer()))?;
         let places = Places::of([root, held]);
         let stamp = stamp();
         let mut tasks = Vec::new();
@@ -656,17 +795,7 @@ impl Run<'_> {
     /// now, has its copy, whole, where the job says.
     fn all_safe(&self, j: &Reformat) -> Result<()> {
         self.is_old(j)?;
-        self.copies_are_there(j, still_as_listed(self.conn, j)?)
-    }
-
-    fn copies_are_there(&self, j: &Reformat, list: Vec<Kept>) -> Result<()> {
-        let held = if j.holder_id.is_some() { Some(self.held(j)?) } else { None };
-        for k in list {
-            if !self.is_safe(j, &k, held.as_deref()) {
-                bail!("the copy of {} is not where it was put", k.item.rel);
-            }
-        }
-        Ok(())
+        self.look().copies_are_there(j, still_as_listed(self.conn, j)?)
     }
 
     /// Wipe the drive. The job stands on "formatting" from before the first
@@ -676,13 +805,17 @@ impl Run<'_> {
             bail!("Type the drive's name ({}) to confirm the format", j.name);
         }
         self.say("checking");
-        if self.hands.serial(Path::new(&j.root)).is_none() {
+        let serial = self.hands.serial(Path::new(&j.root));
+        if serial.is_none() {
             // An earlier format broke off: nothing to look at but the copies.
-            if j.state != "formatting" {
-                bail!("connect {} first", j.name);
+            if j.state != "formatting" || !self.hands.broke_off(j) {
+                bail!("Windows cannot read {}; connect, unlock or repair it first", j.name);
             }
-            self.copies_are_there(j, kept(self.conn, &j.id)?.into_values().collect())?;
+            self.look().copies_are_there(j, kept(self.conn, &j.id)?.into_values().collect())?;
+        } else if serial.as_ref() != Some(&j.serial) {
+            bail!("{} is not connected as {} any more", j.name, j.root);
         } else {
+            forget_begin(&j.id);
             if let Err(e) = self.all_safe(j) {
                 if !e.is::<Cancelled>() {
                     // The next round copies what is missing.
@@ -712,7 +845,7 @@ impl Run<'_> {
                 Err(failed.unwrap_or_else(|| anyhow!("Windows says it formatted {}, but it did not", j.name)))
             }
             // Never the drive it was: that one is handled above.
-            Some(s) if is_empty(&root) && self.hands.same_disk(j) => {
+            Some(s) if self.is_new(j, &root) => {
                 j.new_serial = Some(s);
                 j.state = "back".into();
                 j.note.clear();
@@ -726,6 +859,14 @@ impl Run<'_> {
                 save(self.conn, j)?;
                 bail!("{why}")
             }
+        }
+    }
+
+    fn is_new(&self, j: &Reformat, root: &Path) -> bool {
+        match self.hands.after(j) {
+            Is::Same => true,
+            Is::Likely => is_empty(root),
+            Is::Another => false,
         }
     }
 
@@ -758,7 +899,7 @@ impl Run<'_> {
             }
             return self.finish(j);
         }
-        let held = self.held(j)?;
+        let held = self.look().held(j)?;
         // Not there: every file was back, and only the end was cut short.
         if held.is_dir() {
             for e in WalkDir::new(&held).min_depth(1).follow_links(false) {
@@ -780,7 +921,7 @@ impl Run<'_> {
                 continue;
             }
             // Written, but the app ended before it was noted.
-            if is_whole(&dst, k.item.size, k.item.mtime) && crate::stream::hash_from_disk(&dst, self.cancel, self.pause, &mut |_| {})? == k.hash {
+            if is_whole(&dst, k.item.size, k.item.mtime) && self.is_same_content(&dst, &k.hash)? {
                 note_file(self.conn, &j.id, &k.item, &k.hash, "back", None)?;
                 continue;
             }
@@ -815,7 +956,7 @@ impl Run<'_> {
         let loc = db::get_location(self.conn, &j.location_id)?.ok_or_else(|| anyhow!("{} is not registered any more", j.name))?;
         let below = Path::new(&loc.root_path).strip_prefix(&root).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
         for k in rows.values() {
-            let rel = if below.is_empty() { Some(k.item.rel.as_str()) } else { k.item.rel.strip_prefix(&below).and_then(|r| r.strip_prefix('/')) };
+            let rel = inside(&below, &k.item.rel);
             if let (Some(rel), Ok(md)) = (rel, fs::metadata(at(&root, &k.item.rel))) {
                 self.conn.execute("UPDATE files SET size=?3, mtime=?4, hash=?5 WHERE location_id=?1 AND rel_path=?2", params![j.location_id, rel, k.item.size, mtime_secs(&md), k.hash])?;
             }
@@ -823,6 +964,15 @@ impl Run<'_> {
         let top = PathBuf::from(&self.loc(j.holder_id.as_deref().unwrap_or_default())?.root_path);
         to_trash(&top, &j.id)?;
         self.finish(j)
+    }
+
+    /// A file that cannot be read is not: it is written again.
+    fn is_same_content(&self, path: &Path, hash: &str) -> Result<bool> {
+        match crate::stream::hash_from_disk(path, self.cancel, self.pause, &mut |_| {}) {
+            Ok(h) => Ok(h == hash),
+            Err(e) if e.is::<Cancelled>() => Err(e),
+            Err(_) => Ok(false),
+        }
     }
 
     /// The files stay on the other drive, in a folder the owner sees. What is
@@ -846,17 +996,19 @@ impl Run<'_> {
             }
             engine::rename_new(&at(&held, &k.item.rel), &target)?;
         }
-        let safe: String = j.name.chars().map(|c| if "\\/:*?\"<>|".contains(c) || c.is_control() { '_' } else { c }).collect();
-        let base = format!("From {}", safe.trim().trim_end_matches('.'));
-        let to = (1..1000).map(|n| top.join(if n == 1 { base.clone() } else { format!("{base} ({n})") })).find(|p| !p.exists()).ok_or_else(|| anyhow!("no free name for the folder"))?;
-        engine::rename_new(&held, &to)?;
-        clear_away(&top, &j.id);
-        Ok(Some(to))
+        show(&top, &j.id, &j.name).map(Some)
     }
 
     pub fn finish(&mut self, j: &mut Reformat) -> Result<()> {
-        j.state = "done".into();
-        j.note.clear();
+        self.end(j, "done", "")
+    }
+
+    /// "left": over, but the other drive has yet to be tidied. `note` says
+    /// how (see `tidy_held`).
+    fn end(&mut self, j: &mut Reformat, state: &str, note: &str) -> Result<()> {
+        j.state = state.into();
+        j.note = note.into();
+        forget_begin(&j.id);
         (j.left_files, j.left_bytes) = (0, 0);
         save(self.conn, j)?;
         self.conn.execute("DELETE FROM reformat_files WHERE job_id=?1", params![j.id])?;
@@ -865,8 +1017,17 @@ impl Run<'_> {
 
     /// Call it off. Before the format everything still is on the drive, so
     /// the copies go to the trash of the drive they are on. After it they are
-    /// the only ones, and stay there as a normal folder.
-    pub fn call_off(&mut self, j: &mut Reformat) -> Result<()> {
+    /// the only ones, and stay there as a normal folder. `leave`: also when
+    /// the drive with the copies is away, perhaps for good; it is tidied when
+    /// it comes back.
+    pub fn call_off(&mut self, j: &mut Reformat, leave: bool) -> Result<()> {
+        if let Some(Err(e)) = j.holder_id.clone().map(|id| self.loc(&id)) {
+            if !leave {
+                return Err(e);
+            }
+            let how = if self.is_old(j).is_ok() { TO_TRASH } else { TO_SHOW };
+            return self.end(j, "left", how);
+        }
         if self.is_old(j).is_ok() {
             if let Some(id) = j.holder_id.clone() {
                 let top = PathBuf::from(&self.loc(&id)?.root_path);
@@ -880,6 +1041,63 @@ impl Run<'_> {
         }
         self.finish(j)
     }
+}
+
+/// What to do with the files of a job that ended without their drive.
+const TO_TRASH: &str = "trash";
+const TO_SHOW: &str = "show";
+
+/// Files that wait on this drive for a job that is over, or that a lost
+/// catalog no longer knows of, come out of hiding. A folder made by another
+/// computer is left alone: its job is there. Returns whose files are where.
+pub fn tidy_held(c: &Connection, top: &Path) -> Vec<(String, PathBuf)> {
+    let mut out = Vec::new();
+    let Ok(dirs) = fs::read_dir(top.join(HELD)) else { return out };
+    for d in dirs.flatten() {
+        let id = d.file_name().to_string_lossy().to_string();
+        let tag = fs::read_to_string(d.path().join(TAG)).unwrap_or_default();
+        let mut tag = tag.lines();
+        let (name, made_by) = (tag.next().unwrap_or("another drive"), tag.next().unwrap_or_default());
+        let known = match get(c, &id) {
+            Ok(k) => k,
+            Err(_) => continue,
+        };
+        let how = match &known {
+            Some(j) if j.state == "left" && j.note == TO_TRASH => TO_TRASH,
+            Some(j) if matches!(j.state.as_str(), "left" | "done") => TO_SHOW,
+            Some(_) => continue,
+            None if made_by == computer() => TO_SHOW,
+            None => continue,
+        };
+        let done = if !d.path().join("files").is_dir() {
+            clear_away(top, &id);
+            Ok(())
+        } else if how == TO_TRASH {
+            to_trash(top, &id)
+        } else {
+            show(top, &id, name).map(|to| out.push((name.to_string(), to)))
+        };
+        if let (Ok(()), Some(mut j)) = (done, known) {
+            j.state = "done".into();
+            j.note.clear();
+            let _ = save(c, &mut j);
+        }
+    }
+    out
+}
+
+fn computer() -> String {
+    std::env::var("COMPUTERNAME").unwrap_or_default()
+}
+
+/// The waiting files become a folder the owner sees.
+fn show(top: &Path, id: &str, name: &str) -> Result<PathBuf> {
+    let safe: String = name.chars().map(|c| if "\\/:*?\"<>|".contains(c) || c.is_control() { '_' } else { c }).collect();
+    let base = format!("From {}", safe.trim().trim_end_matches('.'));
+    let to = (1..1000).map(|n| top.join(if n == 1 { base.clone() } else { format!("{base} ({n})") })).find(|p| !p.exists()).ok_or_else(|| anyhow!("no free name for the folder"))?;
+    engine::rename_new(&held_dir(top, id).join("files"), &to)?;
+    clear_away(top, id);
+    Ok(to)
 }
 
 pub fn held_dir(top: &Path, id: &str) -> PathBuf {
@@ -920,6 +1138,7 @@ fn clear_away(top: &Path, id: &str) {
     let dir = held_dir(top, id);
     if !dir.join("files").exists() {
         let _ = fs::remove_file(dir.join(NOTE));
+        let _ = fs::remove_file(dir.join(TAG));
         let _ = fs::remove_dir(&dir);
         let _ = fs::remove_dir(top.join(HELD));
     }
@@ -961,6 +1180,7 @@ pub fn new_job(c: &Connection, locs: &[Location], ask: &ReformatAsk) -> Result<R
         root: root.to_string_lossy().to_uppercase(),
         serial,
         hardware_id: loc.hardware_id.clone(),
+        volume: health::volume_name(&root.to_string_lossy()).unwrap_or_default(),
         total_bytes: info.total_bytes,
         holder_id: ask.holder_id.clone(),
         fs: ask.fs.clone(),
@@ -1001,6 +1221,12 @@ pub fn locate(c: &Connection, j: &mut Reformat) -> Result<()> {
     if let Some(d) = locations::list_disks().iter().find(|d| is_it(&d.volume_serial)) {
         j.root = d.mount_point.to_uppercase();
         save(c, j)?;
+    } else if j.state == "formatting" && !j.volume.is_empty() && health::volume_name(&j.root).as_ref() != Some(&j.volume) {
+        // Formatted, or half: the partition is still the same one.
+        if let Some(root) = ('A'..='Z').map(|l| format!("{l}:\\")).find(|r| health::volume_name(r).as_ref() == Some(&j.volume)) {
+            j.root = root;
+            save(c, j)?;
+        }
     }
     Ok(())
 }
@@ -1009,13 +1235,15 @@ pub fn locate(c: &Connection, j: &mut Reformat) -> Result<()> {
 
 /// Is this in, or does it hold, the folder where files wait?
 pub fn is_held(path: &Path) -> bool {
-    path.components().any(|c| c.as_os_str().eq_ignore_ascii_case(HELD)) || (path.parent().is_some() && path.join(HELD).is_dir())
+    let waits = WAITS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    path.components().any(|c| c.as_os_str().eq_ignore_ascii_case(HELD)) || (path.parent().is_some() && path.join(HELD).is_dir()) || waits.iter().any(|w| crate::files::starts_with_ci(w, path))
 }
 
 pub enum Go {
     /// With the typed name, for the format itself.
     On(Option<String>),
-    Off,
+    /// True: also when the drive with the copies is not here.
+    Off(bool),
 }
 
 /// One round of the job in the background, as far as it can go: to where the
@@ -1023,7 +1251,7 @@ pub enum Go {
 pub fn start(app: &AppHandle, id: &str, go: Go) -> Result<String, String> {
     let state = app.state::<AppState>();
     let conn = state.db.conn().map_err(|e| e.to_string())?;
-    let mut job = get(&conn, id).map_err(|e| e.to_string())?.filter(|j| j.state != "done").ok_or("This format is over")?;
+    let mut job = get(&conn, id).map_err(|e| e.to_string())?.filter(|j| !matches!(j.state.as_str(), "done" | "left")).ok_or("This format is over")?;
     locate(&conn, &mut job).map_err(|e| e.to_string())?;
     let mut paths = vec![job.root.clone()];
     let locs = crate::rules::resolved_locations(&conn).map_err(|e| e.to_string())?;
@@ -1103,8 +1331,8 @@ fn round(app: &AppHandle, job: &mut Reformat, go: Go, flags: &ops::OpFlags, prog
     };
     let mut run = Run { conn: &conn, locs: &locs, hands: &Windows, opts: &opts, cancel: &flags.cancel, pause: &flags.pause, prog, errors, tell: &mut tell };
     let typed = match go {
-        Go::Off => {
-            run.call_off(job)?;
+        Go::Off(leave) => {
+            run.call_off(job, leave)?;
             return Ok(true);
         }
         Go::On(typed) => typed,
@@ -1171,14 +1399,19 @@ mod tests {
         serials: RefCell<HashMap<PathBuf, String>>,
         does: Cell<Does>,
         times: Cell<i32>,
+        is: Cell<Is>,
+        broke: Cell<bool>,
     }
 
     impl Hands for Made {
         fn serial(&self, path: &Path) -> Option<String> {
             self.serials.borrow().iter().find(|(root, _)| path.starts_with(root) && root.is_dir()).map(|(_, s)| s.clone())
         }
-        fn same_disk(&self, _job: &Reformat) -> bool {
-            true
+        fn after(&self, _job: &Reformat) -> Is {
+            self.is.get()
+        }
+        fn broke_off(&self, _job: &Reformat) -> bool {
+            self.broke.get()
         }
         fn format(&self, job: &Reformat, typed: &str) -> Result<()> {
             assert!(same_name(typed, &job.name));
@@ -1191,6 +1424,7 @@ mod tests {
             fs::create_dir_all(root.join("System Volume Information")).unwrap();
             if self.does.get() == Does::Breaks {
                 self.serials.borrow_mut().remove(&root);
+                self.broke.set(true);
                 bail!("it broke off");
             }
             self.serials.borrow_mut().insert(root, format!("NEW-{}", self.times.get()));
@@ -1225,7 +1459,7 @@ mod tests {
                 db::set_has_marker(&c, id, true).unwrap();
                 serials.insert(drive, format!("OLD-{id}"));
             }
-            Bench { dir, db, hands: Made { serials: RefCell::new(serials), does: Cell::new(Does::Formats), times: Cell::new(0) }, cancel: AtomicBool::new(false) }
+            Bench { dir, db, hands: Made { serials: RefCell::new(serials), does: Cell::new(Does::Formats), times: Cell::new(0), is: Cell::new(Is::Likely), broke: Cell::new(false) }, cancel: AtomicBool::new(false) }
         }
         fn at(&self, rel: &str) -> PathBuf {
             self.dir.join(rel)
@@ -1267,6 +1501,18 @@ mod tests {
             let mut run = Run { conn: &c, locs: &locs, hands: &self.hands, opts: &EngineOptions::default(), cancel: &self.cancel, pause: &pause, prog: &mut prog, errors: &mut errors, tell: &mut |_| {} };
             let r = f(&mut run, &mut self.stored());
             r.map_err(|e| if errors.is_empty() { e } else { anyhow!("{e}: {errors:?}") })
+        }
+        /// What the administrator worker answers.
+        fn ask(&self, fs: &str, typed: Option<&str>) -> Result<()> {
+            let c = self.c();
+            let locs = crate::rules::resolved_locations(&c).unwrap();
+            let letter = self.stored().root.chars().next().unwrap();
+            allowed(&Look { conn: &c, locs: &locs, hands: &self.hands }, "job", letter, fs, typed)
+        }
+        fn set(&self, state: &str) {
+            let mut j = self.stored();
+            j.state = state.into();
+            save(&self.c(), &mut j).unwrap();
         }
         fn save_files(&self) -> Result<()> {
             self.run(|r, j| r.save_files(j))
@@ -1485,14 +1731,14 @@ mod tests {
         b.fill();
         b.job(true, Some("b"));
         b.save_files().unwrap();
-        b.run(|r, j| r.call_off(j)).unwrap();
+        b.run(|r, j| r.call_off(j, false)).unwrap();
         b.is_whole();
         assert!(b.on_b().iter().all(|r| r.starts_with(TRASH_DIR)));
         // After it the copies are all there is: a folder in plain sight.
         b.job(true, Some("b"));
         b.save_files().unwrap();
         b.format().unwrap();
-        b.run(|r, j| r.call_off(j)).unwrap();
+        b.run(|r, j| r.call_off(j, false)).unwrap();
         assert_eq!(b.read("b/From Drive a/Pictures/one.jpg"), b"first");
         assert_eq!(b.read(&format!("b/From Drive a/{TRASH_DIR}/2026-01-01_10-00-00/old.txt")), b"thrown away");
         assert!(!b.at("b").join(HELD).exists());
@@ -1507,7 +1753,7 @@ mod tests {
         b.save_files().unwrap();
         b.hands.serials.borrow_mut().remove(&b.at("a"));
         assert!(b.save_files().is_err());
-        b.run(|r, j| r.call_off(j)).unwrap();
+        b.run(|r, j| r.call_off(j, false)).unwrap();
         assert_eq!(b.read("b/From Drive a/loose.txt"), b"loose");
     }
 
@@ -1526,7 +1772,7 @@ mod tests {
         let j = b.stored();
         assert_eq!((j.state.as_str(), j.files, j.left_files, j.left_bytes), ("short", 3, 2, 12));
         // Nothing gets past that.
-        assert!(allowed(&b.c(), "job", 'C', "exFAT", Some("Drive a"), Some("OLD-a".into())).is_err());
+        assert!(b.ask("exFAT", Some("Drive a")).is_err());
         let mut j = b.stored();
         j.holder_id = Some("b".into());
         save(&b.c(), &mut j).unwrap();
@@ -1572,22 +1818,168 @@ mod tests {
         b.fill();
         b.job(true, Some("b"));
         b.save_files().unwrap();
-        let c = b.c();
-        let letter = b.stored().root.chars().next().unwrap();
-        let ask = |fs: &str, typed: Option<&str>, serial: &str| allowed(&c, "job", letter, fs, typed, Some(serial.into()));
-        assert!(why(ask("exFAT", Some("Drive a"), "OLD-a")).contains("not safe elsewhere yet"));
-        let mut j = b.stored();
-        j.state = "formatting".into();
-        save(&c, &mut j).unwrap();
-        ask("exFAT", Some("Drive a"), "OLD-a").unwrap();
-        assert!(why(ask("NTFS", Some("Drive a"), "OLD-a")).contains("agreed"));
-        assert!(why(ask("exFAT", None, "OLD-a")).contains("type the drive's name"));
-        assert!(why(ask("exFAT", Some("Drive a"), "NEW-1")).contains("another drive"));
-        assert!(allowed(&c, "job", letter, "exFAT", Some("Drive a"), None).is_err());
-        assert!(allowed(&c, "other", letter, "exFAT", Some("Drive a"), Some("OLD-a".into())).is_err());
-        // Written while Windows was asking.
+        assert!(why(b.ask("exFAT", Some("Drive a"))).contains("not safe elsewhere yet"));
+        b.set("formatting");
+        b.ask("exFAT", Some("Drive a")).unwrap();
+        assert!(why(b.ask("NTFS", Some("Drive a"))).contains("agreed"));
+        assert!(why(b.ask("exFAT", None)).contains("type the drive's name"));
+        // Written, or a copy taken away, while Windows was asking.
         b.put("a/late.txt", b"late");
-        assert!(why(ask("exFAT", Some("Drive a"), "OLD-a")).contains("came or went"));
+        assert!(why(b.ask("exFAT", Some("Drive a"))).contains("came or went"));
+        fs::remove_file(b.at("a/late.txt")).unwrap();
+        let copy = b.at("b").join(HELD).join("job/files/loose.txt");
+        fs::rename(&copy, b.at("aside")).unwrap();
+        assert!(why(b.ask("exFAT", Some("Drive a"))).contains("not where it was put"));
+        fs::rename(b.at("aside"), &copy).unwrap();
+        // Another volume; and one that does not tell, locked or never touched.
+        let serials = b.hands.serials.borrow().clone();
+        b.hands.serials.borrow_mut().insert(b.at("a"), "NEW-1".into());
+        assert!(why(b.ask("exFAT", Some("Drive a"))).contains("another drive"));
+        b.hands.serials.borrow_mut().remove(&b.at("a"));
+        assert!(why(b.ask("exFAT", Some("Drive a"))).contains("unlock"));
+        assert!(why(b.format()).contains("unlock"));
+        assert_eq!((b.stored().state.as_str(), b.hands.times.get()), ("formatting", 0));
+        b.hands.broke.set(true);
+        b.ask("exFAT", Some("Drive a")).unwrap();
+        *b.hands.serials.borrow_mut() = serials;
+        b.run(|r, j| r.call_off(j, false)).unwrap();
+        assert!(b.ask("exFAT", Some("Drive a")).is_err());
+    }
+
+    #[test]
+    fn a_copy_that_went_bad_does_not_count() {
+        let b = Bench::new("vault");
+        b.put("a/one.jpg", b"first");
+        b.put("b/one.jpg", b"first");
+        b.scan("a");
+        b.scan("b");
+        let hash = blake3::hash(b"first").to_hex().to_string();
+        b.c().execute("UPDATE files SET hash=?1", params![hash]).unwrap();
+        // Same size and date, and the record still has the good checksum.
+        b.put("b/one.jpg", b"f1rst");
+        b.job(false, None);
+        b.save_files().unwrap();
+        assert_eq!((b.stored().state.as_str(), b.stored().left_files), ("short", 1));
+        // Whole again: it counts, until somebody finds it damaged.
+        b.put("b/one.jpg", b"first");
+        b.save_files().unwrap();
+        assert_eq!(b.stored().state, "ready");
+        b.c().execute("INSERT INTO mismatches(location_id, rel_path, expected, actual, found_at) VALUES('b', 'one.jpg', 'x', 'y', 'z')", []).unwrap();
+        assert!(b.format().is_err());
+        b.save_files().unwrap();
+        assert_eq!((b.stored().state.as_str(), b.hands.times.get()), ("short", 0));
+    }
+
+    #[test]
+    fn the_other_drive_is_away_for_good_or_comes_back_later() {
+        for formatted in [false, true] {
+            let b = Bench::new("vault");
+            b.fill();
+            b.job(true, Some("b"));
+            b.save_files().unwrap();
+            if formatted {
+                b.format().unwrap();
+            }
+            fs::rename(b.at("b"), b.at("b-away")).unwrap();
+            assert!(why(b.run(|r, j| r.call_off(j, false))).contains("connect Drive b"));
+            b.run(|r, j| r.call_off(j, true)).unwrap();
+            assert!(open_jobs(&b.c()).unwrap().is_empty());
+            fs::rename(b.at("b-away"), b.at("b")).unwrap();
+            let shown = tidy_held(&b.c(), &b.at("b"));
+            assert!(!b.at("b").join(HELD).exists());
+            if formatted {
+                assert_eq!(shown.len(), 1);
+                assert_eq!(b.read("b/From Drive a/loose.txt"), b"loose");
+            } else {
+                assert!(shown.is_empty() && b.on_b().iter().all(|r| r.starts_with(TRASH_DIR)));
+            }
+            assert_eq!(b.stored().state, "done");
+        }
+    }
+
+    #[test]
+    fn a_lost_catalog_does_not_hide_the_files() {
+        let b = Bench::new("vault");
+        b.fill();
+        b.job(true, Some("b"));
+        b.save_files().unwrap();
+        b.format().unwrap();
+        assert!(tidy_held(&b.c(), &b.at("b")).is_empty(), "the job goes on");
+        b.c().execute("DELETE FROM reformats", []).unwrap();
+        // Another computer's job is not ours to end.
+        let tag = b.at("b").join(HELD).join("job").join(TAG);
+        let mine = fs::read_to_string(&tag).unwrap();
+        fs::write(&tag, "Drive a\nsome-other-computer\n").unwrap();
+        assert!(tidy_held(&b.c(), &b.at("b")).is_empty());
+        fs::write(&tag, mine).unwrap();
+        assert_eq!(tidy_held(&b.c(), &b.at("b")).len(), 1);
+        assert_eq!(b.read("b/From Drive a/Pictures/one.jpg"), b"first");
+    }
+
+    #[test]
+    fn a_format_nobody_saw_the_end_of_goes_on() {
+        let b = Bench::new("vault");
+        b.fill();
+        b.job(true, Some("b"));
+        b.save_files().unwrap();
+        b.set("formatting");
+        b.hands.format(&b.stored(), "Drive a").unwrap();
+        // Something was put on it since. By size alone it is not taken for ours,
+        // and the job stays where it is.
+        b.put("a/stray.txt", b"stray");
+        assert!(b.run(|r, j| r.after_format(j, None)).is_err());
+        assert!(b.format().is_err());
+        assert_eq!((b.stored().state.as_str(), b.hands.times.get()), ("formatting", 1));
+        b.hands.is.set(Is::Same);
+        b.run(|r, j| r.after_format(j, None)).unwrap();
+        b.bring_back().unwrap();
+        b.is_whole();
+        assert_eq!(b.read("a/stray.txt"), b"stray");
+    }
+
+    #[test]
+    fn names_and_dates_that_would_be_missed() {
+        let b = Bench::new("vault");
+        b.put("a/mine.vbtmp", b"not the app's");
+        b.put(&format!("a/{}.vbtmp", "0a".repeat(16)), b"half a copy");
+        b.job(true, Some("b"));
+        b.save_files().unwrap();
+        assert_eq!(b.stored().files, 1);
+        b.format().unwrap();
+        b.bring_back().unwrap();
+        assert_eq!(b.read("a/mine.vbtmp"), b"not the app's");
+        // exFAT begins in 1980.
+        let old = |t| Item { rel: "old.txt".into(), size: 1, mtime: t };
+        assert!(why(fits_type(&[old(0)], &[], "exFAT")).contains("1980"));
+        assert!(fits_type(&[old(0)], &[], "NTFS").is_ok() && fits_type(&[old(T)], &[], "exFAT").is_ok());
+        let many: Vec<Item> = (0..40_000).map(|i| Item { rel: format!("Photos/{i}.jpg"), size: 1, mtime: T }).collect();
+        assert!(why(fits_type(&many, &[], "FAT32")).contains("one folder") && fits_type(&many, &[], "exFAT").is_ok());
+    }
+
+    #[test]
+    fn capitals_in_the_folder_of_a_device() {
+        let b = Bench::new("device");
+        fs::rename(b.at("a/to Backup"), b.at("a/x")).unwrap();
+        fs::rename(b.at("a/x"), b.at("a/To Backup")).unwrap();
+        b.c().execute("UPDATE locations SET root_path=?1 WHERE id='a'", params![b.at("a/To Backup").to_string_lossy()]).unwrap();
+        b.put("a/To Backup/y.jpg", b"to back up");
+        b.scan("a");
+        b.job(true, Some("b"));
+        b.save_files().unwrap();
+        b.format().unwrap();
+        b.bring_back().unwrap();
+        assert_eq!(b.read("a/to Backup/y.jpg"), b"to back up");
+        let hash: Option<String> = b.c().query_row("SELECT hash FROM files WHERE location_id='a' AND rel_path='y.jpg'", [], |r| r.get(0)).unwrap();
+        assert!(hash.is_some());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_names_the_partition() {
+        let c = format!("{}\\", std::env::var("SystemDrive").unwrap());
+        assert!(health::volume_name(&c).is_some_and(|n| n.starts_with("\\\\?\\Volume{")));
+        assert_eq!(health::volume_name(&c), health::volume_name(&c[..2]));
+        assert!(!health::has_no_file_system(&c) && !health::has_no_file_system("?:\\"));
     }
 
     #[test]

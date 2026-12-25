@@ -81,7 +81,8 @@ vault B:\Pictures\x.jpg          <- copied in a backup session, verified by chec
 6. **One job per hard disk, one full read at a time.** Copies, scans and checksums share one queue per physical disk (`lanes.rs`); parallel deep scans over USB have already caused Windows timeouts. A drive that connects gets the light scan only; full checksums are asked for or scheduled.
 7. **Eject at once, safely.** Eject stops the app's own work on the drive and asks Windows until it lets go; it never forces. Updating the record first is a choice (Drives, right-click), since every connection starts with a scan anyway.
 8. **Minimal vault traffic.** New files go to staging first; a vault is written in sessions, in batches, as rarely as the user chooses. Direct device-to-vault copies are the exception, never the default.
-9. **The catalog is a cache.** If it is lost or damaged, drives are recognised again from their markers and rescanned. Nothing on any drive depends on the catalog.
+9. **The catalog is a cache.** If it is lost or damaged, drives are recognised again from their markers and rescanned. Nothing on any drive depends on the catalog. The one exception lasts as long as a format does: which file waits where is noted there (the files themselves lie in plain folders with a note beside them).
+10. **No format while a file is only there.** A registered drive is wiped only when every file on it has a checked copy on another drive, looked at again right before (below).
 
 ## 6. Schedule and recommendations
 
@@ -167,6 +168,19 @@ Changing a choice withdraws open erases the other way round, so the two sides ne
 - **The drives and files a run was decided for** (`Places`, `as_decided`, `landed` in `engine.rs`). Work waits in line or for an answer, so before each file, and again right before anything is replaced or erased, the volumes must be the same ones and the destination what it was. The original of a move goes only when its copy is there, whole and written out. A mirror job that lost a drive clears nothing up.
 - **One kind of progress** (`meter.rs`): speed over 4 seconds, time left over a minute, what is read and written, and why nothing moves.
 
+### Name, type and format of a registered drive
+
+- **One name.** Renaming a whole drive also changes its label in Windows (cut to 32 characters on NTFS, 11 on exFAT and FAT32, without the characters Windows refuses); Windows may ask for an administrator. If it says no, the app's name stays and the drive's tools offer it again.
+- **Types**: NTFS, exFAT and, up to 32 GB, FAT32. Windows cannot make ext4 and could not show it; the owner chose to leave it out (2026-12-25).
+- **Keep my files** (`reformat.rs`): every file on the drive, also the app's trash there, is copied to `.vault-backup-held` on another connected vault and read back; the owner types the drive's name; the drive is formatted; the files are copied back, compared with their checksums and dates, and the copies go to the other drive's trash, purged by hand only.
+- **Start empty**: only files that another connected and scanned vault holds with the same content may go; that copy is read in full for it, whatever the record says, and one found damaged does not count. The others are counted, and can be copied to a vault first (`From <name>`). Until then the format is refused.
+- **Refused from the start**: anything unreadable, links, names that differ only in capitals or end in a dot or a space, a file too large, too old (before 1980) or encrypted for the new type, files that would not fit back, folders and drives that share the volume with another registered place, the Windows drive and the app's own.
+- **Right before the format** nothing else may work on the drives concerned (`ops::alone`). Then the drive is walked again and compared with the list, every copy is looked at, and the administrator process does all of that once more by itself, from the catalog, for this volume serial number only. A drive without a file system is formatted only when that process noted that it had begun, and it is the same partition.
+- **States** are in the catalog, written through to the disk: `saving`, `short` (files with nowhere to go yet), `ready` (waits for the name), `formatting`, `back`, `done`. After a crash in `formatting` the drive says what happened: the old serial number means nothing was done, a new volume on the same partition (or an empty one on the same disk) means the files go back. While they are away, scans, changes, layout checks and file commands leave the drive alone, so its record is not emptied.
+- **Calling it off** before the format sends the copies to the trash; after it, or when the drive is gone, they become a visible folder on the drive they are on. If the drive with the copies is away, the job can still be ended, and that is done when it comes back; so it is with files that a lost catalog no longer knows of.
+- **What is not kept**: Windows' Recycle Bin of the drive, dates and attributes of folders, and, when either drive is exFAT or FAT32, permissions and extra file streams.
+- A drive that is not registered is formatted with its typed name alone, as before.
+
 ### A backup session (vault connected)
 
 1. Full scan of the vault, record refreshed.
@@ -188,6 +202,7 @@ Changing a choice withdraws open erases the other way round, so the two sides ne
 | `planned`, `approvals`, `ready`, `fresh` | Copies planned by hand; what an approval was given for; what can be done now and the notice; which drives were scanned since they were connected. |
 | `apply` | Executes approved changes with temp-file copy, checksum verification and trash moves. |
 | `engine`, `stream`, `lanes`, `meter` | The one copy engine for changes, manual jobs and the copier; copying a large file while hashing it; the queue per disk; speed and time left. |
+| `drives`, `reformat`, `worker` | Label, check, convert and format; bringing a drive's files to safety and back around a format; the administrator process, which asks every guard again. |
 | `schedule` (new) | Computes the next recommendation date, builds the recommendation, raises notifications. |
 | `sessions` (new) | Backup session log. |
 | `db` | SQLite catalog, schema migrations, integrity check and quarantine. |
@@ -200,7 +215,7 @@ Why Rust + Tauri: file hashing and walking millions of files need native speed a
 | Page | Purpose |
 |---|---|
 | **Overview** | Next recommendation date; "what a backup session needs now": which vault, which device or staging drive, how many files and bytes; drives connected; last sessions. |
-| **Drives & vaults** | Every known drive with role, online status, free space, last scan, last session; change role; scan; check folders; safe disconnect. |
+| **Drives & vaults** | Every known drive with role, online status, free space, last scan, last session; change role; scan; check folders; name, check, type and format; safe disconnect. |
 | **Pending changes** | One list for all drives, one row per folder with every drive it is on. *Keep on* picks the drive that keeps it (the recommended one by default, another vault with what it would leave free, or all of them); approve / reject / undo; apply with progress. |
 | **Sessions** (new) | History of backup sessions and the Sunday recommendations. |
 | **Catalog** | Search across all records, online or not: "where is this file?" |
@@ -221,6 +236,7 @@ Prompts (modal, one at a time): new drive role, scan now, what the connected dri
 - `actions` (pending changes): kind, target location, target path, source location, source path, reason, status, decided at, result, error, what is known of the two files, and the size, date and checksum of both when it was approved.
 - `keep_pairs`: two folders and the one that keeps its copies.
 - `keep_files`: the same file by file; `fetch` while the copy that stays has yet to be made.
+- `reformats`, `reformat_files`: a format that is not over: the drive, its old and new serial number, where its files wait and how far it is; one row per file with size, date, checksum and place. The rows of files go when it is over.
 - `sessions` (new): vault, started, finished, copied, replaced, erased, bytes, failures.
 - `schedule` (new): rule (1st and 3rd Sunday), last recommendation, last dismissed.
 - `folder_vaults` (new): standard folder → assigned vault (the remembered default per folder).
@@ -234,6 +250,7 @@ Prompts (modal, one at a time): new drive role, scan now, what the connected dri
 | Wrong "newest" decision because two devices' clocks differ, or FAT's 2-second timestamps | 2-second tolerance; when size and checksum are equal nothing is proposed; the user sees both dates before approving. An older file on another vault is never proposed for erasing. |
 | Same file name, different content | Checksums decide, not names. |
 | A vault dies (no RAID, one copy per file) | Accepted for everything except `Documents`, which has its second copy in OneDrive. Staging keeps its copy until the vault copy is verified; devices keep their files. |
+| A format goes wrong half-way (power, cable, refused prompt, a drive that dies) | Every file is on the other drive, checked, before the format, and stays there until it is back and checked. The job goes on where it was, on every page; the files can also be left where they are. |
 | Accidental erase approval | Erase is a move to the vault's trash; trash is listed and restorable; purge is a separate explicit action. |
 | Catalog damaged or lost | Integrity check at startup; damaged file moved aside; drives re-adopted from markers; everything rescannable. |
 | Drive letters change | Markers identify drives, not letters; a run also holds on to the volume serial numbers it started with, so a drive that takes a letter meanwhile is never written to. |

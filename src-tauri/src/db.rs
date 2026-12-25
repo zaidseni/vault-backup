@@ -1479,7 +1479,7 @@ pub fn drive_history(c: &Connection, location_id: &str, limit: i64) -> Result<Ve
               FROM runs r JOIN jobs j ON j.id = r.job_id WHERE j.source_location_id = ?1 OR j.dest_location_id = ?1
             UNION ALL
             SELECT updated_at, 'format', 'Formatted as ' || fs || ' (was ' || old_fs || ')' || (CASE WHEN keep = 1 THEN ', ' || files || ' files kept' ELSE '' END)
-              FROM reformats WHERE location_id = ?1 AND state = 'done' AND new_serial IS NOT NULL
+              FROM reformats WHERE location_id = ?1 AND state IN ('done', 'left') AND new_serial IS NOT NULL
             UNION ALL
             SELECT changed_at, 'role', 'Role changed: ' || old_kind || ' to ' || new_kind FROM role_history WHERE location_id = ?1
          ) ORDER BY at DESC LIMIT ?2",

@@ -200,6 +200,11 @@ pub fn run_job(job: WorkerJob) -> WorkerResult {
             if let Err(e) = crate::drives::guard(conn.as_ref(), &op, typed.as_deref()) {
                 return WorkerResult { ok: false, message: format!("refused: {e}"), ..Default::default() };
             }
+            if let crate::drives::DriveOp::Format { job: Some(id), .. } = &op {
+                if let Err(e) = crate::reformat::begin(id) {
+                    return WorkerResult { ok: false, message: e.to_string(), ..Default::default() };
+                }
+            }
             match crate::drives::run(&op) {
                 Ok(msg) => WorkerResult { ok: true, message: msg, ..Default::default() },
                 Err(e) => WorkerResult { ok: false, message: e.to_string(), ..Default::default() },
@@ -216,7 +221,7 @@ pub fn run_job(job: WorkerJob) -> WorkerResult {
     }
 }
 
-fn jobs_dir() -> Result<PathBuf> {
+pub fn jobs_dir() -> Result<PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
     let dir = base.join("vault-backup").join("worker");
     fs::create_dir_all(&dir)?;

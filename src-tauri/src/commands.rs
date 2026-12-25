@@ -577,7 +577,15 @@ pub fn check_layout(app: AppHandle, state: State<AppState>, location_id: String)
         return Err(format!("'{}' is offline.", loc.name));
     }
     ops::may_change(&app, &Path::new(&loc.root_path).join(locations::MARKER))?;
-    ops::lay_out(&app, &loc).map_err(err)
+    let r = ops::lay_out(&app, &loc).map_err(err)?;
+    if ops::sorting_unlisted(&conn, &loc, &r.moved) {
+        drop(conn);
+        // Already being scanned: that scan sorts and lists it too.
+        if let Err(e) = ops::start_scan(&app, loc, false) {
+            eprintln!("no scan after sorting: {e}");
+        }
+    }
+    Ok(r)
 }
 
 #[tauri::command(async)]

@@ -1256,6 +1256,13 @@ pub fn forget_moved(c: &Connection, location_id: &str, name: &str) -> Result<usi
     )?)
 }
 
+/// What the record of a location has at its top: names of files and folders.
+pub fn top_names(c: &Connection, location_id: &str) -> Result<Vec<String>> {
+    let mut st = c.prepare("SELECT DISTINCT CASE WHEN instr(rel_path, '/') > 0 THEN substr(rel_path, 1, instr(rel_path, '/') - 1) ELSE rel_path END FROM files WHERE location_id = ?1")?;
+    let rows = st.query_map(params![location_id], |r| r.get(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 /// Changes the owner asked for directly (Library erases): pending rows the
 /// planner keeps across rebuilds until the file they concern leaves the
 /// catalog. A row the planner already proposes keeps its decision.

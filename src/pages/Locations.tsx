@@ -395,7 +395,7 @@ function DrivePanel({ l, store }: { l: Location; store: Store }) {
       const r = await api.checkLayout(l.id);
       const parts = [];
       if (r.created.length) parts.push(`created ${r.created.join(", ")}`);
-      if (r.moved.length) parts.push(`moved ${r.moved.length} item(s) into Unprocessed`);
+      if (r.moved.length) parts.push(`moved ${r.moved.length} item(s) into Unprocessed, scanning it now`);
       store.toast(parts.length ? `${l.name}: ${parts.join("; ")}` : `${l.name}: folders are in order`, "success");
     } catch (e) {
       store.toast(errorText(e), "error");

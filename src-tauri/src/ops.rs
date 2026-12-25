@@ -245,6 +245,17 @@ pub fn lay_out(app: &AppHandle, loc: &Location) -> anyhow::Result<LayoutReport> 
     Ok(r)
 }
 
+/// Does a device need a scan because its files were sorted? Yes when `moved`
+/// says so now, and when an earlier sorting was never followed by a whole
+/// scan: the record still has things outside the standard folders that are
+/// not there any more, and the plan would ask about files nobody can find.
+pub fn sorting_unlisted(c: &rusqlite::Connection, loc: &Location, moved: &[String]) -> bool {
+    let root = std::path::Path::new(&loc.root_path);
+    loc.kind == crate::roles::DEVICE
+        && (!moved.is_empty()
+            || db::top_names(c, &loc.id).unwrap_or_default().iter().any(|n| !crate::layout::is_standard(n) && matches!(root.join(n).try_exists(), Ok(false))))
+}
+
 /// Files put into "to Backup" since the drive came are sorted before they
 /// are listed, not only when it connects. Never under a copy that reads them;
 /// a folder that is still being filled is in use, and stays for the next scan.
@@ -561,11 +572,14 @@ pub fn on_attached(app: &AppHandle, loc: &Location, connected: Option<std::time:
     // Unfinished copies (drive pulled, power lost) and old trash go with the
     // scan: finding them takes a look at the whole drive, which is most of
     // the wait on one that just connected, and the scan shows how far it is.
-    let auto = crate::roles::auto_scan(&loc.kind) && !settings.as_ref().is_some_and(|s| s.pause_auto_scans);
+    let paused = settings.as_ref().is_some_and(|s| s.pause_auto_scans);
+    // A device is scanned by itself when its files were just sorted.
+    let sorted = !paused && report.as_ref().is_some_and(|r| app.try_state::<AppState>().and_then(|s| s.db.conn().ok()).is_some_and(|c| sorting_unlisted(&c, loc, &r.moved)));
+    let auto = crate::roles::auto_scan(&loc.kind) && !paused;
     // Approved work waits for this drive: it is looked at first, whatever
     // the role or the pause, and the notice follows (see `ready`).
     let work = connected.is_some() && app.try_state::<AppState>().and_then(|s| s.db.conn().ok()).and_then(|c| crate::approvals::has_work(&c, &loc.id).ok()).unwrap_or(false);
-    if auto || work {
+    if auto || work || sorted {
         // A vault whose full verification is overdue gets it now, on the
         // schedule from Settings, instead of the usual scan.
         let verify = auto
@@ -610,4 +624,42 @@ pub fn auto_scans_paused(app: &AppHandle) -> bool {
         .and_then(|s| s.db.conn().ok())
         .and_then(|c| crate::schedule::settings(&c).ok())
         .is_some_and(|s| s.pause_auto_scans)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_sorted_device_needs_a_scan_until_its_record_follows() {
+        let dir = std::env::temp_dir().join(format!("vault-backup-sorted-{}", uuid::Uuid::new_v4()));
+        let root = dir.join("to Backup");
+        std::fs::create_dir_all(root.join("Trip")).unwrap();
+        std::fs::write(root.join("Trip/a.jpg"), b"a").unwrap();
+        let dbh = db::Db::open(&dir.join("data")).unwrap();
+        let c = dbh.conn().unwrap();
+        let at = |id: &str, kind: &str| Location { id: id.into(), name: id.into(), kind: kind.into(), root_path: root.to_string_lossy().into(), online: true, created_at: db::now(), ..Default::default() };
+        let (d, v) = (at("d", "device"), at("v", "vault"));
+        for l in [&d, &v] {
+            db::insert_location(&c, l).unwrap();
+            for f in ["Trip/a.jpg", "pictures/b.jpg"] {
+                db::upsert_file(&c, &l.id, f, 1, 1_600_000_000, None, "s").unwrap();
+            }
+        }
+        // On record where it is, though outside the standard folders (it could
+        // not be moved): no scan each time the drive comes.
+        assert!(!sorting_unlisted(&c, &d, &[]));
+
+        let moved = crate::roles::layout_for("device", &root).unwrap().moved;
+        assert_eq!(moved, ["Trip"]);
+        assert!(sorting_unlisted(&c, &d, &moved), "just sorted");
+        assert!(sorting_unlisted(&c, &d, &[]), "sorted earlier, and the scan never finished");
+        assert!(!sorting_unlisted(&c, &v, &[]), "only devices are sorted");
+
+        c.execute("UPDATE files SET rel_path = 'Unprocessed/Trip/a.jpg' WHERE rel_path = 'Trip/a.jpg'", []).unwrap();
+        assert!(!sorting_unlisted(&c, &d, &[]), "the record follows");
+        drop(c);
+        drop(dbh);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -41,22 +41,51 @@ pub fn list_dir(conn: &Connection, path: &str) -> Result<DirListing> {
     let (id, rel) = parse(path)?;
     let loc = db::get_location(conn, &id)?.ok_or_else(|| anyhow!("This drive is no longer registered"))?;
     let depth = if rel.is_empty() { 0 } else { rel.len() + 1 };
-    let mut folders: BTreeMap<String, String> = BTreeMap::new();
+    let mut folders: BTreeMap<String, (String, i64, i64)> = BTreeMap::new();
     let mut files: Vec<DirEntry> = Vec::new();
     for f in under(conn, &id, &rel)? {
         let below = f.0.get(depth..).unwrap_or("");
         match below.split_once('/') {
             Some((dir, _)) => {
-                folders.entry(dir.to_lowercase()).or_insert_with(|| dir.to_string());
+                let sum = folders.entry(dir.to_lowercase()).or_insert_with(|| (dir.to_string(), 0, 0));
+                sum.1 += 1;
+                sum.2 += f.1.size;
             }
-            None => files.push(DirEntry { name: below.to_string(), path: virtual_path(&id, &f.0), is_dir: false, size: f.1.size, mtime: f.1.mtime, hidden: below.starts_with('.'), location_id: None, away: true }),
+            None => files.push(DirEntry { name: below.to_string(), path: virtual_path(&id, &f.0), is_dir: false, size: f.1.size, mtime: f.1.mtime, hidden: below.starts_with('.'), location_id: None, away: true, files: None }),
         }
     }
     files.sort_by_key(|f| f.name.to_lowercase());
     let at = |name: &str| virtual_path(&id, &if rel.is_empty() { name.to_string() } else { format!("{rel}/{name}") });
-    let entries = folders.into_values().map(|name| DirEntry { path: at(&name), hidden: name.starts_with('.'), name, is_dir: true, size: 0, mtime: 0, location_id: None, away: true }).chain(files).collect();
+    let entries = folders.into_values().map(|(name, files, size)| DirEntry { path: at(&name), hidden: name.starts_with('.'), name, is_dir: true, size, mtime: 0, location_id: None, away: true, files: Some(files) }).chain(files).collect();
     let up = if rel.is_empty() { String::new() } else { virtual_path(&id, parent(&rel)) };
-    Ok(DirListing { path: virtual_path(&id, &rel), parent: Some(up), entries, away: Some(loc.name) })
+    Ok(DirListing { path: virtual_path(&id, &rel), parent: Some(up), entries, away: Some(loc.name), free: loc.free_bytes })
+}
+
+/// What the record has below each folder in `rel`: its name in lower case,
+/// the files and their bytes.
+pub fn sums(conn: &Connection, id: &str, rel: &str) -> Result<std::collections::HashMap<String, (i64, i64)>> {
+    let from = if rel.is_empty() { String::new() } else { format!("{rel}/") };
+    // '0' is what comes after '/': everything that starts with the folder.
+    let to = if rel.is_empty() { "\u{10FFFF}".to_string() } else { format!("{rel}0") };
+    let mut st = conn.prepare_cached("SELECT rel_path, size FROM files WHERE location_id = ?1 AND rel_path >= ?2 AND rel_path < ?3")?;
+    let mut rows = st.query(params![id, from, to])?;
+    let mut out = std::collections::HashMap::new();
+    while let Some(r) = rows.next()? {
+        let path = r.get_ref(0)?.as_str()?;
+        if let Some((dir, _)) = path.get(from.len()..).and_then(|p| p.split_once('/')) {
+            let sum: &mut (i64, i64) = out.entry(dir.to_lowercase()).or_default();
+            sum.0 += 1;
+            sum.1 += r.get::<_, i64>(1)?;
+        }
+    }
+    Ok(out)
+}
+
+/// Files and bytes at or below a path, by the record.
+pub fn below(conn: &Connection, id: &str, rel: &str) -> Result<(i64, i64)> {
+    Ok(conn
+        .prepare_cached("SELECT COUNT(*), COALESCE(SUM(size), 0) FROM files WHERE location_id = ?1 AND (rel_path = ?2 OR (rel_path >= ?2 || '/' AND rel_path < ?2 || '0'))")?
+        .query_row(params![id, rel], |r| Ok((r.get(0)?, r.get(1)?)))?)
 }
 
 /// The files in a folder and below it.
@@ -78,7 +107,7 @@ fn file(conn: &Connection, id: &str, rel: &str) -> Result<Option<(String, Seen)>
 }
 
 /// The registered drive a path is on, and the path there.
-fn place<'a>(locs: &'a [Location], path: &str) -> Result<(&'a Location, String)> {
+pub fn place<'a>(locs: &'a [Location], path: &str) -> Result<(&'a Location, String)> {
     if is_virtual(path) {
         let (id, rel) = parse(path)?;
         let l = locs.iter().find(|l| l.id == id).ok_or_else(|| anyhow!("This drive is no longer registered"))?;

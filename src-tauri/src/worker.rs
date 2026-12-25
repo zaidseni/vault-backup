@@ -11,7 +11,7 @@ use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64};
+use std::sync::atomic::AtomicBool;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -131,7 +131,9 @@ pub fn run_job(job: WorkerJob) -> WorkerResult {
                     dst: PathBuf::from(&it.dst),
                     size: it.size,
                     mtime: it.mtime,
+                    name: it.src.clone(),
                     check: None,
+                    sure: is_move,
                     known_hash: None,
                     on_existing: OnExisting::Trash { root: root.clone(), stamp: stamp.clone() },
                 })
@@ -139,7 +141,7 @@ pub fn run_job(job: WorkerJob) -> WorkerResult {
             let opts = EngineOptions { verify, ..EngineOptions::default() };
             let cancel = AtomicBool::new(false);
             let pause = AtomicBool::new(false);
-            let bytes = AtomicI64::new(0);
+            let bytes = crate::meter::Meter::default();
             let mut r = WorkerResult::default();
             engine::run_copies(tasks, &opts, &cancel, &pause, &bytes, |event| {
                 if let Some(o) = event {

@@ -11,7 +11,7 @@ use anyhow::{bail, Result};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -222,6 +222,8 @@ fn execute(
                     (dst_path, dst_rel)
                 };
                 tasks.push(CopyTask {
+                    name: w.rel.clone(),
+                    sure: false,
                     tag: Planned { rel: w.rel.clone(), src_rel, dst_rel, size: w.size, mtime: w.mtime },
                     src: w.path.clone(),
                     dst: dst_file,
@@ -271,13 +273,12 @@ fn execute(
     }
 
     let base_bytes = prog.bytes_done;
-    let moved = AtomicI64::new(0);
+    let moved = crate::meter::Meter::default();
     let mut db_error: Option<anyhow::Error> = None;
     let mut denied: Vec<CopyItem> = Vec::new();
     let mut last_flush = Instant::now();
     engine::run_copies(tasks, opts, cancel, pause, &moved, |event| {
         if let Some(o) = event {
-            prog.current = o.tag.rel.clone();
             match o.result {
                 Ok(c) => {
                     prog.copied += 1;
@@ -303,8 +304,8 @@ fn execute(
             }
             prog.files_done += 1;
         }
-        prog.bytes_done = base_bytes + moved.load(Ordering::Relaxed);
         if last_emit.elapsed() > EMIT_EVERY {
+            moved.fill(prog, base_bytes, pause.load(Ordering::Relaxed));
             emit(app, prog);
             last_emit = Instant::now();
         }
@@ -316,7 +317,7 @@ fn execute(
     if let Some(e) = db_error {
         return Err(e);
     }
-    prog.bytes_done = base_bytes + moved.load(Ordering::Relaxed);
+    moved.fill(prog, base_bytes, true);
     prog.current.clear();
 
     // Phase 3: mirror mode moves files that no longer exist at the source

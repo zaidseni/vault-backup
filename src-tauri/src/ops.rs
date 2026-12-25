@@ -168,7 +168,7 @@ fn scan_then(app: &AppHandle, loc: Location, mode: scan::ScanMode, connected: Op
         return Err(format!("'{}' is receiving changes right now; the scan can run when that is done.", loc.name));
     }
     let key = format!("scan:{}", loc.id);
-    let cancel = register_with(app, &key, vec![loc.root_path.clone()])?.cancel;
+    let OpFlags { cancel, pause, .. } = register_with(app, &key, vec![loc.root_path.clone()])?;
     let app2 = app.clone();
     let key2 = key.clone();
     std::thread::spawn(move || {
@@ -176,7 +176,7 @@ fn scan_then(app: &AppHandle, loc: Location, mode: scan::ScanMode, connected: Op
         // The plan is rebuilt (and a device's report sent) as soon as the
         // walk is written, through the sink; the rebuild here folds in the
         // checksums a deep scan added after that.
-        scan::scan_tidying(&db, &app2, &key2, &loc, mode, connected, cancel.clone());
+        scan::scan_tidying(&db, &app2, &key2, &loc, mode, connected, cancel.clone(), pause);
         if !cancel.load(Ordering::Relaxed) {
             after(&loc);
         } else {
@@ -242,12 +242,12 @@ fn erase_old_copies(app: &AppHandle, ids: &[i64]) {
 
 pub fn start_hash_candidates(app: &AppHandle) -> Result<String, String> {
     let key = "hash-candidates".to_string();
-    let cancel = register(app, &key)?.cancel;
+    let OpFlags { cancel, pause, .. } = register(app, &key)?;
     let app2 = app.clone();
     let key2 = key.clone();
     std::thread::spawn(move || {
         let db = app2.state::<AppState>().db.clone();
-        scan::hash_candidates(&db, &app2, &key2, cancel);
+        scan::hash_candidates(&db, &app2, &key2, cancel, pause);
         unregister(&app2, &key2);
         rebuild_plan(&app2);
     });

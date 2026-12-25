@@ -518,11 +518,12 @@ fn each_copy_is_checked_again_when_its_turn_comes() {
     db::set_actions_status_for_vault(&b.c(), "v", "pending", "approved").unwrap();
     let (db, id) = (b.db.clone(), b.one("Pictures/1-rejected.jpg").id);
     let (taken, edited) = (b.at("v", "Pictures/2-taken.jpg"), b.at("a", "Pictures/3-edited.jpg"));
-    // Held in the middle of the first file until the owner has done all that.
+    // Held before the first file until the owner has done all that.
     let pause = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     let go_on = pause.clone();
     let sink = During(std::sync::Once::new(), move || {
         db::set_actions_status(&db.conn().unwrap(), &[id], "rejected").unwrap();
+        fs::create_dir_all(taken.parent().unwrap()).unwrap();
         fs::write(&taken, b"mine").unwrap();
         fs::write(&edited, b"edited meanwhile").unwrap();
         go_on.store(false, std::sync::atomic::Ordering::Relaxed);

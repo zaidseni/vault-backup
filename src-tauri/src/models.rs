@@ -766,7 +766,10 @@ pub struct ScanProgress {
     pub hash_bytes_done: i64,
     #[serde(default)]
     pub hash_bytes_total: i64,
-    /// Bytes per second over the checksum phase so far; 0 until known.
+    /// The letter of the drive other work has, while waiting for it.
+    #[serde(default)]
+    pub drive: String,
+    /// Bytes per second over the last seconds; 0 until known.
     #[serde(default)]
     pub rate: i64,
     /// Seconds the checksum phase still needs at that rate.
@@ -794,6 +797,41 @@ pub struct JobProgress {
     pub returned: i64,
     pub done: bool,
     pub status: String,
+    /// Bytes per second over the last seconds; 0 until known.
+    pub rate: i64,
+    pub eta_secs: Option<i64>,
+    /// All there is to do: bytes to copy and bytes to read back.
+    pub work_done: i64,
+    pub work_total: i64,
+    /// The file it is at.
+    pub current_size: i64,
+    pub current_done: i64,
+    /// What it is doing, or why nothing moves: "" (copying) | "checking" |
+    /// "busy" (other work has `drive`) | "gone" (`drive` went away) | "quiet"
+    /// (the drive does not answer).
+    pub step: String,
+    /// A drive letter, `E:\`.
+    pub drive: String,
+    /// Copies started by hand: the folder they go to, whether the originals
+    /// go, and what was chosen (the first ones).
+    pub to: String,
+    pub moving: bool,
+    pub items: Vec<ProgressItem>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ProgressItem {
+    pub name: String,
+    pub is_dir: bool,
+}
+
+/// How much was chosen to copy.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Measure {
+    pub files: i64,
+    pub bytes: i64,
+    /// Looking further would take too long: at least this much.
+    pub more: bool,
 }
 
 /// A change the planner proposes for one vault. `kind` is "copy" (file is
@@ -1153,6 +1191,10 @@ pub struct DirEntry {
     /// On a drive that is not connected: shown from the catalog.
     #[serde(default)]
     pub away: bool,
+    /// Files in a folder and below it, by the last scan (`size` is theirs);
+    /// `None` when that is not known.
+    #[serde(default)]
+    pub files: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1163,6 +1205,9 @@ pub struct DirListing {
     /// The name of the drive, when it is not connected.
     #[serde(default)]
     pub away: Option<String>,
+    /// Free on the drive this folder is on.
+    #[serde(default)]
+    pub free: Option<i64>,
 }
 
 /// What became of a copy or move planned by hand (see `planned`).

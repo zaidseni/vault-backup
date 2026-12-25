@@ -263,6 +263,13 @@ pub fn list_dir(state: State<AppState>, path: String) -> CmdResult<DirListing> {
     crate::files::list_dir(&conn, &path).map_err(err)
 }
 
+/// How many files a selection holds, and how much.
+#[tauri::command(async)]
+pub fn measure(state: State<AppState>, paths: Vec<String>) -> CmdResult<Measure> {
+    let conn = state.db.conn().map_err(err)?;
+    crate::files::measure(&conn, &paths).map_err(err)
+}
+
 #[tauri::command(async)]
 pub fn make_dir(parent: String, name: String) -> CmdResult<String> {
     crate::files::make_dir(&parent, &name).map_err(err)

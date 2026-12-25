@@ -7,17 +7,19 @@
 //! Also the conflict policy shared by backups, manual jobs and the Files
 //! page (§4.1): what to do when a file is already at the destination.
 
+use crate::lanes::{self, Turn};
 use crate::locations::TRASH_DIR;
+use crate::meter::{Hold, Meter};
 use crate::scan::Cancelled;
 use crate::twins;
 use anyhow::{anyhow, bail, Result};
 use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// FAT and exFAT store timestamps with 2 second granularity.
 pub const MTIME_TOLERANCE: i64 = 2;
@@ -167,11 +169,16 @@ pub struct CopyOptions {
     pub known_src_hash: Option<String>,
     pub on_existing: OnExisting,
     pub check: Option<Check>,
+    /// The unfinished copy's name, when it may be tried again.
+    pub tmp: Option<PathBuf>,
 }
+
+/// From here on a verified copy is read once, past the cache.
+const READ_ONCE: u64 = 64 << 20;
 
 impl Default for CopyOptions {
     fn default() -> Self {
-        CopyOptions { verify: true, unbuffered_over: 1 << 30, known_src_hash: None, on_existing: OnExisting::Remove, check: None }
+        CopyOptions { verify: true, unbuffered_over: 1 << 30, known_src_hash: None, on_existing: OnExisting::Remove, check: None, tmp: None }
     }
 }
 
@@ -315,22 +322,42 @@ fn human(bytes: u64) -> String {
     }
 }
 
+fn tmp_for(dst: &Path) -> PathBuf {
+    dst.with_file_name(format!("{}.vbtmp", uuid::Uuid::new_v4().simple()))
+}
+
+/// Bytes that went by: written to the copy, or read back from it.
+#[derive(Debug, Clone, Copy)]
+pub enum Moved {
+    Copied(i64),
+    Checked(i64),
+}
+
+#[cfg(test)]
+pub fn copy_file(src: &Path, dst: &Path, mtime: i64, opts: &CopyOptions, cancel: &AtomicBool, pause: &AtomicBool, mut on_progress: impl FnMut(i64)) -> Result<Copied> {
+    copy_telling(src, dst, mtime, opts, cancel, pause, &mut |m| {
+        if let Moved::Copied(n) = m {
+            on_progress(n)
+        }
+    })
+}
+
 /// Copy `src` to `dst` through a `.vbtmp` file next to it, preserving the
-/// modified time, then verify. `on_progress` receives bytes as they move.
-pub fn copy_file(
+/// modified time, then verify. `tell` receives bytes as they move.
+fn copy_telling(
     src: &Path,
     dst: &Path,
     mtime: i64,
     opts: &CopyOptions,
     cancel: &AtomicBool,
     pause: &AtomicBool,
-    mut on_progress: impl FnMut(i64),
+    tell: &mut dyn FnMut(Moved),
 ) -> Result<Copied> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
     }
     // A name of its own: two copies to one place never write into each other.
-    let tmp = dst.with_file_name(format!("{}.vbtmp", uuid::Uuid::new_v4().simple()));
+    let tmp = opts.tmp.clone().unwrap_or_else(|| tmp_for(dst));
     if same_file(src, dst) {
         bail!("the source and the destination are the same file");
     }
@@ -356,7 +383,15 @@ pub fn copy_file(
         let _ = remove_file_force(&tmp);
         Err(e)
     };
-    if let Err(e) = raw_copy(src, &tmp, size >= opts.unbuffered_over, cancel, pause, &mut on_progress) {
+    // Large files are read once: their checksum is taken on the way. Small
+    // ones go through Windows, and reading them again comes from memory.
+    let mut on_the_way = None;
+    let copied = if opts.verify && size >= opts.unbuffered_over.min(READ_ONCE) && crate::stream::is_plain(src, &src_md) {
+        crate::stream::copy(src, &tmp, &src_md, cancel, pause, &mut |n| tell(Moved::Copied(n))).map(|h| on_the_way = h)
+    } else {
+        raw_copy(src, &tmp, size >= opts.unbuffered_over, cancel, pause, &mut |n| tell(Moved::Copied(n)))
+    };
+    if let Err(e) = copied {
         return fail(e);
     }
     // Windows copies the read-only attribute along; clear it on the temp
@@ -384,18 +419,22 @@ pub fn copy_file(
     // Guard 3: the content matches, checked before anything at the
     // destination is touched.
     let hash = if opts.verify {
-        let dst_hash = match hash_path_cancellable(&tmp, cancel, pause) {
+        // From the disk itself, not from what Windows still has in memory.
+        let dst_hash = match crate::stream::hash_from_disk(&tmp, cancel, pause, &mut |n| tell(Moved::Checked(n))) {
             Ok(h) => h,
             Err(e) => return fail(e),
         };
-        let src_hash = match &opts.known_src_hash {
-            Some(h) => h.clone(),
+        let read = on_the_way.is_some();
+        let src_hash = match on_the_way.or_else(|| opts.known_src_hash.clone()) {
+            Some(h) => h,
             None => match hash_path_cancellable(src, cancel, pause) {
                 Ok(h) => h,
                 Err(e) => return fail(e),
             },
         };
-        if src_hash != dst_hash {
+        // What was just read has to agree with the record as well.
+        let as_recorded = !read || opts.known_src_hash.as_ref().is_none_or(|h| *h == src_hash);
+        if src_hash != dst_hash || !as_recorded {
             return fail(anyhow!("checksum mismatch after copy (the bad copy was removed, the destination is untouched)"));
         }
         Some(dst_hash)
@@ -461,6 +500,11 @@ fn set_mtime(path: &Path, mtime: i64) -> std::io::Result<()> {
 /// BLAKE3 of a whole file, read in chunks so Stop and Pause work during the
 /// verification of a large file.
 pub fn hash_path_cancellable(path: &Path, cancel: &AtomicBool, pause: &AtomicBool) -> Result<String> {
+    hash_path_telling(path, cancel, pause, &mut |_| {})
+}
+
+/// `hash_path_cancellable` that also says how many bytes went by.
+pub fn hash_path_telling(path: &Path, cancel: &AtomicBool, pause: &AtomicBool, tell: &mut dyn FnMut(i64)) -> Result<String> {
     use std::io::Read;
     let mut f = fs::File::open(path)?;
     let mut hasher = blake3::Hasher::new();
@@ -477,6 +521,7 @@ pub fn hash_path_cancellable(path: &Path, cancel: &AtomicBool, pause: &AtomicBoo
             break;
         }
         hasher.update_rayon(&buf[..n]);
+        tell(n as i64);
     }
     Ok(hasher.finalize().to_hex().to_string())
 }
@@ -556,7 +601,7 @@ fn raw_copy(src: &Path, tmp: &Path, unbuffered: bool, cancel: &AtomicBool, pause
 
 /// `\\?\C:\...` form, so paths longer than 260 characters work in raw calls.
 #[cfg(windows)]
-fn wide_verbatim(path: &Path) -> Vec<u16> {
+pub fn wide_verbatim(path: &Path) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
     let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let s = abs.to_string_lossy().to_string();
@@ -614,6 +659,8 @@ impl Default for EngineOptions {
 
 pub struct CopyTask<T> {
     pub tag: T,
+    /// What the owner sees while it is copied.
+    pub name: String,
     pub src: PathBuf,
     pub dst: PathBuf,
     pub size: i64,
@@ -621,6 +668,8 @@ pub struct CopyTask<T> {
     pub known_hash: Option<String>,
     pub on_existing: OnExisting,
     pub check: Option<Check>,
+    /// Read back whatever the settings say: something is erased for it.
+    pub sure: bool,
 }
 
 pub struct CopyOutcome<T> {
@@ -632,61 +681,226 @@ pub struct CopyOutcome<T> {
     pub result: Result<Copied>,
 }
 
+/// A drive was pulled, or stopped answering, and did not come back in time.
+#[derive(Debug)]
+pub struct DriveGone(pub String);
+impl std::fmt::Display for DriveGone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} went away", self.0)
+    }
+}
+impl std::error::Error for DriveGone {}
+
+/// A spinning disk reads files from here on one at a time: long enough to be
+/// worth its own turn (the scanner uses the same measure).
+const BIG_ON_SPINNING: u64 = 8 << 20;
+/// How long a copy waits for a drive that went away. Not for ever: work left
+/// running overnight has to come to an end.
+const COMES_BACK: Duration = Duration::from_secs(30 * 60);
+/// Nothing moved for this long: worth telling.
+const QUIET: Duration = Duration::from_secs(20);
+
+#[cfg(not(test))]
+fn drive_of(p: &Path) -> PathBuf {
+    crate::files::drive_root(p)
+}
+/// In tests a folder called `pulled-…` plays a drive that can go away.
+#[cfg(test)]
+fn drive_of(p: &Path) -> PathBuf {
+    p.ancestors().find(|a| a.file_name().is_some_and(|n| n.to_string_lossy().starts_with("pulled-"))).map_or_else(|| crate::files::drive_root(p), Path::to_path_buf)
+}
+
+/// The volumes a batch works on, as they were when it started.
+struct Places(Vec<(PathBuf, Option<String>)>);
+
+impl Places {
+    fn of<T>(tasks: &[CopyTask<T>]) -> Places {
+        let mut out: Vec<(PathBuf, Option<String>)> = Vec::new();
+        for p in tasks.iter().flat_map(|t| [&t.src, &t.dst]) {
+            let root = drive_of(p);
+            if !out.iter().any(|(r, _)| *r == root) {
+                let serial = crate::health::volume_serial(&root.to_string_lossy());
+                out.push((root, serial));
+            }
+        }
+        Places(out)
+    }
+
+    /// The same volume, not another drive that got its letter.
+    fn there(&self, root: &Path) -> bool {
+        self.0.iter().find(|(r, _)| r == root).is_none_or(|(r, was)| r.is_dir() && (was.is_none() || crate::health::volume_serial(&r.to_string_lossy()) == *was))
+    }
+
+    fn gone(&self, paths: [&Path; 2]) -> Option<PathBuf> {
+        paths.into_iter().map(drive_of).find(|r| !self.there(r))
+    }
+}
+
+/// Errors that come from the drive or its cable, not from the file.
+fn is_drive_error(e: &anyhow::Error) -> bool {
+    // Not ready, bad unit, general failure, no such device, timeout, volume
+    // changed, device I/O error, not connected, device gone.
+    const CODES: [i32; 10] = [20, 21, 31, 55, 121, 433, 1006, 1117, 1167, 1617];
+    e.chain().filter_map(|c| c.downcast_ref::<std::io::Error>()).filter_map(|io| io.raw_os_error()).any(|c| CODES.contains(&c))
+}
+
 /// Copy every task, small files on `parallel` workers and large files one
-/// at a time. `on_event` runs on the calling thread: `Some(outcome)` as each
-/// file finishes, `None` about three times a second so progress can be
-/// shown; `bytes_done` grows as bytes move.
+/// at a time, when it is this batch's turn on the disks it needs (see
+/// `lanes`). A drive that goes away stops the batch where it is; when the
+/// same drive is back, the file it was at starts over and the rest follows.
+///
+/// `on_event` runs on the calling thread: `Some(outcome)` as each file
+/// finishes, `None` several times a second so progress can be shown; `meter`
+/// knows how far it is.
 pub fn run_copies<T: Send>(
     tasks: Vec<CopyTask<T>>,
     opts: &EngineOptions,
     cancel: &AtomicBool,
     pause: &AtomicBool,
-    bytes_done: &AtomicI64,
+    meter: &Meter,
     mut on_event: impl FnMut(Option<CopyOutcome<T>>),
 ) {
     if tasks.is_empty() {
         return;
     }
+    let verify = |t: &CopyTask<T>| opts.verify || t.sure;
+    meter.to_check.fetch_add(tasks.iter().filter(|t| verify(t)).map(|t| t.size).sum(), Ordering::Relaxed);
+    let lanes = lanes::of(tasks.iter().flat_map(|t| [t.src.as_path(), t.dst.as_path()]));
+    let big_file = if lanes::spins(&lanes) { opts.big_file.min(BIG_ON_SPINNING) } else { opts.big_file };
+    let places = Places::of(&tasks);
+    let turn = Turn::ask(lanes::Kind::Copy, lanes);
+    // Closed while it is paused, not its turn, or a drive is away: the
+    // threads stand still wherever they are, also inside a file.
+    let closed = AtomicBool::new(pause.load(Ordering::Relaxed) || turn.take().is_err());
+    let gone: Mutex<Option<PathBuf>> = Mutex::new(None);
+    let given_up = AtomicBool::new(false);
+    let ids = AtomicU64::new(0);
     let workers = opts.parallel.clamp(1, 16).min(tasks.len());
-    let queue: Mutex<VecDeque<CopyTask<T>>> = Mutex::new(tasks.into_iter().collect());
+    // With the tries so far and the name of the unfinished copy.
+    let queue: Mutex<VecDeque<(CopyTask<T>, u8, PathBuf)>> = Mutex::new(tasks.into_iter().map(|t| { let tmp = tmp_for(&t.dst); (t, 0, tmp) }).collect());
+    // How often a drive went away: a file that was on the way at such a
+    // moment starts over, whatever its error says.
+    let losses = AtomicU64::new(0);
     let big = Mutex::new(());
     let (tx, rx) = mpsc::channel::<CopyOutcome<T>>();
     std::thread::scope(|s| {
         for _ in 0..workers {
             let tx = tx.clone();
-            let queue = &queue;
-            let big = &big;
+            let (queue, big, closed, gone, given_up, places, ids, losses) = (&queue, &big, &closed, &gone, &given_up, &places, &ids, &losses);
             s.spawn(move || loop {
-                let Some(task) = queue.lock().ok().and_then(|mut q| q.pop_front()) else { break };
-                if cancel.load(Ordering::Relaxed) {
-                    let _ = tx.send(CopyOutcome { tag: task.tag, src: task.src, dst: task.dst, size: task.size, mtime: task.mtime, result: Err(Cancelled.into()) });
-                    continue;
+                let _guard;
+                while closed.load(Ordering::Relaxed) && !cancel.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(50));
                 }
-                let _guard = if task.size as u64 >= opts.big_file { big.lock().ok() } else { None };
-                let copy_opts = CopyOptions {
-                    verify: opts.verify,
-                    unbuffered_over: opts.unbuffered_over,
-                    known_src_hash: task.known_hash.clone(),
-                    on_existing: task.on_existing.clone(),
-                    check: task.check.clone(),
+                let Some((task, tries, tmp)) = queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front() else { break };
+                let id = ids.fetch_add(1, Ordering::Relaxed);
+                let lost = losses.load(Ordering::Relaxed);
+                let work = task.size + if verify(&task) { task.size } else { 0 };
+                let (mut copied, mut checked) = (0i64, 0i64);
+                let result = if cancel.load(Ordering::Relaxed) {
+                    Err(Cancelled.into())
+                } else if given_up.load(Ordering::Relaxed) {
+                    Err(DriveGone(places.gone([&task.src, &task.dst]).map_or("A drive".into(), |p| p.display().to_string())).into())
+                } else {
+                    _guard = (task.size as u64 >= big_file).then(|| big.lock().unwrap_or_else(|e| e.into_inner()));
+                    let copy_opts = CopyOptions {
+                        verify: verify(&task),
+                        unbuffered_over: opts.unbuffered_over,
+                        known_src_hash: task.known_hash.clone(),
+                        on_existing: task.on_existing.clone(),
+                        check: task.check.clone(),
+                        tmp: Some(tmp.clone()),
+                    };
+                    meter.start(id, &task.name, task.size);
+                    // Left behind when the drive went away in the middle.
+                    let _ = remove_file_force(&tmp);
+                    copy_telling(&task.src, &task.dst, task.mtime, &copy_opts, cancel, closed, &mut |m| match m {
+                        Moved::Copied(n) => {
+                            copied += n;
+                            meter.moved(id, n);
+                        }
+                        Moved::Checked(n) => {
+                            checked += n;
+                            meter.read_back(id, n);
+                        }
+                    })
                 };
-                let result = copy_file(&task.src, &task.dst, task.mtime, &copy_opts, cancel, pause, |n| {
-                    bytes_done.fetch_add(n, Ordering::Relaxed);
-                });
+                if let Err(e) = &result {
+                    if !e.is::<Cancelled>() && !given_up.load(Ordering::Relaxed) {
+                        let away = places.gone([&task.src, &task.dst]);
+                        // A drive that resets is back before anyone looks:
+                        // the same file gets another try, but not for ever.
+                        let again = away.is_some() || lost != losses.load(Ordering::Relaxed) || (tries < 2 && is_drive_error(e));
+                        if again {
+                            meter.copied.fetch_sub(copied, Ordering::Relaxed);
+                            meter.checked.fetch_sub(checked, Ordering::Relaxed);
+                            queue.lock().unwrap_or_else(|e| e.into_inner()).push_front((task, if away.is_some() { tries } else { tries.saturating_add(1) }, tmp));
+                            match away {
+                                Some(root) => {
+                                    losses.fetch_add(1, Ordering::Relaxed);
+                                    *gone.lock().unwrap_or_else(|e| e.into_inner()) = Some(root);
+                                    closed.store(true, Ordering::Relaxed);
+                                }
+                                None => std::thread::sleep(Duration::from_secs(2)),
+                            }
+                            continue;
+                        }
+                    }
+                    if !e.is::<Cancelled>() {
+                        meter.dropped.fetch_add((work - copied - checked).max(0), Ordering::Relaxed);
+                    }
+                }
                 if tx.send(CopyOutcome { tag: task.tag, src: task.src, dst: task.dst, size: task.size, mtime: task.mtime, result }).is_err() {
                     break;
                 }
             });
         }
         drop(tx);
+        let mut away_since: Option<Instant> = None;
+        let mut looked = Instant::now();
+        let mut last = (meter.work(), Instant::now());
         loop {
-            match rx.recv_timeout(Duration::from_millis(300)) {
+            // Under the lock, so that a drive that goes at this moment is
+            // not overlooked.
+            {
+                let mut g = gone.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(root) = g.clone() {
+                    let since = *away_since.get_or_insert_with(Instant::now);
+                    if looked.elapsed() >= Duration::from_secs(1) {
+                        looked = Instant::now();
+                        if since.elapsed() > COMES_BACK {
+                            given_up.store(true, Ordering::Relaxed);
+                        }
+                        if given_up.load(Ordering::Relaxed) || places.there(&root) {
+                            *g = None;
+                            away_since = None;
+                        }
+                    }
+                }
+                let hold = if let Some(root) = &*g {
+                    turn.rest();
+                    Some(Hold::Gone(root.display().to_string()))
+                } else if pause.load(Ordering::Relaxed) {
+                    turn.rest();
+                    Some(Hold::No)
+                } else {
+                    turn.take().err().map(Hold::Busy)
+                };
+                closed.store(hold.is_some(), Ordering::Relaxed);
+                let work = meter.work();
+                if hold.is_some() || work != last.0 {
+                    last = (work, Instant::now());
+                }
+                meter.hold(hold.unwrap_or(if last.1.elapsed() > QUIET { Hold::Quiet } else { Hold::No }));
+            }
+            match rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(outcome) => on_event(Some(outcome)),
                 Err(mpsc::RecvTimeoutError::Timeout) => on_event(None),
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
     });
+    meter.hold(Hold::No);
 }
 
 #[cfg(test)]
@@ -858,11 +1072,11 @@ mod tests {
             let src = dir.join(format!("s{i}.bin"));
             let size = if i % 10 == 0 { 300_000 } else { 1_000 + i };
             fs::write(&src, vec![i as u8; size]).unwrap();
-            tasks.push(CopyTask { tag: i, src, dst: dir.join("out").join(format!("d{i}.bin")), size: size as i64, mtime: 1_700_000_000, known_hash: None, on_existing: OnExisting::Remove, check: None });
+            tasks.push(CopyTask { tag: i, src, dst: dir.join("out").join(format!("d{i}.bin")), size: size as i64, mtime: 1_700_000_000, known_hash: None, on_existing: OnExisting::Remove, check: None, name: String::new(), sure: false });
         }
         let opts = EngineOptions { parallel: 4, big_file: 100_000, ..Default::default() };
         let (cancel, pause) = flags();
-        let bytes = AtomicI64::new(0);
+        let bytes = Meter::default();
         let mut done = 0;
         let mut ticks = 0;
         run_copies(tasks, &opts, &cancel, &pause, &bytes, |ev| match ev {
@@ -875,10 +1089,150 @@ mod tests {
         assert_eq!(done, 40);
         let _ = ticks;
         let expected: i64 = (0..40).map(|i| if i % 10 == 0 { 300_000 } else { 1_000 + i }).sum();
-        assert_eq!(bytes.load(Ordering::Relaxed), expected);
+        assert_eq!((bytes.copied.load(Ordering::Relaxed), bytes.checked.load(Ordering::Relaxed)), (expected, expected));
         for i in 0..40 {
             assert!(dir.join("out").join(format!("d{i}.bin")).exists());
         }
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn task(tag: usize, src: PathBuf, dst: PathBuf, size: usize) -> CopyTask<usize> {
+        CopyTask { tag, name: format!("{tag}"), src, dst, size: size as i64, mtime: 1_700_000_000, known_hash: None, on_existing: OnExisting::Remove, check: None, sure: false }
+    }
+
+    /// The drive goes in the middle of the third file and comes back: every
+    /// file arrives, nothing fails, and nothing half done stays behind.
+    #[test]
+    fn a_drive_that_goes_away_is_waited_for() {
+        let dir = tmp_dir("away");
+        let (drive, aside) = (dir.join("pulled-a"), dir.join("aside"));
+        fs::create_dir_all(&drive).unwrap();
+        let mut tasks = Vec::new();
+        for i in 0..6 {
+            let src = dir.join(format!("{i}.bin"));
+            fs::write(&src, vec![i as u8; 50_000]).unwrap();
+            tasks.push(task(i, src, drive.join(format!("{i}.bin")), 50_000));
+        }
+        let (from, to, once) = (drive.clone(), aside.clone(), AtomicBool::new(false));
+        tasks[2].check = Some(Check(Arc::new(move || {
+            if !once.swap(true, Ordering::Relaxed) {
+                fs::rename(&from, &to)?;
+                bail!("nothing there");
+            }
+            Ok(())
+        })));
+        let (cancel, pause) = flags();
+        let meter = Meter::default();
+        let (mut done, mut told, mut back) = (0, false, None);
+        run_copies(tasks, &EngineOptions { parallel: 1, ..Default::default() }, &cancel, &pause, &meter, |ev| match ev {
+            Some(o) => {
+                o.result.unwrap();
+                done += 1;
+            }
+            None => {
+                let mut p = crate::models::JobProgress { bytes_total: 300_000, ..Default::default() };
+                meter.fill(&mut p, 0, false);
+                if p.step == "gone" && back.is_none() {
+                    told = p.drive.contains("pulled-a");
+                    fs::rename(&aside, &drive).unwrap();
+                    back = Some(());
+                }
+            }
+        });
+        assert!(told && done == 6);
+        assert_eq!((meter.copied.load(Ordering::Relaxed), meter.checked.load(Ordering::Relaxed)), (300_000, 300_000), "counted once");
+        assert_eq!(fs::read_dir(&drive).unwrap().count(), 6);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A drive that resets gets the file again, twice; a file that really
+    /// cannot be read fails, and the others go on.
+    #[test]
+    fn an_error_of_the_drive_gets_another_try() {
+        let dir = tmp_dir("again");
+        let failing = |times: u64| {
+            let left = AtomicU64::new(times);
+            Some(Check(Arc::new(move || {
+                if left.load(Ordering::Relaxed) == 0 {
+                    return Ok(());
+                }
+                left.fetch_sub(1, Ordering::Relaxed);
+                Err(std::io::Error::from_raw_os_error(1117).into())
+            })))
+        };
+        let mut tasks = Vec::new();
+        for i in 0..3 {
+            fs::write(dir.join(format!("{i}")), b"abc").unwrap();
+            tasks.push(task(i, dir.join(format!("{i}")), dir.join(format!("out/{i}")), 3));
+        }
+        tasks[0].check = failing(1);
+        tasks[1].check = failing(99);
+        let (cancel, pause) = flags();
+        let meter = Meter::default();
+        let mut ok = [false; 3];
+        run_copies(tasks, &EngineOptions::default(), &cancel, &pause, &meter, |ev| {
+            if let Some(o) = ev {
+                ok[o.tag] = o.result.is_ok();
+            }
+        });
+        assert_eq!(ok, [true, false, true]);
+        assert_eq!(meter.dropped.load(Ordering::Relaxed), 6, "copy and check of the one that failed");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Read once, and still compared with what the record says.
+    #[test]
+    fn a_large_file_must_match_its_record() {
+        let dir = tmp_dir("record");
+        let (src, dst) = (dir.join("a.bin"), dir.join("b.bin"));
+        let data: Vec<u8> = (0..9_000_001u32).map(|i| (i % 251) as u8).collect();
+        fs::write(&src, &data).unwrap();
+        let (cancel, pause) = flags();
+        let opts = |h: &str| CopyOptions { unbuffered_over: 1, known_src_hash: Some(h.into()), ..Default::default() };
+        let real = blake3::hash(&data).to_hex().to_string();
+        assert!(copy_file(&src, &dst, 1_700_000_000, &opts("other"), &cancel, &pause, |_| {}).unwrap_err().to_string().contains("checksum mismatch"));
+        assert!(!dst.exists() && fs::read_dir(&dir).unwrap().count() == 1);
+        assert_eq!(copy_file(&src, &dst, 1_700_000_000, &opts(&real), &cancel, &pause, |_| {}).unwrap().hash, Some(real));
+        assert!(fs::read(&dst).unwrap() == data && mtime_secs(&fs::metadata(&dst).unwrap()) == 1_700_000_000);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The old way against the new one, on one large file: `cargo test
+    /// --release copy_bench -- --ignored --nocapture`, with VB_BENCH_DIR.
+    #[test]
+    #[ignore]
+    fn copy_bench() {
+        let Some(dir) = std::env::var_os("VB_BENCH_DIR").map(PathBuf::from) else { return };
+        let src = dir.join("bench.bin");
+        let size = 2u64 << 30;
+        if !src.exists() {
+            use std::io::Write;
+            let mut f = fs::File::create(&src).unwrap();
+            let mut block = vec![0u8; 16 << 20];
+            for n in 0..(size >> 24) {
+                blake3::Hasher::new().update(&n.to_le_bytes()).finalize_xof().fill(&mut block);
+                f.write_all(&block).unwrap();
+            }
+            f.sync_all().unwrap();
+        }
+        let no = AtomicBool::new(false);
+        let mb = |t: Instant| (size >> 20) as f64 / t.elapsed().as_secs_f64();
+        let old = dir.join("old.bin");
+        let t = Instant::now();
+        raw_copy(&src, &old, true, &no, &no, &mut |_| {}).unwrap();
+        fs::File::options().write(true).open(&old).unwrap().sync_all().unwrap();
+        let copied = mb(t);
+        assert_eq!(hash_path_cancellable(&old, &no, &no).unwrap(), hash_path_cancellable(&src, &no, &no).unwrap());
+        eprintln!("before: {copied:.0} MB/s copying, {:.0} MB/s with the check", mb(t));
+        fs::remove_file(&old).unwrap();
+        let t = Instant::now();
+        let md = fs::metadata(&src).unwrap();
+        let hash = crate::stream::copy(&src, &old, &md, &no, &no, &mut |_| {}).unwrap().unwrap();
+        fs::File::options().write(true).open(&old).unwrap().sync_all().unwrap();
+        let copied = mb(t);
+        assert_eq!(crate::stream::hash_from_disk(&old, &no, &no, &mut |_| {}).unwrap(), hash);
+        eprintln!("now: {copied:.0} MB/s copying, {:.0} MB/s with the check", mb(t));
+        fs::remove_file(&old).unwrap();
+        fs::remove_file(&src).unwrap();
     }
 }

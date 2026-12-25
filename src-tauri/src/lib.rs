@@ -12,9 +12,11 @@ mod fresh;
 mod health;
 mod keep;
 mod keep_on;
+mod lanes;
 mod layout;
 mod library;
 mod locations;
+mod meter;
 mod models;
 #[cfg(test)]
 mod offline_tests;
@@ -29,6 +31,7 @@ mod routines;
 mod rules;
 mod scan;
 mod schedule;
+mod stream;
 mod sync;
 mod trash;
 mod tray;
@@ -112,6 +115,7 @@ pub fn run() {
             commands::recommendation,
             commands::list_trash,
             commands::list_dir,
+            commands::measure,
             commands::make_dir,
             commands::rename_path,
             commands::delete_to_trash,

@@ -13,7 +13,7 @@ use crate::{ops, schedule, twins, AppState};
 use anyhow::{anyhow, bail, Result};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 use walkdir::WalkDir;
@@ -86,7 +86,14 @@ fn checked(path: &str) -> Result<PathBuf> {
 pub fn list_dir(conn: &rusqlite::Connection, path: &str) -> Result<DirListing> {
     if path.trim().is_empty() {
         let mut entries = Vec::new();
-        for d in locations::list_disks() {
+        let disks = locations::list_disks();
+        let mut locs = db::list_locations(conn)?;
+        for l in locs.iter_mut() {
+            locations::resolve(l, &disks);
+        }
+        // A registered drive is listed once, under its own name.
+        let known = |mount: &str| locs.iter().any(|l| l.online && l.root_path.eq_ignore_ascii_case(mount));
+        for d in disks.iter().filter(|d| !known(&d.mount_point)) {
             entries.push(DirEntry {
                 name: if d.name.is_empty() { d.mount_point.clone() } else { format!("{} ({})", d.name, d.mount_point.trim_end_matches('\\')) },
                 path: d.mount_point.clone(),
@@ -96,11 +103,10 @@ pub fn list_dir(conn: &rusqlite::Connection, path: &str) -> Result<DirListing> {
                 hidden: false,
                 location_id: None,
                 away: false,
+                files: None,
             });
         }
-        let disks = locations::list_disks();
-        for mut l in db::list_locations(conn)? {
-            locations::resolve(&mut l, &disks);
+        for l in &locs {
             if !l.online && l.kind == crate::roles::IGNORED && !l.retired_vault {
                 continue;
             }
@@ -111,9 +117,9 @@ pub fn list_dir(conn: &rusqlite::Connection, path: &str) -> Result<DirListing> {
                 "device" => "device",
                 _ => "ignored",
             };
-            entries.push(DirEntry { name: format!("{} · {role}", l.name), path: if l.online { l.root_path.clone() } else { crate::planned::virtual_path(&l.id, "") }, is_dir: true, size: 0, mtime: 0, hidden: false, location_id: Some(l.id.clone()), away: !l.online });
+            entries.push(DirEntry { name: format!("{} · {role}", l.name), path: if l.online { l.root_path.clone() } else { crate::planned::virtual_path(&l.id, "") }, is_dir: true, size: disks.iter().find(|d| d.mount_point.eq_ignore_ascii_case(&l.root_path)).map_or(0, |d| d.total_bytes as i64 - d.free_bytes as i64), mtime: 0, hidden: false, location_id: Some(l.id.clone()), away: !l.online, files: None });
         }
-        return Ok(DirListing { path: String::new(), parent: None, entries, away: None });
+        return Ok(DirListing { path: String::new(), parent: None, entries, away: None, free: None });
     }
     if crate::planned::is_virtual(path) {
         return crate::planned::list_dir(conn, path);
@@ -139,11 +145,73 @@ pub fn list_dir(conn: &rusqlite::Connection, path: &str) -> Result<DirListing> {
             hidden,
             location_id: None,
             away: false,
+            files: None,
         });
     }
     entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+    // On a registered drive the last scan knows what is in the folders.
+    if entries.iter().any(|e| e.is_dir) {
+        if let Ok((l, rel)) = crate::planned::place(&online(conn), &dir.to_string_lossy()) {
+            let sums = crate::planned::sums(conn, &l.id, &rel)?;
+            for e in entries.iter_mut().filter(|e| e.is_dir) {
+                if let Some((files, bytes)) = sums.get(&e.name.to_lowercase()) {
+                    (e.files, e.size) = (Some(*files), *bytes);
+                }
+            }
+        }
+    }
     let parent = dir.parent().map(|p| p.to_string_lossy().to_string()).or(Some(String::new()));
-    Ok(DirListing { path: dir.to_string_lossy().to_string(), parent, entries, away: None })
+    let free = engine::free_space(&dir).map(|b| b as i64);
+    Ok(DirListing { path: dir.to_string_lossy().to_string(), parent, entries, away: None, free })
+}
+
+/// The registered drives, as they are connected now.
+fn online(conn: &rusqlite::Connection) -> Vec<Location> {
+    let disks = locations::list_disks();
+    let mut locs = db::list_locations(conn).unwrap_or_default();
+    for l in locs.iter_mut() {
+        locations::resolve(l, &disks);
+    }
+    locs
+}
+
+/// How much a selection holds: from the record where it has it, else by
+/// looking, for two seconds at most.
+pub fn measure(conn: &rusqlite::Connection, paths: &[String]) -> Result<Measure> {
+    let locs = online(conn);
+    let limit = Instant::now() + Duration::from_secs(2);
+    let mut m = Measure::default();
+    for p in paths {
+        let path = Path::new(p);
+        if !crate::planned::is_virtual(p) {
+            if let Ok(md) = fs::metadata(path) {
+                if md.is_file() {
+                    m.files += 1;
+                    m.bytes += md.len() as i64;
+                    continue;
+                }
+            }
+        }
+        if let Ok((l, rel)) = crate::planned::place(&locs, p) {
+            let (files, bytes) = crate::planned::below(conn, &l.id, &rel)?;
+            if files > 0 || crate::planned::is_virtual(p) {
+                m.files += files;
+                m.bytes += bytes;
+                continue;
+            }
+        }
+        for e in WalkDir::new(path).follow_links(false).into_iter().filter_map(Result::ok) {
+            if Instant::now() > limit {
+                m.more = true;
+                return Ok(m);
+            }
+            if e.file_type().is_file() {
+                m.files += 1;
+                m.bytes += e.metadata().map(|x| x.len() as i64).unwrap_or(0);
+            }
+        }
+    }
+    Ok(m)
 }
 
 #[cfg(windows)]
@@ -272,7 +340,9 @@ pub fn start_transfer(app: &AppHandle, t: Transfer) -> Result<String, String> {
     std::thread::spawn(move || {
         let state = app2.state::<AppState>();
         let opts = schedule::engine_options_db(&state.db);
-        let mut prog = JobProgress { job_id: key2.clone(), phase: "scanning".into(), status: "running".into(), ..Default::default() };
+        // What the window shows as arriving; a long selection is cut short.
+        let items = t.sources.iter().take(200).map(|s| Path::new(s)).filter_map(|p| Some(ProgressItem { name: p.file_name()?.to_string_lossy().into(), is_dir: p.is_dir() })).collect();
+        let mut prog = JobProgress { job_id: key2.clone(), phase: "scanning".into(), status: "running".into(), to: t.dest_dir.clone(), moving: t.is_move, items, ..Default::default() };
         let mut errors: Vec<String> = Vec::new();
         let result = run_transfer(&app2, &key2, &t, &opts, &flags.cancel, &flags.pause, &mut prog, &mut errors);
         prog.done = true;
@@ -475,6 +545,9 @@ fn run_transfer(app: &AppHandle, key: &str, t: &Transfer, opts: &EngineOptions, 
             Resolution::Copy | Resolution::Replace | Resolution::KeepBoth => {
                 let dst = if res == Resolution::KeepBoth { engine::unique_name(&it.dst) } else { it.dst.clone() };
                 tasks.push(CopyTask {
+                    name: rel.clone(),
+                    // The original goes for good: its copy is always read back.
+                    sure: t.is_move,
                     tag: Tag { src: it.src.clone(), rel },
                     src: it.src,
                     dst,
@@ -510,17 +583,16 @@ fn run_transfer(app: &AppHandle, key: &str, t: &Transfer, opts: &EngineOptions, 
     engine::check_free_space(&dest, needed)?;
 
     let base = prog.bytes_done;
-    let moved = AtomicI64::new(0);
-    let mut moved_sources: Vec<PathBuf> = Vec::new();
+    let moved = crate::meter::Meter::default();
+    let mut moved_sources: Vec<(PathBuf, i64, i64)> = Vec::new();
     let mut denied: Vec<CopyItem> = Vec::new();
     engine::run_copies(tasks, opts, cancel, pause, &moved, |event| {
         if let Some(o) = event {
-            prog.current = o.tag.rel.clone();
             match o.result {
                 Ok(_) => {
                     prog.copied += 1;
                     if t.is_move {
-                        moved_sources.push(o.tag.src);
+                        moved_sources.push((o.tag.src, o.size, o.mtime));
                     }
                 }
                 Err(e) if e.is::<Cancelled>() => {}
@@ -536,13 +608,13 @@ fn run_transfer(app: &AppHandle, key: &str, t: &Transfer, opts: &EngineOptions, 
             }
             prog.files_done += 1;
         }
-        prog.bytes_done = base + moved.load(Ordering::Relaxed);
         if last_emit.elapsed() > EMIT_EVERY {
+            moved.fill(prog, base, pause.load(Ordering::Relaxed));
             emit(prog);
             last_emit = Instant::now();
         }
     });
-    prog.bytes_done = base + moved.load(Ordering::Relaxed);
+    moved.fill(prog, base, true);
     if !denied.is_empty() {
         app.denied(&DeniedFiles { op_id: key.to_string(), items: denied, is_move: t.is_move, verify: opts.verify, trash_root: trash_root.display().to_string() });
     }
@@ -550,8 +622,15 @@ fn run_transfer(app: &AppHandle, key: &str, t: &Transfer, opts: &EngineOptions, 
     // Phase 3: a move removes what was copied, then the emptied folders.
     if t.is_move && !cancel.load(Ordering::Relaxed) && !moved_sources.is_empty() {
         prog.phase = "removing".into();
-        for s in moved_sources {
-            if let Err(e) = engine::remove_file_force(&s) {
+        for (s, size, mtime) in moved_sources {
+            // What was changed since is not what was copied: it stays.
+            let same = fs::metadata(&s).map(|m| m.len() as i64 == size && mtime_secs(&m) == mtime);
+            let gone = match same {
+                Ok(true) => engine::remove_file_force(&s),
+                Ok(false) => Err(std::io::Error::other("it changed after it was copied")),
+                Err(e) => Err(e),
+            };
+            if let Err(e) = gone {
                 prog.failed += 1;
                 if errors.len() < 2000 {
                     errors.push(format!("{}: copied, but the original could not be removed: {e}", s.display()));
@@ -675,5 +754,33 @@ mod tests {
         assert_eq!(fs::read(dir.join("a/b/f.txt")).unwrap(), b"hello");
         let _ = rel;
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A folder on a registered drive says what is in it, by the record; the
+    /// drive is listed once; and a selection is counted either way.
+    #[test]
+    fn folders_say_how_much_they_hold() {
+        let dir = std::env::temp_dir().join(format!("vault-backup-sums-{}", uuid::Uuid::new_v4()));
+        let root = dir.join("v");
+        for f in ["Trip", "Trip 2", "New"] {
+            fs::create_dir_all(root.join(f)).unwrap();
+        }
+        fs::write(root.join("New/a.txt"), b"12345").unwrap();
+        let db = db::Db::open(&dir.join("data")).unwrap();
+        let c = db.conn().unwrap();
+        db::insert_location(&c, &Location { id: "v".into(), name: "V".into(), kind: "vault".into(), root_path: root.to_string_lossy().into(), ..Default::default() }).unwrap();
+        for (rel, size) in [("trip/raw/a.cr2", 10), ("Trip/b.jpg", 5), ("Trip 2/c.jpg", 7), ("Trip0.jpg", 9)] {
+            db::upsert_file(&c, "v", rel, size, 1, None, "s").unwrap();
+        }
+        let l = list_dir(&c, &root.to_string_lossy()).unwrap();
+        let got: Vec<_> = l.entries.iter().map(|e| (e.name.as_str(), e.files, e.size)).collect();
+        assert_eq!(got, [("New", None, 0), ("Trip", Some(2), 15), ("Trip 2", Some(1), 7)]);
+        assert!(l.free.is_some());
+        let at = |n: &str| root.join(n).to_string_lossy().to_string();
+        assert_eq!(measure(&c, &[at("Trip"), at("New"), at("New/a.txt")]).unwrap(), Measure { files: 4, bytes: 25, more: false });
+        let away = list_dir(&c, "vault://v").unwrap();
+        assert_eq!(away.entries.iter().map(|e| (e.name.to_lowercase(), e.files, e.size)).next(), Some(("trip".into(), Some(2), 15)));
+        drop(c);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

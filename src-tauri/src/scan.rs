@@ -1,6 +1,7 @@
 //! Walking a location, hashing files and keeping the catalog current.
 
 use crate::db::{self, Db};
+use crate::lanes::{self, Lane, Turn};
 use crate::locations::{MARKER, TRASH_DIR};
 use crate::models::*;
 use anyhow::Result;
@@ -128,37 +129,19 @@ pub const DEFAULT_EXCLUDES: &[&str] = &[
 
 const EMIT_EVERY: Duration = Duration::from_millis(400);
 
-/// Walks run side by side (they read little), checksums one drive at a
-/// time: reading several USB drives flat out in parallel is no faster and
-/// has been seen to reset the whole bus.
-static HASH_SLOT: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-fn wait_for_slot(app: &impl Sink, prog: &mut ScanProgress, cancel: &AtomicBool) -> Result<std::sync::MutexGuard<'static, ()>> {
-    let mut announced = false;
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(Cancelled.into());
-        }
-        match HASH_SLOT.try_lock() {
-            Ok(guard) => {
-                prog.current.clear();
-                return Ok(guard);
-            }
-            Err(std::sync::TryLockError::Poisoned(p)) => {
-                prog.current.clear();
-                return Ok(p.into_inner());
-            }
-            Err(std::sync::TryLockError::WouldBlock) => {
-                if !announced {
-                    prog.phase = "waiting".to_string();
-                    prog.current = "Waiting for another drive's checksums to finish…".to_string();
-                    app.scan(prog);
-                    announced = true;
-                }
-                std::thread::sleep(Duration::from_millis(500));
-            }
-        }
+/// Wait until it is this work's turn on its disks, saying what is busy.
+fn wait_turn(app: &impl Sink, prog: &mut ScanProgress, turn: &Turn, cancel: &AtomicBool, pause: &AtomicBool) -> Result<()> {
+    if !pause.load(Ordering::Relaxed) && turn.take().is_ok() {
+        return Ok(());
     }
+    let before = std::mem::replace(&mut prog.phase, "waiting".to_string());
+    let went = turn.wait(cancel, &|| pause.load(Ordering::Relaxed), &mut |busy| {
+        prog.drive = busy.unwrap_or_default().to_string();
+        app.scan(prog);
+    });
+    prog.phase = before;
+    prog.drive.clear();
+    if went { Ok(()) } else { Err(Cancelled.into()) }
 }
 
 /// Exclusion rules: plain names match any file or folder with that name,
@@ -355,10 +338,21 @@ fn fingerprint(file: &mut File, len: u64) -> Result<String> {
     Ok(hasher.finalize().to_hex().to_string())
 }
 
+/// Paused, or another piece of work goes first.
+fn stand_still(cancel: &AtomicBool, closed: &AtomicBool) -> Result<()> {
+    while closed.load(Ordering::Relaxed) && !cancel.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(Cancelled.into());
+    }
+    Ok(())
+}
+
 /// Reads one file, in full or only its ends, adding the bytes read to
 /// `counter` so a report can move inside a large file. A file that is being
 /// written gives an error rather than a sum of half of each version.
-fn read_sums(w: &Walked, full: bool, cancel: &AtomicBool, counter: &AtomicI64) -> Result<Sums> {
+fn read_sums(w: &Walked, full: bool, cancel: &AtomicBool, closed: &AtomicBool, counter: &AtomicI64) -> Result<Sums> {
     let mut file = File::open(&w.path)?;
     let before = file.metadata()?;
     let len = before.len();
@@ -369,9 +363,7 @@ fn read_sums(w: &Walked, full: bool, cancel: &AtomicBool, counter: &AtomicI64) -
         let mut buf = vec![0u8; if len as i64 >= BIG { 8 << 20 } else { (len as usize).clamp(4096, 1 << 20) }];
         let mut read = 0u64;
         loop {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(Cancelled.into());
-            }
+            stand_still(cancel, closed)?;
             let n = file.read(&mut buf)?;
             if n == 0 {
                 break;
@@ -399,14 +391,15 @@ fn read_sums(w: &Walked, full: bool, cancel: &AtomicBool, counter: &AtomicI64) -
 /// Reads `files` on the pool, a few at a time, in the order given. `event`
 /// gets every file as it finishes and, about every 100 ms, a chance to
 /// report (with the file last started). With `turns`, big files are read
-/// one after the other. Stops handing out files once `cancel` is raised or
-/// `event` fails.
+/// one after the other. Stands still while `closed`, which `event` may set,
+/// and stops handing out files once `cancel` is raised or `event` fails.
 fn read_many(
     pool: &rayon::ThreadPool,
     files: &Arc<[Walked]>,
     full: bool,
     turns: bool,
     cancel: &Arc<AtomicBool>,
+    closed: &Arc<AtomicBool>,
     bytes: &Arc<AtomicI64>,
     event: &mut dyn FnMut(Option<(usize, Option<Sums>)>, &str) -> Result<()>,
 ) -> Result<()> {
@@ -417,21 +410,21 @@ fn read_many(
     let mut next = 0usize;
     let mut in_flight = 0usize;
     loop {
-        while next < files.len() && in_flight < in_flight_max && !cancel.load(Ordering::Relaxed) {
-            let (i, files, tx, cancel, bytes, current, turn) = (next, files.clone(), tx.clone(), cancel.clone(), bytes.clone(), current.clone(), turn.clone());
+        while next < files.len() && in_flight < in_flight_max && !cancel.load(Ordering::Relaxed) && !closed.load(Ordering::Relaxed) {
+            let (i, files, tx, cancel, closed, bytes, current, turn) = (next, files.clone(), tx.clone(), cancel.clone(), closed.clone(), bytes.clone(), current.clone(), turn.clone());
             pool.spawn_fifo(move || {
                 let w = &files[i];
                 let _turn = (turns && full && w.size >= BIG).then(|| turn.lock().unwrap_or_else(|p| p.into_inner()));
                 if let Ok(mut c) = current.lock() {
                     c.clone_from(&w.rel);
                 }
-                let sums = if cancel.load(Ordering::Relaxed) { None } else { read_sums(w, full, &cancel, &bytes).ok() };
+                let sums = stand_still(&cancel, &closed).and_then(|_| read_sums(w, full, &cancel, &closed, &bytes)).ok();
                 let _ = tx.send((i, sums));
             });
             next += 1;
             in_flight += 1;
         }
-        if in_flight == 0 {
+        if in_flight == 0 && (next >= files.len() || cancel.load(Ordering::Relaxed)) {
             return Ok(());
         }
         let done = rx.recv_timeout(Duration::from_millis(100)).ok();
@@ -519,13 +512,20 @@ fn read_pass(
     loc: &Location,
     mut files: Vec<Walked>,
     full: bool,
+    lanes: Vec<Lane>,
     cancel: &Arc<AtomicBool>,
+    pause: &AtomicBool,
     prog: &mut ScanProgress,
     keep: &mut dyn FnMut(&mut ScanProgress, &Walked, &Sums) -> Result<bool>,
 ) -> Result<()> {
     if files.is_empty() {
         return Ok(());
     }
+    let turn = Turn::ask(lanes::Kind::Read, lanes);
+    wait_turn(app, prog, &turn, cancel, pause)?;
+    let phase = prog.phase.clone();
+    let closed = Arc::new(AtomicBool::new(false));
+    let mut speed = crate::meter::Speed::default();
     app.scan(prog);
     let flash = is_flash(loc);
     // On a spinning disk a few at a time: opening a file waits about 10 ms on
@@ -536,7 +536,6 @@ fn read_pass(
     files.sort_by(|a, b| a.rel.cmp(&b.rel));
     let bytes = Arc::new(AtomicI64::new(0));
     let (done_before, bytes_before) = (prog.hash_done, prog.hash_bytes_done);
-    let started = Instant::now();
     let (mut last_emit, mut last_save) = (Instant::now(), Instant::now());
     let mut rows: Vec<(usize, Sums)> = Vec::new();
     let mut done = 0i64;
@@ -554,6 +553,7 @@ fn read_pass(
         Ok(())
     };
     let root = Path::new(&loc.root_path);
+    let waiting = "waiting".to_string();
     let mut files = files.into_iter();
     loop {
         // Flash needs no order, so it takes everything as one batch.
@@ -565,7 +565,16 @@ fn read_pass(
             batch = in_disk_order(&pool, batch, cancel);
         }
         let batch: Arc<[Walked]> = batch.into();
-        let result = read_many(&pool, &batch, full, !flash, cancel, &bytes, &mut |event, current| {
+        let result = read_many(&pool, &batch, full, !flash, cancel, &closed, &bytes, &mut |event, current| {
+            // Copies go first; so does whoever comes while this is paused.
+            let paused = pause.load(Ordering::Relaxed);
+            if paused || turn.wanted() {
+                turn.rest();
+            }
+            let busy = if paused { Some(String::new()) } else { turn.take().err() };
+            closed.store(busy.is_some(), Ordering::Relaxed);
+            prog.phase.clone_from(if busy.is_some() && !paused { &waiting } else { &phase });
+            prog.drive = busy.unwrap_or_default();
             if let Some((i, sums)) = event {
                 done += 1;
                 match sums {
@@ -589,11 +598,13 @@ fn read_pass(
                 let read = bytes.load(Ordering::Relaxed);
                 prog.hash_done = done_before + done;
                 prog.hash_bytes_done = (bytes_before + read).min(prog.hash_bytes_total);
-                let secs = started.elapsed().as_secs_f64();
-                if secs >= 5.0 && read > 0 {
-                    prog.rate = (read as f64 / secs) as i64;
-                    prog.eta_secs = Some(((prog.hash_bytes_total - prog.hash_bytes_done) as f64 / (prog.rate.max(1) as f64)) as i64);
+                if closed.load(Ordering::Relaxed) {
+                    speed.reset();
+                } else {
+                    speed.note(read);
                 }
+                prog.rate = speed.rate();
+                prog.eta_secs = speed.eta(prog.hash_bytes_total - prog.hash_bytes_done);
                 prog.current = current.to_string();
                 app.scan(prog);
                 last_emit = Instant::now();
@@ -607,6 +618,9 @@ fn read_pass(
     prog.hash_bytes_done = (bytes_before + bytes.load(Ordering::Relaxed)).min(prog.hash_bytes_total);
     prog.current.clear();
     prog.eta_secs = None;
+    prog.rate = 0;
+    prog.phase = phase;
+    prog.drive.clear();
     if cancel.load(Ordering::Relaxed) {
         return Err(Cancelled.into());
     }
@@ -620,14 +634,14 @@ fn walked(loc: &Location, rel: String, size: i64, mtime: i64) -> Walked {
 /// The staged part of a vault scan: files whose size another vault file
 /// shares get their start and end read. Everything else is unique by its
 /// size and is not opened at all.
-fn compare_ends(conn: &rusqlite::Connection, app: &impl Sink, loc: &Location, cancel: &Arc<AtomicBool>, prog: &mut ScanProgress) -> Result<()> {
+fn compare_ends(conn: &rusqlite::Connection, app: &impl Sink, loc: &Location, cancel: &Arc<AtomicBool>, pause: &AtomicBool, prog: &mut ScanProgress) -> Result<()> {
     let files: Vec<Walked> = db::fingerprint_candidates(conn, &loc.id, WHOLE)?.into_iter().map(|(rel, size, mtime)| walked(loc, rel, size, mtime)).collect();
     prog.phase = "comparing".to_string();
     prog.hash_done = 0;
     prog.hash_bytes_done = 0;
     prog.hash_total = files.len() as i64;
     prog.hash_bytes_total = files.iter().map(|w| w.size.min(WHOLE)).sum();
-    read_pass(conn, app, loc, files, false, cancel, prog, &mut |_, _, _| Ok(true))
+    read_pass(conn, app, loc, files, false, lanes::of([Path::new(&loc.root_path)]), cancel, pause, prog, &mut |_, _, _| Ok(true))
 }
 
 /// How much of a drive a scan reads.
@@ -676,11 +690,20 @@ pub fn scan_location_mode(
     mode: ScanMode,
     cancel: Arc<AtomicBool>,
 ) {
-    scan_tidying(db, app, op_id, loc, mode, None, cancel)
+    scan_tidying(db, app, op_id, loc, mode, None, cancel, Arc::default())
+}
+
+/// The disks of a full read: this one, and the one place there is for
+/// reading a drive flat out.
+fn to_read(loc: &Location) -> Vec<Lane> {
+    let mut l = lanes::of([Path::new(&loc.root_path)]);
+    l.push(lanes::reading());
+    l
 }
 
 /// `scan_location_mode` for a drive that connected at `connected`: the same
 /// walk also finds, and removes, the unfinished copies left from before.
+#[allow(clippy::too_many_arguments)]
 pub fn scan_tidying(
     db: &Db,
     app: &impl Sink,
@@ -689,13 +712,14 @@ pub fn scan_tidying(
     mode: ScanMode,
     connected: Option<SystemTime>,
     cancel: Arc<AtomicBool>,
+    pause: Arc<AtomicBool>,
 ) {
     let mut prog = ScanProgress {
         op_id: op_id.to_string(),
         location_id: loc.id.clone(),
         ..Default::default()
     };
-    let result = scan_inner(db, app, loc, mode, connected, &cancel, &mut prog);
+    let result = scan_inner(db, app, loc, mode, connected, &cancel, &pause, &mut prog);
     prog.done = true;
     prog.current.clear();
     if let Err(e) = result {
@@ -708,6 +732,7 @@ pub fn scan_tidying(
     app.scan(&prog);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_inner(
     db: &Db,
     app: &impl Sink,
@@ -715,12 +740,16 @@ fn scan_inner(
     mode: ScanMode,
     connected: Option<SystemTime>,
     cancel: &Arc<AtomicBool>,
+    pause: &AtomicBool,
     prog: &mut ScanProgress,
 ) -> Result<()> {
     let deep = mode.deep();
     let verify = mode == ScanMode::Verify;
     let conn = db.conn()?;
     let root = Path::new(&loc.root_path);
+    // Listing goes after the copies on this disk, and is then not disturbed.
+    let turn = Turn::ask(lanes::Kind::Look, lanes::of([root]));
+    wait_turn(app, prog, &turn, cancel, pause)?;
     let started = db::now();
     let (previous_count, _, _) = db::location_stats(&conn, &loc.id)?;
     prog.expected_files = previous_count;
@@ -751,6 +780,7 @@ fn scan_inner(
     let mut last_emit = Instant::now();
     let mut unfinished: Vec<PathBuf> = Vec::new();
     let walk = walk_noting(root, &ex, cancel, &mut unfinished, |w| {
+        stand_still(cancel, pause)?;
         prog.files += 1;
         prog.bytes += w.size;
         let key = w.rel.to_lowercase();
@@ -819,6 +849,8 @@ fn scan_inner(
         }
     }
 
+    drop(turn);
+
     // A drive that stops answering mid-scan looks like a drive that lost
     // its files. Never throw the old record away on that basis.
     let suspicious = (prog.files == 0 && previous_count > 0) || (previous_count >= 100 && prog.files < previous_count / 2);
@@ -883,11 +915,10 @@ fn scan_inner(
         let known: HashSet<String> = db::list_mismatches(&conn, &loc.id)?.into_iter().map(|m| m.rel_path).collect();
         let hash_id = db::insert_scan(&conn, &loc.id, &db::now(), true)?;
         let read = (|| -> Result<()> {
-            let _slot = wait_for_slot(app, prog, cancel)?;
             prog.phase = if verify { "verifying" } else { "checksumming" }.to_string();
             prog.hash_total = files.len() as i64;
             prog.hash_bytes_total = files.iter().map(|w| w.size).sum();
-            read_pass(&conn, app, loc, files, true, cancel, prog, &mut |prog, w, sums| {
+            read_pass(&conn, app, loc, files, true, to_read(loc), cancel, pause, prog, &mut |prog, w, sums| {
                 prog.verified += verify as i64;
                 // Compare what was read back with the record; a file that
                 // matches clears any earlier mismatch, a differing one is
@@ -924,7 +955,7 @@ fn scan_inner(
     //    Light enough to run beside another drive's checksums.
     if mode != ScanMode::Quick && loc.kind == crate::roles::VAULT {
         crate::fresh::set_reading(&loc.id, mode == ScanMode::Staged);
-        let read = compare_ends(&conn, app, loc, cancel, prog);
+        let read = compare_ends(&conn, app, loc, cancel, pause, prog);
         crate::fresh::set_reading(&loc.id, false);
         read?;
     }
@@ -934,7 +965,7 @@ fn scan_inner(
 /// Settles the likely duplicates of the connected vaults: the ends of files
 /// not looked at yet, then a full read of the files that still match. Kept
 /// as it goes; one drive at a time.
-pub fn hash_candidates(db: &Db, app: &impl Sink, op_id: &str, cancel: Arc<AtomicBool>) {
+pub fn hash_candidates(db: &Db, app: &impl Sink, op_id: &str, cancel: Arc<AtomicBool>, pause: Arc<AtomicBool>) {
     let mut prog = ScanProgress {
         op_id: op_id.to_string(),
         location_id: "candidates".to_string(),
@@ -948,7 +979,7 @@ pub fn hash_candidates(db: &Db, app: &impl Sink, op_id: &str, cancel: Arc<Atomic
             crate::locations::resolve(l, &disks);
         }
         locs.retain(|l| l.online && l.kind == crate::roles::VAULT);
-        read_candidates(&conn, app, &locs, &cancel, &mut prog)
+        read_candidates(&conn, app, &locs, &cancel, &pause, &mut prog)
     })();
     prog.done = true;
     prog.current.clear();
@@ -962,16 +993,15 @@ pub fn hash_candidates(db: &Db, app: &impl Sink, op_id: &str, cancel: Arc<Atomic
     app.scan(&prog);
 }
 
-fn read_candidates(conn: &rusqlite::Connection, app: &impl Sink, vaults: &[Location], cancel: &Arc<AtomicBool>, prog: &mut ScanProgress) -> Result<()> {
+fn read_candidates(conn: &rusqlite::Connection, app: &impl Sink, vaults: &[Location], cancel: &Arc<AtomicBool>, pause: &AtomicBool, prog: &mut ScanProgress) -> Result<()> {
     for l in vaults {
-        compare_ends(conn, app, l, cancel, prog)?;
+        compare_ends(conn, app, l, cancel, pause, prog)?;
     }
     let mut likely = db::likely_duplicates(conn)?;
     likely.retain(|(id, ..)| vaults.iter().any(|l| l.id == *id));
     if likely.is_empty() {
         return Ok(());
     }
-    let _slot = wait_for_slot(app, prog, cancel)?;
     prog.phase = "checksumming".to_string();
     prog.hash_done = 0;
     prog.hash_bytes_done = 0;
@@ -979,7 +1009,7 @@ fn read_candidates(conn: &rusqlite::Connection, app: &impl Sink, vaults: &[Locat
     prog.hash_bytes_total = likely.iter().map(|(_, _, size, _)| *size).sum();
     for l in vaults {
         let files = likely.iter().filter(|(id, ..)| *id == l.id).map(|(_, rel, size, mtime)| walked(l, rel.clone(), *size, *mtime)).collect();
-        read_pass(conn, app, l, files, true, cancel, prog, &mut |prog, w, _| {
+        read_pass(conn, app, l, files, true, to_read(l), cancel, pause, prog, &mut |prog, w, _| {
             prog.files += 1;
             prog.bytes += w.size;
             Ok(true)
@@ -1008,6 +1038,52 @@ mod tests {
         assert!(!ex.is_excluded("Photos/Rawr/a.jpg", "a.jpg"));
     }
 
+
+    /// A copy that comes while checksums are read gets the disk, and the
+    /// checksums go on where they were.
+    #[test]
+    fn checksums_step_aside_for_a_copy() {
+        let dir = std::env::temp_dir().join(format!("vault-backup-aside-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("v")).unwrap();
+        let db = Db::open(&dir.join("data")).unwrap();
+        let c = db.conn().unwrap();
+        let v = Location { id: "v".into(), name: "V".into(), kind: "vault".into(), root_path: dir.join("v").to_string_lossy().into(), online: true, ..Default::default() };
+        db::insert_location(&c, &v).unwrap();
+        for i in 0..40 {
+            std::fs::write(dir.join(format!("v/{i:02}.bin")), vec![i as u8; 5000]).unwrap();
+        }
+        let files: Vec<Walked> = (0..40).map(|i| walked(&v, format!("{i:02}.bin"), 5000, 1)).collect();
+        struct Seen(std::sync::Mutex<Vec<String>>);
+        impl Sink for Seen {
+            fn scan(&self, p: &ScanProgress) {
+                self.0.lock().unwrap().push(p.phase.clone());
+            }
+            fn job(&self, _p: &JobProgress) {}
+            fn apply(&self, _p: &JobProgress) {}
+        }
+        let seen = Seen(Default::default());
+        let lane = || vec![lanes::named("aside", 1)];
+        let mut prog = ScanProgress { phase: "checksumming".into(), hash_total: 40, hash_bytes_total: 200_000, ..Default::default() };
+        let mut n = 0;
+        read_pass(&c, &seen, &v, files, true, lane(), &Arc::default(), &AtomicBool::new(false), &mut prog, &mut |_, _, _| {
+            n += 1;
+            if n == 5 {
+                let t = Turn::ask(lanes::Kind::Copy, lane());
+                assert!(t.take().is_err(), "the checksums still have it");
+                std::thread::spawn(move || {
+                    assert!(t.wait(&AtomicBool::new(false), &|| false, &mut |_| {}));
+                    std::thread::sleep(Duration::from_millis(900));
+                });
+            }
+            Ok(true)
+        })
+        .unwrap();
+        assert!(n == 40 && prog.hash_done == 40 && prog.phase == "checksumming");
+        let seen = seen.0.into_inner().unwrap();
+        assert!(seen.iter().any(|p| p == "waiting"), "{seen:?}");
+        drop(c);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Where does a scan spend its time? Run by hand:
     /// `cargo test scan_bench -- --ignored --nocapture` with VB_BENCH_DIR set.
@@ -1100,7 +1176,7 @@ mod tests {
             let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
             let mut good = 0;
             let t = Instant::now();
-            read_many(&pool, &sample(k), false, false, &Arc::new(AtomicBool::new(false)), &Arc::new(AtomicI64::new(0)), &mut |e, _| { good += matches!(e, Some((_, Some(_)))) as i32; Ok(()) }).unwrap();
+            read_many(&pool, &sample(k), false, false, &Arc::default(), &Arc::default(), &Arc::new(AtomicI64::new(0)), &mut |e, _| { good += matches!(e, Some((_, Some(_)))) as i32; Ok(()) }).unwrap();
             eprintln!("open and read the ends, {threads} at a time: {:.2} ms a file ({good} read)", ms(t));
         }
     }
@@ -1122,7 +1198,7 @@ mod tests {
         eprintln!("{} files not opened before; {} the old way, {} the new way", files.len(), old.len(), new.len());
         let cancel = Arc::new(AtomicBool::new(false));
         let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
-        let read = |files: Vec<Walked>| { read_many(&pool, &files.into(), false, true, &cancel, &Arc::new(AtomicI64::new(0)), &mut |_, _| Ok(())).unwrap() };
+        let read = |files: Vec<Walked>| { read_many(&pool, &files.into(), false, true, &cancel, &Arc::default(), &Arc::new(AtomicI64::new(0)), &mut |_, _| Ok(())).unwrap() };
         let (n, t) = (old.len(), Instant::now());
         let mut at: Vec<(i64, Walked)> = old.into_iter().map(|w| (disk_position(&w.path).unwrap_or(0), w)).collect();
         at.sort_by_key(|(p, _)| *p);
@@ -1175,7 +1251,7 @@ mod tests {
         for f in ["sub/old.jpg.vbtmp", "again.jpg.vbtmp", "kept.jpg"] {
             std::fs::write(at(f), b"x").unwrap();
         }
-        let go = |connected| scan_tidying(&db, &NoSink, "scan", &v, ScanMode::Quick, connected, Arc::new(AtomicBool::new(false)));
+        let go = |connected| scan_tidying(&db, &NoSink, "scan", &v, ScanMode::Quick, connected, Arc::default(), Arc::default());
         go(None);
         assert!(at("sub/old.jpg.vbtmp").exists(), "an ordinary scan touches nothing");
         std::thread::sleep(Duration::from_millis(50));
@@ -1304,7 +1380,7 @@ mod tests {
         assert_eq!(likely, ["film copy.bin", "film cut.bin", "film.bin"], "a match at both ends is only likely");
         // The full read tells the cut from the copy.
         let mut prog = ScanProgress::default();
-        read_candidates(&c, &NoSink, &[a.clone(), b.clone()], &Arc::new(AtomicBool::new(false)), &mut prog).unwrap();
+        read_candidates(&c, &NoSink, &[a.clone(), b.clone()], &Arc::default(), &AtomicBool::new(false), &mut prog).unwrap();
         assert_eq!((prog.files, prog.bytes), (3, 900_000));
         assert!(db::likely_duplicates(&c).unwrap().is_empty());
         let hash = |l: &str, rel: &str| db::get_file(&c, l, rel).unwrap().unwrap().2.unwrap();
@@ -1338,7 +1414,7 @@ mod tests {
             let files: Vec<Walked> = db::files_index(&c, "v").unwrap().into_values().filter(|f| !f.hashed).map(|f| walked(&v, f.rel, f.size, f.mtime)).collect();
             let stop = Arc::new(AtomicBool::new(false));
             let mut n = 0;
-            let r = read_pass(&c, &NoSink, &v, files, true, &stop, &mut ScanProgress::default(), &mut |_, _, _| {
+            let r = read_pass(&c, &NoSink, &v, files, true, Vec::new(), &stop, &AtomicBool::new(false), &mut ScanProgress::default(), &mut |_, _, _| {
                 n += 1;
                 if n == 10 {
                     anyhow::ensure!(!fail, "the drive went away");

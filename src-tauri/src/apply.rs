@@ -6,6 +6,7 @@
 use crate::approvals::{self, fault, Fault, Seen};
 use crate::db::{self, Db};
 use crate::engine::{self, move_to_trash, CopyTask, EngineOptions, OnExisting};
+use crate::lanes::{self, Turn};
 use crate::locations;
 use crate::models::*;
 use crate::scan::{mtime_secs, Cancelled, Sink};
@@ -13,7 +14,7 @@ use anyhow::{anyhow, Result};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -160,6 +161,11 @@ fn settle(conn: &rusqlite::Connection, prog: &mut JobProgress, id: i64, e: &anyh
         prog.skipped += 1;
         return db::set_action_result(conn, id, "approved", Some(&e.to_string()));
     }
+    // Pulled during the copy: it goes on when the drive is back.
+    if e.is::<engine::DriveGone>() {
+        prog.skipped += 1;
+        return db::set_action_result(conn, id, "approved", Some(&Waiting(format!("a drive that went away during the copy ({e})")).to_string()));
+    }
     // Not what was approved: the owner decides again.
     if let Some(f) = e.downcast_ref::<Fault>() {
         prog.returned += 1;
@@ -172,7 +178,7 @@ fn settle(conn: &rusqlite::Connection, prog: &mut JobProgress, id: i64, e: &anyh
 /// The checksum of a file as it is now: the one on record while size and
 /// date still match and no verify has disputed it, else a full read (which
 /// then goes into the record).
-fn checksum_now(conn: &rusqlite::Connection, loc: &Location, rel: &str, cancel: &AtomicBool, pause: &AtomicBool) -> Result<String> {
+fn checksum_now(conn: &rusqlite::Connection, loc: &Location, rel: &str, cancel: &AtomicBool, pause: &AtomicBool, tell: &mut dyn FnMut(i64)) -> Result<String> {
     let path = Path::new(&loc.root_path).join(rel);
     let md = fs::metadata(&path)?;
     let (size, mtime) = (md.len() as i64, mtime_secs(&md));
@@ -183,7 +189,7 @@ fn checksum_now(conn: &rusqlite::Connection, loc: &Location, rel: &str, cancel: 
             return Ok(hash.clone());
         }
     }
-    let hash = engine::hash_path_cancellable(&path, cancel, pause)?;
+    let hash = engine::hash_path_telling(&path, cancel, pause, tell)?;
     if let Some((s, m, None)) = record {
         db::save_sums(conn, &loc.id, rel, s, m, Some(&hash), None)?;
     }
@@ -193,10 +199,10 @@ fn checksum_now(conn: &rusqlite::Connection, loc: &Location, rel: &str, cancel: 
 /// The last question before a duplicate is erased: is the copy that stays
 /// really the same, byte for byte? Same name, size and date (or the same
 /// start and end) are how it was found, not proof.
-fn check_same_content(conn: &rusqlite::Connection, a: &Action, target: &Location, keeper: &Location, cancel: &AtomicBool, pause: &AtomicBool) -> Result<()> {
+fn check_same_content(conn: &rusqlite::Connection, a: &Action, target: &Location, keeper: &Location, cancel: &AtomicBool, pause: &AtomicBool, tell: &mut dyn FnMut(i64)) -> Result<()> {
     let len = |l: &Location, rel: &str| fs::metadata(Path::new(&l.root_path).join(rel)).map(|m| m.len());
     let same = len(keeper, &a.source_rel)? == len(target, &a.target_rel)?
-        && checksum_now(conn, keeper, &a.source_rel, cancel, pause)? == checksum_now(conn, target, &a.target_rel, cancel, pause)?;
+        && checksum_now(conn, keeper, &a.source_rel, cancel, pause, tell)? == checksum_now(conn, target, &a.target_rel, cancel, pause, tell)?;
     if !same {
         return Err(fault("different", format!("not a duplicate: the copy on {} has different content; nothing erased", keeper.name)).into());
     }
@@ -205,14 +211,14 @@ fn check_same_content(conn: &rusqlite::Connection, a: &Action, target: &Location
 
 /// One erase or release, from the checks to the trash.
 #[allow(clippy::too_many_arguments)]
-fn erase(conn: &rusqlite::Connection, a: &Action, target: &Location, keeper: Option<&Location>, gone: &Seen, kept: Option<&Seen>, stamp: &str, cancel: &AtomicBool, pause: &AtomicBool) -> Result<()> {
+fn erase(conn: &rusqlite::Connection, a: &Action, target: &Location, keeper: Option<&Location>, gone: &Seen, kept: Option<&Seen>, stamp: &str, cancel: &AtomicBool, pause: &AtomicBool, tell: &mut dyn FnMut(i64)) -> Result<()> {
     if let Some(keeper) = keeper {
         two_files(&Path::new(&target.root_path).join(&a.target_rel), &Path::new(&keeper.root_path).join(&a.source_rel))?;
     }
     // Another version is meant to differ, and the owner chose which one
     // stays; everything else claims to be a copy, and has to prove it.
     if let Some(keeper) = keeper.filter(|_| a.proof != "different") {
-        check_same_content(conn, a, target, keeper, cancel, pause)?;
+        check_same_content(conn, a, target, keeper, cancel, pause, tell)?;
     }
     let _one_at_a_time = ERASING.lock().unwrap_or_else(|e| e.into_inner());
     approved(conn, a.id)?;
@@ -329,13 +335,31 @@ fn apply_inner(
 
     // Pass 1: erasures and releases now; copies are checked and queued.
     let mut tasks: Vec<CopyTask<Tagged>> = Vec::new();
-    let mut moves: Vec<CopyTask<Tagged>> = Vec::new();
     let mut planner_batch_marked = false;
     let mut twins = crate::twins::Guard::load(&conn)?;
+    // Comparing reads whole files: that waits for its turn on the disks too.
+    let turn = {
+        let roots = actions.iter().filter_map(|a| locs.iter().find(|l| l.id == a.source_location_id)).map(|l| Path::new(&l.root_path));
+        Turn::ask(lanes::Kind::Copy, lanes::of(roots.chain([root])))
+    };
+    let (mut read, mut speed) = (0i64, crate::meter::Speed::default());
     for a in actions {
+        let erases = matches!(a.kind.as_str(), "delete" | "release");
+        if erases && (pause.load(Ordering::Relaxed) || turn.take().is_err()) {
+            speed.reset();
+            prog.rate = 0;
+            let went = turn.wait(cancel, &|| pause.load(Ordering::Relaxed), &mut |busy| {
+                (prog.step, prog.drive) = busy.map_or_else(Default::default, |d| ("busy".to_string(), d.to_string()));
+                app.apply(prog);
+            });
+            if !went {
+                break;
+            }
+        }
         if cancel.load(Ordering::Relaxed) {
             break;
         }
+        (prog.step, prog.drive) = Default::default();
         prog.current = a.target_rel.clone();
         // Neither end may be one of two files that differ only in capitals.
         let twin = twins.refuse(vault, &a.target_rel).or_else(|| locs.iter().find(|l| l.id == a.source_location_id).and_then(|l| twins.refuse(l, &a.source_rel)));
@@ -353,7 +377,6 @@ fn apply_inner(
             if !missing.is_empty() {
                 return Err(Waiting(missing.join(" and ")).into());
             }
-            let erases = matches!(a.kind.as_str(), "delete" | "release");
             let alone = approvals::alone(&a.source_location_id, &a.source_rel, &a.target_location_id, &a.target_rel);
             if a.source_location_id.is_empty() {
                 anyhow::bail!("this change was planned by an older version and names no other file; scan a drive and approve it again");
@@ -373,13 +396,22 @@ fn apply_inner(
                 return Err(f.into());
             }
             if erases {
+                prog.step = "comparing".to_string();
                 let gone = target.ok_or_else(|| anyhow!("the file is no longer there"))?;
                 app.apply(prog);
                 if !planner_batch_marked {
                     crate::trash::mark_planner_batch(root, &stamp);
                     planner_batch_marked = true;
                 }
-                erase(&conn, &a, vault, (!alone).then_some(src), &gone, source.as_ref(), &stamp, cancel, pause)?;
+                erase(&conn, &a, vault, (!alone).then_some(src), &gone, source.as_ref(), &stamp, cancel, pause, &mut |n| {
+                    read += n;
+                    if last_emit.elapsed() > EMIT_EVERY {
+                        speed.note(read);
+                        prog.rate = speed.rate();
+                        app.apply(prog);
+                        last_emit = Instant::now();
+                    }
+                })?;
                 prog.deleted += 1;
                 let note = if a.kind == "release" {
                     counts.released += 1;
@@ -418,7 +450,11 @@ fn apply_inner(
                     unchanged(&conn, &a, &src, &vault, &source, target.as_ref())
                 }))
             };
-            let task = CopyTask {
+            // Old copies go for the sake of this one: it is read back too.
+            let sure = is_move || crate::keep_on::is_fetch(&conn, &vault.id, &a.target_rel)?;
+            tasks.push(CopyTask {
+                name: a.target_rel.clone(),
+                sure,
                 check: Some(check),
                 src: Path::new(&src.root_path).join(&a.source_rel),
                 dst: root.join(&a.target_rel),
@@ -427,10 +463,7 @@ fn apply_inner(
                 known_hash: source.hash.clone(),
                 on_existing: OnExisting::Trash { root: root.to_path_buf(), stamp: stamp.clone() },
                 tag: Tagged { source_id: src.id.clone(), size: source.size, mtime: source.mtime, source, action: a.clone() },
-            };
-            // Old copies go for the sake of this one: it is read back too.
-            let sure = is_move || crate::keep_on::is_fetch(&conn, &vault.id, &a.target_rel)?;
-            if sure { &mut moves } else { &mut tasks }.push(task);
+            });
             Ok(None) // decided when the copy finishes
         })();
         match outcome {
@@ -448,19 +481,23 @@ fn apply_inner(
         }
     }
 
+    // The copies ask for the disks themselves.
+    drop(turn);
+    prog.step.clear();
+    prog.rate = 0;
+
     // Pass 2: the copies, through the engine. The whole batch must fit first.
     if !cancel.load(Ordering::Relaxed) {
-        let needed: u64 = tasks.iter().chain(&moves).map(|t| t.size.max(0) as u64).sum();
+        let needed: u64 = tasks.iter().map(|t| t.size.max(0) as u64).sum();
         engine::check_free_space(root, needed)?;
     }
     let base_bytes = prog.bytes_done;
-    let moved = AtomicI64::new(0);
+    let moved = crate::meter::Meter::default();
     let mut db_error: Option<anyhow::Error> = None;
     let mut denied: Vec<CopyItem> = Vec::new();
     let mut on_event = |event: Option<engine::CopyOutcome<Tagged>>| {
         if let Some(o) = event {
             let a = &o.tag.action;
-            prog.current = a.target_rel.clone();
             let result: Result<()> = match o.result {
                 Ok(c) => {
                     if c.replaced {
@@ -512,19 +549,17 @@ fn apply_inner(
             }
             prog.files_done += 1;
         }
-        prog.bytes_done = base_bytes + moved.load(Ordering::Relaxed);
         if last_emit.elapsed() > EMIT_EVERY {
+            moved.fill(prog, base_bytes, pause.load(Ordering::Relaxed));
             app.apply(prog);
             last_emit = Instant::now();
         }
     };
     engine::run_copies(tasks, opts, cancel, pause, &moved, &mut on_event);
-    // Copies that an original goes for are always read back first.
-    engine::run_copies(moves, &EngineOptions { verify: true, ..opts.clone() }, cancel, pause, &moved, &mut on_event);
     if !denied.is_empty() {
         app.denied(&DeniedFiles { op_id: format!("apply:{}", vault.id), items: denied, is_move: false, verify: opts.verify, trash_root: vault.root_path.clone() });
     }
-    prog.bytes_done = base_bytes + moved.load(Ordering::Relaxed);
+    moved.fill(prog, base_bytes, true);
     if let Some(e) = db_error {
         return Err(e);
     }

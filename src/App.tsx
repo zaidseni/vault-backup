@@ -137,9 +137,6 @@ export default function App() {
     ejectsRef.current = rest;
     setEjects(rest);
   }, []);
-  const promptedVaults = useRef(new Set<string>());
-  const scansRef = useRef(scans);
-  scansRef.current = scans;
 
   const toast = useCallback((text: string, kind: Toast["kind"] = "info") => {
     const id = ++nextId.current;
@@ -152,13 +149,18 @@ export default function App() {
       const dupe = q.some((x) =>
         (x.kind === "unknown-drive" && p.kind === "unknown-drive" && x.mount === p.mount) ||
         (x.kind === "scan-device" && p.kind === "scan-device" && x.location.id === p.location.id) ||
-        (x.kind === "vault-plan" && p.kind === "vault-plan" && x.locationId === p.locationId) ||
         (x.kind === "backup-day" && p.kind === "backup-day") ||
         (x.kind === "conflict" && p.kind === "conflict" && x.q.id === p.q.id) ||
         (x.kind === "denied" && p.kind === "denied" && x.d.op_id === p.d.op_id) ||
         (x.kind === "disconnect" && p.kind === "disconnect" && x.locationId === p.locationId),
       );
-      return dupe ? q : [...q, { ...p, id: ++nextId.current } as Prompt];
+      if (dupe) return q;
+      // The notice after a scan is the only word about those drives.
+      const rest = p.kind !== "work-ready" ? q : q.filter((x) => !(
+        (x.kind === "work-ready" && x.report.drives.some((d) => p.report.drives.some((n) => n.location_id === d.location_id))) ||
+        (x.kind === "scan-device" && p.report.drives.some((d) => d.location_id === x.location.id))
+      ));
+      return [...rest, { ...p, id: ++nextId.current } as Prompt];
     });
   }, []);
   const dismiss = useCallback((id: number) => setPrompts((q) => q.filter((p) => p.id !== id)), []);
@@ -212,21 +214,6 @@ export default function App() {
     api.getSettings().then((s) => applyAppearance(s.theme, s.ui_scale)).catch(() => {});
   }, []);
 
-  // Offer to review a vault's changes once per connection, when nothing is
-  // still scanning it.
-  const offerVaultReview = useCallback(
-    (p: PlanSummary) => {
-      for (const v of p.targets) {
-        const scanning = scansRef.current[v.location_id] && !scansRef.current[v.location_id].done;
-        if (v.online && v.pending + v.approved > 0 && !scanning && !promptedVaults.current.has(v.location_id)) {
-          promptedVaults.current.add(v.location_id);
-          pushPrompt({ kind: "vault-plan", locationId: v.location_id, name: v.name, role: v.kind, pending: v.pending, approved: v.approved, bytes: v.bytes });
-        }
-      }
-    },
-    [pushPrompt],
-  );
-
   useEffect(() => {
     const unlisteners: (() => void)[] = [];
     // A listener that resolves after this effect was cleaned up (StrictMode
@@ -266,7 +253,7 @@ export default function App() {
       setApplies((r) => ({ ...r, [p.job_id]: p }));
       if (p.done) {
         const kind = p.status === "done" ? "success" : p.status === "cancelled" ? "info" : "error";
-        toast(`Vault changes ${p.status.replace(/_/g, " ")}: ${p.copied.toLocaleString()} copied, ${p.deleted.toLocaleString()} erased` + (p.skipped ? `, ${p.skipped} waiting for a source drive` : "") + (p.failed ? `, ${p.failed} failed` : ""), kind);
+        toast(`Vault changes ${p.status.replace(/_/g, " ")}: ${p.copied.toLocaleString()} copied, ${p.deleted.toLocaleString()} erased` + (p.returned ? `, ${p.returned} no longer valid` : "") + (p.skipped ? `, ${p.skipped} still waiting` : "") + (p.failed ? `, ${p.failed} failed` : ""), kind);
         void refresh();
         window.setTimeout(() => setApplies((r) => {
           const copy = { ...r };
@@ -299,9 +286,16 @@ export default function App() {
               case "cloud":
                 toast(`Cloud folder ${e.location.name} is reachable. Scanning it.${extra}`);
                 break;
-              case "device":
-                pushPrompt({ kind: "scan-device", location: e.location, message: e.message });
+              case "device": {
+                // One with approved work is being scanned already.
+                const l = e.location;
+                const ask = () => pushPrompt({ kind: "scan-device", location: l, message: e.message });
+                void Promise.all([api.opStates(), api.listLocations()]).then(([ops, locs]) => {
+                  if (ops.some((o) => o.key === `scan:${l.id}`)) toast(`${l.name} connected. Scanning it.${extra}`, "success");
+                  else if (locs.some((x) => x.id === l.id && x.online && !x.checked)) ask();
+                }).catch(ask);
                 break;
+              }
               default:
                 break; // ignored drives: nothing to say
             }
@@ -310,10 +304,9 @@ export default function App() {
           break;
         case "detached":
           if (e.location) {
-            promptedVaults.current.delete(e.location.id);
             // Questions about a drive that is gone go with it.
             const gone = e.location.id;
-            setPrompts((q) => q.filter((p) => !(p.kind === "scan-device" && p.location.id === gone) && !(p.kind === "vault-plan" && p.locationId === gone)));
+            setPrompts((q) => q.filter((p) => !(p.kind === "scan-device" && p.location.id === gone) && !(p.kind === "work-ready" && (p.report.drives.some((d) => d.location_id === gone) || p.report.targets.includes(gone)))));
             if (e.location.kind !== "ignored" && ejectsRef.current[e.location.id]?.phase !== "ejected") toast(`${e.location.name} disconnected`);
           }
           void refresh();
@@ -342,9 +335,9 @@ export default function App() {
         if (l) void askDisconnect({ prompt: pushPrompt, toast, clearEject }, l);
       }).catch((e) => toast(errorText(e), "error"));
     }).then(keep);
-    void api.onPlanUpdated((p) => {
-      setPlan(p);
-      offerVaultReview(p);
+    void api.onPlanUpdated(setPlan).then(keep);
+    void api.onWorkReady((report) => {
+      pushPrompt({ kind: "work-ready", report });
     }).then(keep);
     void api.onRecommendation((r) => {
       pushPrompt({ kind: "backup-day", rec: r });
@@ -383,7 +376,7 @@ export default function App() {
       if ((PAGES as string[]).includes(p)) setPage(p as Page);
     }).then(keep);
     return () => { disposed = true; unlisteners.forEach((u) => u()); };
-  }, [refresh, toast, pushPrompt, offerVaultReview, clearEject]);
+  }, [refresh, toast, pushPrompt, clearEject]);
 
   const store: Store = { locations, ejects, clearEject, jobs, scans, runs, applies, fileOps, fileErrors, dismissFileOp, opStates, setPaused, plan, focusVault, setFocusVault, focusDrive, setFocusDrive, focusPath, setFocusPath, focusRoutine, setFocusRoutine, health, checkHealth, loading, refresh, refreshPlan, toast, prompt: pushPrompt, go: setPage };
   const busy =

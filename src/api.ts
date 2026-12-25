@@ -170,6 +170,8 @@ export interface Location {
   disk_media: string | null;
   total_bytes: number | null;
   free_bytes: number | null;
+  /** Scanned since it was connected. */
+  checked: boolean;
   last_seen: string | null;
   created_at: string;
   /** A retired vault keeps its record so its files can be moved to another vault. */
@@ -272,9 +274,13 @@ export interface OpState {
   waiting: boolean;
 }
 
-export type ActionKind = "copy" | "replace" | "delete" | "release" | "conflict";
-/** `scheduled`: from a routine that acts without asking, waiting for its trigger. */
-export type ActionStatus = "pending" | "scheduled" | "approved" | "rejected" | "done" | "failed";
+export type ActionKind = "copy" | "move" | "replace" | "delete" | "release" | "conflict";
+/** `scheduled`: from a routine that acts without asking, waiting for its trigger. `void`: approved once, no longer valid. */
+export type ActionStatus = "pending" | "scheduled" | "approved" | "rejected" | "done" | "failed" | "void";
+/** What is known of two files: checksums match, not read in full yet, another version, or a planned copy with a different file in its way. */
+export type Proof = "same" | "likely" | "different" | "in_way" | "";
+/** Why an approval was taken back. */
+export type Fault = "changed" | "in_way" | "gone" | "moved" | "different" | "confirm";
 
 export interface Action {
   id: number;
@@ -313,6 +319,36 @@ export interface TargetPlan {
   /** Changes of routines that act without asking, waiting for their trigger. */
   scheduled: number;
   scheduled_bytes: number;
+  /** Approved changes whose drives are all connected and scanned. */
+  ready: number;
+  ready_bytes: number;
+  /** What the other approved ones wait for. */
+  waiting_for: WaitingFor[];
+  /** Approved once, no longer valid. */
+  void: number;
+}
+
+export interface WaitingFor {
+  /** A drive, a scan of one, or a day; joined with "and". */
+  what: string;
+  files: number;
+}
+
+/** The one notice after drives came and were scanned. */
+export interface ReadyReport {
+  drives: { location_id: string; name: string; kind: LocationKind }[];
+  ready: number;
+  copies: number;
+  copy_bytes: number;
+  moves: number;
+  erases: number;
+  /** Drives the ready changes are written to. */
+  targets: string[];
+  waiting: WaitingFor[];
+  faults: { kind: Fault; files: number; sample: string[] }[];
+  to_decide: number;
+  /** The drive whose list to open. */
+  review: string | null;
 }
 
 export interface ReviewFile {
@@ -325,6 +361,7 @@ export interface ReviewFile {
   family: Family;
   status: ActionStatus;
   note: string | null;
+  fault: Fault | null;
   reason: string | null;
   updated_at: string;
 }
@@ -334,6 +371,7 @@ export interface ReviewFolder {
   kind: string;
   /** Takes its own click: never part of a bulk approval. */
   careful: boolean;
+  proof: Proof;
   routine_id: string | null;
   folder: string;
   /** For erases, how many files that folder holds in all (else 0). */
@@ -356,6 +394,7 @@ export interface PlanSummary {
   approved: number;
   scheduled: number;
   done: number;
+  void: number;
 }
 
 export interface Settings {
@@ -473,12 +512,29 @@ export interface DirEntry {
   mtime: number;
   hidden: boolean;
   location_id: string | null;
+  /** On a drive that is not connected: from the record. */
+  away: boolean;
 }
 
 export interface DirListing {
   path: string;
   parent: string | null;
   entries: DirEntry[];
+  /** The drive's name when it is not connected. */
+  away: string | null;
+}
+
+export interface PlannedReport {
+  planned: number;
+  /** Another file is at the destination: these wait for a decision. */
+  conflicts: number;
+  already: number;
+  bytes: number;
+  /** Drives to connect. */
+  needs: string[];
+  skipped: string[];
+  short: boolean;
+  target_location_id: string;
 }
 
 export interface FilesErrors {
@@ -836,7 +892,6 @@ export type DedupScope = "within" | "vaults";
 
 export interface DedupOptions {
   scope: DedupScope;
-  newest: boolean;
   min_size: number;
   prefix?: string | null;
   location_id?: string | null;
@@ -846,6 +901,33 @@ export interface DupSample {
   keep_rel: string;
   other_rel: string;
   size: number;
+  keep_mtime: number;
+  other_mtime: number;
+  proof: Proof;
+}
+
+/** Which copy stays, after folders' own vaults and choices for two folders. */
+export interface KeepRule {
+  /** Vault ids, the first is kept before the others. */
+  order: string[];
+  /** What is still tied: the newest instead of the oldest. */
+  newest: boolean;
+}
+
+/** Different files under the same names on two vaults. */
+export interface VersionPair {
+  key: string;
+  folder: string;
+  a_location_id: string;
+  a_name: string;
+  b_location_id: string;
+  b_name: string;
+  files: number;
+  a_newer: number;
+  b_newer: number;
+  /** Erases already asked for. */
+  asked: number;
+  sample: { rel: string; a_size: number; a_mtime: number; b_size: number; b_mtime: number }[];
 }
 
 export interface DupPair {
@@ -858,6 +940,10 @@ export interface DupPair {
   other_folder: string;
   files: number;
   bytes: number;
+  /** Of those, only likely the same: not read in full yet. */
+  likely: number;
+  /** You chose this side for these two folders. */
+  chosen: boolean;
   proposed: number;
   rejected: number;
   sample: DupSample[];
@@ -939,6 +1025,8 @@ export interface JobProgress {
   deleted: number;
   failed: number;
   conflicts: number;
+  /** Approved changes handed back: a file is not what was approved. */
+  returned: number;
   done: boolean;
   status: string;
 }
@@ -992,6 +1080,15 @@ export const api = {
   spaceReport: () => invoke<SpaceReport>("space_report"),
   dedupPairs: (opts: DedupOptions, limit = 300) => invoke<DupReport>("dedup_pairs", { opts, limit }),
   dedupErase: (opts: DedupOptions, key: string) => invoke<number>("dedup_erase", { opts, key }),
+  versionPairs: (opts: DedupOptions) => invoke<VersionPair[]>("version_pairs", { opts }),
+  decideVersions: (opts: DedupOptions, key: string, keep: "newer" | "a" | "b" | "both") => invoke<number>("decide_versions", { opts, key, keep }),
+  keepRule: () => invoke<KeepRule>("keep_rule"),
+  setKeepRule: (rule: KeepRule) => invoke<void>("set_keep_rule", { rule }),
+  /** For these two folders keep this side, or with `forget` follow the general rule again. */
+  keepFolder: (keepId: string, keepFolder: string, otherId: string, otherFolder: string, forget = false) =>
+    invoke<void>("keep_folder", { keepId, keepFolder, otherId, otherFolder, forget }),
+  /** Take approvals that no longer hold off the list. */
+  clearVoid: (locationId: string) => invoke<number>("clear_void", { locationId }),
 
 
   listRoutines: () => invoke<Routine[]>("list_routines"),
@@ -1055,6 +1152,8 @@ export const api = {
   fileChecksum: (path: string) => invoke<string>("file_checksum", { path }),
   startTransfer: (sources: string[], destDir: string, isMove: boolean, policy?: ConflictPolicy) =>
     invoke<string>("start_transfer", { sources, destDir, isMove, policy: policy ?? null }),
+  /** Plan a copy or move for when its drives are connected. */
+  planTransfer: (sources: string[], destDir: string, isMove: boolean) => invoke<PlannedReport>("plan_transfer", { sources, destDir, isMove }),
   revealPath: (path: string) => invoke<void>("reveal_path", { path }),
   /** A path on a registered drive, in Explorer; one not there yet opens the nearest folder above it. */
   revealIn: (locationId: string, rel: string) => invoke<void>("reveal_in", { locationId, rel }),
@@ -1093,6 +1192,8 @@ export const api = {
     listen<Recommendation>("recommendation", (e) => cb(e.payload)),
   onDeviceReport: (cb: (r: DeviceReport) => void): Promise<UnlistenFn> =>
     listen<DeviceReport>("device-report", (e) => cb(e.payload)),
+  onWorkReady: (cb: (r: ReadyReport) => void): Promise<UnlistenFn> =>
+    listen<ReadyReport>("work-ready", (e) => cb(e.payload)),
   onRuleRun: (cb: (message: string) => void): Promise<UnlistenFn> =>
     listen<string>("rule-run", (e) => cb(e.payload)),
   onEjectProgress: (cb: (p: EjectProgress) => void): Promise<UnlistenFn> =>

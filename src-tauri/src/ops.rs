@@ -170,8 +170,11 @@ fn scan_then(app: &AppHandle, loc: Location, mode: scan::ScanMode, connected: Op
         scan::scan_tidying(&db, &app2, &key2, &loc, mode, connected, cancel.clone());
         if !cancel.load(Ordering::Relaxed) {
             after(&loc);
+        } else {
+            crate::ready::scan_stopped(&loc.id);
         }
         unregister(&app2, &key2);
+        crate::ready::listed(&app2, &loc.id);
         if mode != scan::ScanMode::Quick {
             rebuild_plan(&app2);
         }
@@ -179,11 +182,18 @@ fn scan_then(app: &AppHandle, loc: Location, mode: scan::ScanMode, connected: Op
     Ok(key)
 }
 
+/// Carry out what is approved for a drive; drives not scanned since they
+/// came are scanned first.
 pub fn start_apply(app: &AppHandle, vault: Location) -> Result<String, String> {
+    crate::ready::start(app, vault)
+}
+
+/// `only`: a routine starts its own changes, nothing else.
+pub fn start_apply_now(app: &AppHandle, vault: Location, only: Option<Vec<i64>>) -> Result<String, String> {
     if !vault.online {
         return Err(format!("'{}' is offline. Plug it in and try again.", vault.name));
     }
-    if is_running(app, &format!("scan:{}", vault.id)) {
+    if crate::ready::walking(app, &vault.id) {
         return Err(format!("'{}' is being scanned; apply the changes when the scan is done.", vault.name));
     }
     let key = format!("apply:{}", vault.id);
@@ -193,7 +203,7 @@ pub fn start_apply(app: &AppHandle, vault: Location) -> Result<String, String> {
     std::thread::spawn(move || {
         let db = app2.state::<AppState>().db.clone();
         let opts = crate::schedule::engine_options_db(&db);
-        apply::apply(&db, &app2, &vault, flags.cancel, flags.pause, &opts);
+        apply::apply_only(&db, &app2, &vault, only.as_deref(), flags.cancel, flags.pause, &opts);
         unregister(&app2, &key2);
         rebuild_plan(&app2);
     });
@@ -400,18 +410,29 @@ pub fn on_attached(app: &AppHandle, loc: &Location, connected: Option<std::time:
     // Unfinished copies (drive pulled, power lost) and old trash go with the
     // scan: finding them takes a look at the whole drive, which is most of
     // the wait on one that just connected, and the scan shows how far it is.
-    if crate::roles::auto_scan(&loc.kind) && !settings.as_ref().is_some_and(|s| s.pause_auto_scans) {
+    let auto = crate::roles::auto_scan(&loc.kind) && !settings.as_ref().is_some_and(|s| s.pause_auto_scans);
+    // Approved work waits for this drive: it is looked at first, whatever
+    // the role or the pause, and the notice follows (see `ready`).
+    let work = connected.is_some() && app.try_state::<AppState>().and_then(|s| s.db.conn().ok()).and_then(|c| crate::approvals::has_work(&c, &loc.id).ok()).unwrap_or(false);
+    if auto || work {
         // A vault whose full verification is overdue gets it now, on the
         // schedule from Settings, instead of the usual scan.
-        let verify = loc.kind == crate::roles::VAULT
+        let verify = auto
+            && !work
+            && loc.kind == crate::roles::VAULT
             && settings.as_ref().is_some_and(|s| s.verify_months > 0)
             && app
                 .try_state::<AppState>()
                 .and_then(|s| s.db.conn().ok())
                 .map(|c| crate::health::verify_due(&crate::health::evidence_for(&c, &loc, settings.as_ref().map(|s| s.verify_months).unwrap_or(0))))
                 .unwrap_or(false);
-        let mode = scan::ScanMode::for_kind(&loc.kind, false, verify);
-        let _ = scan_then(app, loc.clone(), mode, connected, move |l| purge_old_trash(l, keep_days));
+        let mode = if auto { scan::ScanMode::for_kind(&loc.kind, false, verify) } else { scan::ScanMode::Quick };
+        if connected.is_some() {
+            crate::ready::came(&loc.id);
+        }
+        if scan_then(app, loc.clone(), mode, connected, move |l| purge_old_trash(l, keep_days)).is_err() && !is_running(app, &format!("scan:{}", loc.id)) {
+            crate::ready::listed(app, &loc.id);
+        }
         return report;
     }
     let leftovers = connected.map_or(0, |at| crate::trash::clean_temp(root, at));

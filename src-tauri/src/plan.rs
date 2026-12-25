@@ -22,6 +22,7 @@
 //!   are copied there; newer cloud documents flow back like device files.
 
 use crate::db::{self, Db};
+use crate::keep::{compare, Copy, Keep, Proof};
 use crate::models::*;
 use crate::roles;
 use crate::routines::{FileFacts, Router};
@@ -46,10 +47,14 @@ struct Ctx<'a> {
     router: Router,
     /// The vault holding the most files of each standard folder.
     neighbours: HashMap<String, (String, i64)>,
+    /// Which copy of a duplicate stays.
+    keep: Keep,
+    /// Copies the owner approved, by the file they are of: (kind, target).
+    approved: HashMap<(String, String), Vec<(String, String)>>,
 }
 
-/// How long a vault's record stays trustworthy as the reason to erase a
-/// duplicate on another vault.
+/// How long a vault's record stays trustworthy as the copy a routine's erase
+/// relies on. (Nothing is erased on a record alone: see `apply`.)
 pub const FRESH_DAYS: i64 = 30;
 
 /// True when a location is connected, or was last seen within `FRESH_DAYS`.
@@ -131,6 +136,13 @@ impl Ctx<'_> {
         self.vault_for(rel).map(|(v, a)| (v, format!("; {}", self.assignment_note(rel, a)), routine))
     }
 
+    /// Copies of this file already approved. They stand while the file is
+    /// what was approved, so a drive that connects never makes the planner
+    /// withdraw a decision in favour of another way there.
+    fn approved_for(&self, src: &str, rel: &str) -> &[(String, String)] {
+        self.approved.get(&(src.to_string(), rel.to_lowercase())).map(Vec::as_slice).unwrap_or_default()
+    }
+
     fn assignment_note(&self, rel: &str, assigned: bool) -> String {
         let folder = rel.split('/').next().unwrap_or("");
         if assigned {
@@ -158,6 +170,8 @@ pub fn rebuild(db: &Db) -> Result<usize> {
 /// as they are).
 pub fn rebuild_with(db: &Db, locs: Vec<Location>) -> Result<usize> {
     let conn = db.conn()?;
+    // First what the scans mean for the approvals already given.
+    crate::approvals::recheck(&conn)?;
     let vaults: Vec<&Location> = locs.iter().filter(|l| l.kind == roles::VAULT).collect();
     let staging = locs
         .iter()
@@ -170,7 +184,7 @@ pub fn rebuild_with(db: &Db, locs: Vec<Location>) -> Result<usize> {
     let assignments = db::folder_vaults(&conn)?;
     let router = Router::load(&conn)?;
     let neighbours = crate::rules::folder_holders(&conn)?;
-    let ctx = Ctx { vaults, staging, clouds, assignments, names, online, fresh, router, neighbours };
+    let ctx = Ctx { vaults, staging, clouds, assignments, names, online, fresh, router, neighbours, keep: Keep::load(&conn)?, approved: approved_copies(&conn)? };
     let mut out: Vec<NewAction> = Vec::new();
     if !ctx.vaults.is_empty() || ctx.staging.is_some() {
         route_sources(&conn, &ctx, &mut out)?;
@@ -178,11 +192,11 @@ pub fn rebuild_with(db: &Db, locs: Vec<Location>) -> Result<usize> {
     if !ctx.vaults.is_empty() {
         staging_to_vault(&conn, &ctx, &mut out)?;
         release_staged(&conn, &ctx, &mut out)?;
-        vault_same_path(&conn, &ctx, &mut out)?;
-        vault_same_content(&conn, &ctx, &mut out)?;
+        vault_duplicates(&conn, &ctx, &mut out)?;
     }
     routine_cloud(&conn, &ctx, &mut out)?;
     routine_erases(&conn, &ctx, &mut out)?;
+    drop_opposites(&conn, &mut out)?;
     // Twins have no record, so a file elsewhere can look missing beside them:
     // nothing is planned to or from their names (see twins.rs).
     let twins = db::twin_keys(&conn)?;
@@ -231,6 +245,16 @@ fn cap_fairly(out: &mut Vec<NewAction>, cap: usize) {
     }
 }
 
+fn approved_copies(conn: &Connection) -> Result<HashMap<(String, String), Vec<(String, String)>>> {
+    let mut out: HashMap<(String, String), Vec<(String, String)>> = HashMap::new();
+    let mut st = conn.prepare("SELECT source_location_id, source_rel, kind, target_location_id FROM actions WHERE status = 'approved' AND kind IN ('copy', 'replace') AND source_rel = target_rel COLLATE NOCASE")?;
+    for row in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))? {
+        let (src, rel, kind, target) = row?;
+        out.entry((src, rel.to_lowercase())).or_default().push((kind, target));
+    }
+    Ok(out)
+}
+
 /// Fallback when no vault is assigned for a folder: the connected vault with
 /// the most free space, else the one with the most free space last seen.
 fn choose_vault<'a>(vaults: &[&'a Location]) -> Option<&'a Location> {
@@ -258,6 +282,7 @@ fn action(kind: &str, target: &str, rel: &str, source: &str, size: i64, reason: 
         reason,
         routine_id: None,
         due_at: None,
+        proof: String::new(),
     }
 }
 
@@ -347,6 +372,25 @@ fn route_sources(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) -> Resu
         };
         let routine_id = vault_target.as_ref().and_then(|t| t.2.clone());
 
+        // What the owner already approved for this file stays, unless it goes
+        // to a vault the folder or a routine has been turned away from since.
+        let decided = holder.is_some() || routine_id.is_some() || ctx.assignments.contains_key(rel.split('/').next().unwrap_or(""));
+        let mut standing = false; // approved, and its drive is here or no quicker way is
+        for (kind, target) in ctx.approved_for(&src_id, &rel) {
+            let to_stage = ctx.staging.is_some_and(|s| s.id == *target);
+            let to_vault = ctx.vaults.iter().any(|v| v.id == *target);
+            if !(to_stage && retired == 0 || to_vault) || (to_vault && decided && vault_target.as_ref().is_some_and(|t| t.0.id != *target)) {
+                continue;
+            }
+            let mut a = action(kind, target, &rel, &src_id, size, if to_stage { format!("To the staging drive, from {origin}") } else { direct_reason("") });
+            a.routine_id = routine_id.clone();
+            out.push(a);
+            standing |= ctx.is_online(target) || !(src_online && vault_target.as_ref().is_some_and(|t| t.0.online));
+        }
+        if standing {
+            continue;
+        }
+
         let via_staging = ctx.staging.filter(|_| retired == 0);
         match via_staging {
             Some(stage) => {
@@ -427,6 +471,8 @@ fn staging_to_vault(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) -> R
             }
             out.push(action("replace", vid, &rel, &stage.id, size, format!("Newer version waiting on the staging drive {stage_name}; the vault copy is outdated")));
         } else if let Some((v, assigned)) = ctx.vault_for(&rel) {
+            // An approved copy keeps its vault while the vault was only a suggestion.
+            let v = ctx.approved_for(&stage.id, &rel).iter().find_map(|(_, t)| ctx.vaults.iter().find(|x| !assigned && x.id == *t).copied()).unwrap_or(v);
             out.push(action("copy", &v.id, &rel, &stage.id, size, format!("From the staging drive {stage_name}; {}", ctx.assignment_note(&rel, assigned))));
         }
     }
@@ -450,9 +496,6 @@ fn release_staged(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) -> Res
         .query_map(params![stage.id, MTIME_TOLERANCE, MAX_ACTIONS as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<rusqlite::Result<_>>()?;
     for (rel, size, vault_id) in rows {
-        if !ctx.is_fresh(&vault_id) {
-            continue;
-        }
         out.push(NewAction {
             kind: "release".into(),
             target_location_id: stage.id.clone(),
@@ -546,6 +589,7 @@ fn routine_erases(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) -> Res
                 reason: format!("Routine \u{201c}{}\u{201d}{why}{}", c.routine.name, due.as_deref().map(|d| format!("; due {}", &d[..10])).unwrap_or_default()),
                 routine_id: Some(c.id().to_string()),
                 due_at: due,
+                proof: String::new(),
             });
             n += 1;
             if n >= crate::routines::ERASE_CAP {
@@ -556,117 +600,121 @@ fn routine_erases(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) -> Res
     Ok(())
 }
 
-/// Same path on two or more vaults: keep the most recent, erase the others.
-fn vault_same_path(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) -> Result<()> {
-    let mut dups = conn.prepare(
-        "SELECT f.rel_path FROM files f JOIN locations l ON l.id = f.location_id
-         WHERE l.kind = 'vault' GROUP BY f.rel_path HAVING COUNT(DISTINCT f.location_id) > 1
-           AND NOT EXISTS (SELECT 1 FROM actions r WHERE r.status = 'rejected' AND r.kind = 'delete' AND r.target_rel = f.rel_path)
-         LIMIT ?1",
-    )?;
-    let mut rows = conn.prepare(
-        "SELECT f.location_id, f.size, f.mtime FROM files f JOIN locations l ON l.id = f.location_id
-         WHERE l.kind = 'vault' AND f.rel_path = ?1",
-    )?;
-    let paths: Vec<String> = dups
-        .query_map(params![MAX_ACTIONS as i64], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    for rel in paths {
-        let copies: Vec<(String, i64, i64)> = rows
-            .query_map(params![rel], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-            .collect::<rusqlite::Result<_>>()?;
-        // Keep the newest; among identical copies prefer the assigned vault.
-        let assigned = ctx.vault_for(&rel).filter(|(_, a)| *a).map(|(v, _)| v.id.clone());
-        let Some(keep) = copies.iter().max_by(|a, b| {
-            let ia = assigned.as_deref() == Some(a.0.as_str());
-            let ib = assigned.as_deref() == Some(b.0.as_str());
-            (a.2, a.1, ia).cmp(&(b.2, b.1, ib)).then_with(|| b.0.cmp(&a.0))
-        }) else { continue };
-        let keep_name = ctx.name(&keep.0);
-        // The keeper's record must be recent: a vault not seen for months
-        // may no longer hold the file, and an erase on that basis would be
-        // the only copy going.
-        if !ctx.is_fresh(&keep.0) {
-            continue;
+/// The same file on two or more vaults: one copy stays (see `keep`), the
+/// others are proposed for the trash. Files whose checksums match, whatever
+/// their names; and files at the same path that nothing tells apart yet,
+/// which are read in full before anything is erased. Files known to differ
+/// are versions, not copies: Find lists them, nothing is proposed.
+fn vault_duplicates(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) -> Result<()> {
+    let row = |r: &rusqlite::Row| Ok(Copy { location_id: r.get(0)?, rel: r.get(1)?, size: r.get(2)?, mtime: r.get(3)?, hash: r.get(4)?, ends: r.get(5)? });
+    const COLS: &str = "f.location_id, f.rel_path, f.size, f.mtime, f.hash, f.fingerprint";
+    // What goes, and what others go for: a file is never both.
+    let mut going: HashSet<(String, String)> = HashSet::new();
+    let mut kept: HashSet<(String, String)> = HashSet::new();
+    let key = |c: &Copy| (c.location_id.clone(), c.rel.to_lowercase());
+    let mut settle = |copies: &[Copy], proof: Proof, out: &mut Vec<NewAction>| {
+        let Some(keep) = ctx.keep.choose(copies).map(|i| &copies[i]) else { return };
+        if going.contains(&key(keep)) {
+            return;
         }
-        for (loc, size, mtime) in &copies {
-            if *loc == keep.0 {
-                continue;
+        for c in copies {
+            if c.location_id == keep.location_id || kept.contains(&key(c)) || going.contains(&key(c)) {
+                continue; // copies inside the kept vault are a within-drive matter
             }
-            let identical = *size == keep.1 && (*mtime - keep.2).abs() <= MTIME_TOLERANCE;
+            going.insert(key(c));
+            kept.insert(key(keep));
+            let keep_name = ctx.name(&keep.location_id);
             out.push(NewAction {
                 kind: "delete".into(),
-                target_location_id: loc.clone(),
-                target_rel: rel.clone(),
+                target_location_id: c.location_id.clone(),
+                target_rel: c.rel.clone(),
                 // The keeper, so the erase can be re-checked against it.
-                source_location_id: keep.0.clone(),
-                source_rel: rel.clone(),
-                size: *size,
-                reason: if identical {
-                    format!("Identical copy also on {keep_name}")
-                } else {
-                    format!("Older version; {keep_name} has the most recent one")
+                source_location_id: keep.location_id.clone(),
+                source_rel: keep.rel.clone(),
+                size: c.size,
+                reason: match proof {
+                    Proof::Same => format!("Same content as {keep_name}: {}", keep.rel),
+                    _ => format!("Likely the same as on {keep_name}; both are read in full before this one is erased"),
                 },
+                proof: proof.as_str().into(),
                 ..Default::default()
             });
+        }
+    };
+
+    let hashes: Vec<String> = conn
+        .prepare(
+            "SELECT f.hash FROM files f JOIN locations l ON l.id = f.location_id
+             WHERE l.kind = 'vault' AND f.hash IS NOT NULL AND f.size > 0
+             GROUP BY f.hash HAVING COUNT(DISTINCT f.location_id) > 1
+               AND NOT EXISTS (
+                SELECT 1 FROM actions r JOIN files rf ON rf.location_id = r.target_location_id AND rf.rel_path = r.target_rel
+                WHERE r.status = 'rejected' AND r.kind = 'delete' AND rf.hash = f.hash)
+             LIMIT ?1",
+        )?
+        .query_map(params![MAX_ACTIONS as i64], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut rows = conn.prepare(&format!("SELECT {COLS} FROM files f JOIN locations l ON l.id = f.location_id WHERE l.kind = 'vault' AND f.hash = ?1 AND NOT EXISTS (SELECT 1 FROM mismatches m WHERE m.location_id = f.location_id AND m.rel_path = f.rel_path)"))?;
+    for hash in hashes {
+        let copies: Vec<Copy> = rows.query_map(params![hash], row)?.collect::<rusqlite::Result<_>>()?;
+        settle(&copies, Proof::Same, out);
+    }
+
+    let paths: Vec<String> = conn
+        .prepare(
+            "SELECT f.rel_path FROM files f JOIN locations l ON l.id = f.location_id
+             WHERE l.kind = 'vault' GROUP BY f.rel_path HAVING COUNT(DISTINCT f.location_id) > 1 AND SUM(f.hash IS NULL) > 0
+               AND NOT EXISTS (SELECT 1 FROM actions r WHERE r.status = 'rejected' AND r.kind = 'delete' AND r.target_rel = f.rel_path)
+             LIMIT ?1",
+        )?
+        .query_map(params![MAX_ACTIONS as i64], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut rows = conn.prepare(&format!("SELECT {COLS} FROM files f JOIN locations l ON l.id = f.location_id WHERE l.kind = 'vault' AND f.rel_path = ?1 AND NOT EXISTS (SELECT 1 FROM mismatches m WHERE m.location_id = f.location_id AND m.rel_path = f.rel_path)"))?;
+    for rel in paths {
+        let copies: Vec<Copy> = rows.query_map(params![rel], row)?.collect::<rusqlite::Result<_>>()?;
+        for group in alike(copies) {
+            settle(&group, Proof::Likely, out);
         }
     }
     Ok(())
 }
 
-/// Same content under different names on two or more vaults: keep the copy
-/// the keep rule picks (assigned vault, outside Unprocessed, shortest path,
-/// oldest), erase the rest.
-fn vault_same_content(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) -> Result<()> {
-    let mut dups = conn.prepare(
-        "SELECT f.hash FROM files f JOIN locations l ON l.id = f.location_id
-         WHERE l.kind = 'vault' AND f.hash IS NOT NULL AND f.size > 0
-         GROUP BY f.hash HAVING COUNT(DISTINCT f.location_id) > 1
-           AND NOT EXISTS (
-            SELECT 1 FROM actions r JOIN files rf ON rf.location_id = r.target_location_id AND rf.rel_path = r.target_rel
-            WHERE r.status = 'rejected' AND r.kind = 'delete' AND rf.hash = f.hash)
-         LIMIT ?1",
-    )?;
-    let mut rows = conn.prepare(
-        "SELECT f.location_id, f.rel_path, f.size, f.mtime FROM files f JOIN locations l ON l.id = f.location_id
-         WHERE l.kind = 'vault' AND f.hash = ?1",
-    )?;
-    let hashes: Vec<String> = dups
-        .query_map(params![MAX_ACTIONS as i64], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    for hash in hashes {
-        let copies: Vec<(String, String, i64, i64)> = rows
-            .query_map(params![hash], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-            .collect::<rusqlite::Result<_>>()?;
-        let distinct_paths: HashSet<&str> = copies.iter().map(|c| c.1.as_str()).collect();
-        if distinct_paths.len() < 2 {
-            continue; // same path everywhere: vault_same_path already handled it
-        }
-        // The Library's keep rule, so both show the same keeper.
-        let Some(keep) = copies.iter().max_by_key(|c| {
-            let assigned = ctx.vault_for(&c.1).filter(|(_, a)| *a).map(|(v, _)| v.id.as_str());
-            crate::library::keeper_rank(&c.0, &c.1, c.3, assigned, false)
-        }) else { continue };
-        let keep_name = ctx.name(&keep.0);
-        if !ctx.is_fresh(&keep.0) {
-            continue;
-        }
-        for (loc, rel, size, _) in &copies {
-            if *loc == keep.0 {
-                continue; // copies inside the kept vault are a within-drive matter
-            }
-            out.push(NewAction {
-                kind: "delete".into(),
-                target_location_id: loc.clone(),
-                target_rel: rel.clone(),
-                source_location_id: keep.0.clone(),
-                source_rel: keep.1.clone(),
-                size: *size,
-                reason: format!("Same content as {keep_name}: {}", keep.1),
-                ..Default::default()
-            });
+/// The files at one path, split so that no group holds two known to differ.
+pub fn alike(copies: Vec<Copy>) -> Vec<Vec<Copy>> {
+    let mut groups: Vec<Vec<Copy>> = Vec::new();
+    for c in copies {
+        match groups.iter_mut().find(|g| g.iter().all(|o| compare(o, &c) != Proof::Different)) {
+            Some(g) => g.push(c),
+            None => groups.push(vec![c]),
         }
     }
+    groups.retain(|g| g.len() > 1);
+    groups
+}
+
+/// Two copies never go for each other's sake. What the owner asked for on
+/// Find, and what a routine erases, come before the planner's own proposal.
+fn drop_opposites(conn: &Connection, out: &mut Vec<NewAction>) -> Result<()> {
+    type File = (String, String);
+    let mut erased: HashSet<File> = HashSet::new();
+    let mut kept: HashSet<File> = HashSet::new();
+    let mut st = conn.prepare("SELECT target_location_id, target_rel, source_location_id, source_rel FROM actions WHERE kind = 'delete' AND seen_stamp = 'user' AND status IN ('pending', 'approved')")?;
+    for row in st.query_map([], |r| Ok(((r.get::<_, String>(0)?, r.get::<_, String>(1)?), (r.get::<_, String>(2)?, r.get::<_, String>(3)?))))? {
+        let (t, s) = row?;
+        erased.insert((t.0, t.1.to_lowercase()));
+        kept.insert((s.0, s.1.to_lowercase()));
+    }
+    for a in out.iter().filter(|a| a.kind == "delete" && a.routine_id.is_some()) {
+        erased.insert((a.target_location_id.clone(), a.target_rel.to_lowercase()));
+    }
+    if erased.is_empty() {
+        return Ok(());
+    }
+    out.retain(|a| {
+        a.kind != "delete"
+            || a.routine_id.is_some()
+            || (!erased.contains(&(a.source_location_id.clone(), a.source_rel.to_lowercase())) && !kept.contains(&(a.target_location_id.clone(), a.target_rel.to_lowercase())))
+    });
     Ok(())
 }
 
@@ -699,8 +747,8 @@ mod tests {
         let db = Db::open(&dir).unwrap();
         let c = db.conn().unwrap();
         let mut locs = vec![loc("phone", "device", 0, true), loc("vaulta", "vault", 500, true), loc("vaultb", "vault", 900, false)];
-        // Vault B is away but was seen recently: its record may still justify
-        // erasing a duplicate elsewhere.
+        // Vault B is away: its record is enough to plan with (and `apply`
+        // waits for it).
         locs[2].last_seen = Some(db::now());
         for l in &locs {
             db::insert_location(&c, l).unwrap();
@@ -716,9 +764,12 @@ mod tests {
         db::upsert_file(&c, "vaulta", "Documents/report.docx", 19, t, None, "s").unwrap();
         db::upsert_file(&c, "vaulta", "Music/song.mp3", 30, t + 1, None, "s").unwrap();
         db::upsert_file(&c, "vaulta", "Documents/old.txt", 5, t, None, "s").unwrap();
-        // same path on both vaults, b is newer -> delete on a
-        db::upsert_file(&c, "vaulta", "Videos/clip.mp4", 100, t, None, "s").unwrap();
-        db::upsert_file(&c, "vaultb", "Videos/clip.mp4", 100, t + 50, None, "s").unwrap();
+        // same path and size on both vaults, nothing read yet, b is older -> delete on a
+        db::upsert_file(&c, "vaulta", "Videos/clip.mp4", 100, t + 50, None, "s").unwrap();
+        db::upsert_file(&c, "vaultb", "Videos/clip.mp4", 100, t, None, "s").unwrap();
+        // same path, other size: two versions, for the owner alone to decide
+        db::upsert_file(&c, "vaulta", "Videos/cut.mp4", 90, t, None, "s").unwrap();
+        db::upsert_file(&c, "vaultb", "Videos/cut.mp4", 95, t + 50, None, "s").unwrap();
         // identical content, different names, one in Unprocessed -> delete the Unprocessed one on b
         db::upsert_file(&c, "vaulta", "Pictures/holiday.jpg", 40, t, Some("HH"), "s").unwrap();
         db::upsert_file(&c, "vaultb", "Unprocessed/IMG_1.jpg", 40, t + 10, Some("HH"), "s").unwrap();
@@ -731,24 +782,14 @@ mod tests {
         let new = find(&actions, "copy", "vaulta", "Pictures/new.jpg").expect("suggested vault");
         assert!(new.reason.contains("already holds 1 file of Pictures"), "{}", new.reason);
         assert!(find(&actions, "replace", "vaulta", "Documents/report.docx").is_some());
-        let clip_delete = find(&actions, "delete", "vaulta", "Videos/clip.mp4").expect("older copy erased");
+        let clip_delete = find(&actions, "delete", "vaulta", "Videos/clip.mp4").expect("the copy that is not kept");
+        assert_eq!(clip_delete.proof, "likely");
         assert_eq!((clip_delete.source_location_id.as_str(), clip_delete.source_rel.as_str()), ("vaultb", "Videos/clip.mp4"), "the keeper is recorded");
         assert!(find(&actions, "delete", "vaultb", "Unprocessed/IMG_1.jpg").is_some());
         assert!(actions.iter().all(|a| a.status == "pending"));
-        // Approve all never approves an erase of a non-identical copy.
-        assert_eq!(db::set_actions_status_for_vault(&c, "vaulta", "pending", "approved").unwrap(), 2, "copy + replace only");
+        // Approve all leaves the conflict to its own click.
+        assert_eq!(db::set_actions_status_for_vault(&c, "vaulta", "pending", "approved").unwrap(), 3, "copy, replace and the likely copy");
         db::set_actions_status_for_vault(&c, "vaulta", "approved", "pending").unwrap();
-
-        // A vault not seen for months no longer justifies erasing anything.
-        {
-            let mut stale = locs.clone();
-            stale[2].last_seen = Some((chrono::Utc::now() - chrono::Duration::days(FRESH_DAYS + 5)).to_rfc3339());
-            rebuild_with(&db, stale).unwrap();
-            let actions = db::list_actions(&c, None, None, 100).unwrap();
-            assert!(find(&actions, "delete", "vaulta", "Videos/clip.mp4").is_none(), "stale keeper: no erase proposed");
-            assert!(find(&actions, "delete", "vaultb", "Unprocessed/IMG_1.jpg").is_some(), "vault A is online: still the keeper");
-            rebuild(&db).unwrap();
-        }
 
         // Assigning Pictures to vault B moves the proposal there.
         db::set_folder_vault(&c, "Pictures", Some("vaultb")).unwrap();
@@ -939,7 +980,7 @@ mod tests {
         let lone = find(&actions, "delete", "vaulta", "Pictures/Screenshots/lone.png").unwrap();
         assert_eq!(lone.source_location_id, "vaulta", "stands for itself");
         assert!(lone.reason.contains("no other copy"));
-        assert!(find(&actions, "delete", "vaultb", "Pictures/Screenshots/old.png").is_some_and(|a| a.routine_id.is_none()), "the planner's identical-copy erase");
+        assert!(find(&actions, "delete", "vaultb", "Pictures/Screenshots/old.png").is_none(), "the planner does not ask for the other half of the pair");
 
         // Pausing the routine withdraws what it planned.
         routines::set_status(&c, &erase.id, routines::PAUSED).unwrap();

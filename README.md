@@ -53,8 +53,14 @@ where erased and released files wait.
 - **Hierarchy**: device → staging drive → vault → cloud. A file goes straight
   to its vault when both are connected; otherwise it waits on the staging drive
   and moves on at the next backup day. One copy per file on the vaults.
+- **Plan ahead**: decide, erase duplicates, copy or move files between drives
+  that are in the drawer. When the right drives are connected the app scans
+  them, checks every planned file, and tells you once what can be done now,
+  what waits for which drive, and what no longer holds.
 - **Library**: browse every file the app has ever seen, even on a drive in the
-  drawer; see what each vault holds and find duplicate folders across vaults.
+  drawer; see what each vault holds and find duplicate folders across vaults. Choose
+  which vault keeps its copy, in general or for two folders; different versions
+  of a file are listed apart and never treated as duplicates.
 - **Safety**: the computer is kept awake while a backup runs (the screen may
   still turn off). Nothing is ever deleted outright. Erases go to the drive's trash,
   listed and restorable. Copies are verified with BLAKE3 checksums, and a
@@ -125,6 +131,11 @@ src-tauri/src/
   eject.rs         Safe eject: the USB device behind a drive, and who blocks it
   triggers.rs       When routines act: backup days, a time, scans, low space
   rules.rs          The device report and unattended routine runs
+  keep.rs           Which copy of a duplicate stays: one rule for all
+  planned.rs        Copies and moves planned while drives are away
+  approvals.rs      What an approval was given for, checked after every scan
+  ready.rs          What can be done now, and the notice about it
+  fresh.rs          Which drives were scanned since they were connected
   twins.rs          Files whose names differ only in capitals: listed, never touched
   library.rs        Library browsing, space and duplicate folders
   engine.rs         Native copy engine with verify, pause and stop

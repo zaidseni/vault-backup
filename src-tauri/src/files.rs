@@ -95,10 +95,13 @@ pub fn list_dir(conn: &rusqlite::Connection, path: &str) -> Result<DirListing> {
                 mtime: 0,
                 hidden: false,
                 location_id: None,
+                away: false,
             });
         }
-        for l in db::list_locations(conn)? {
-            if !Path::new(&l.root_path).is_dir() {
+        let disks = locations::list_disks();
+        for mut l in db::list_locations(conn)? {
+            locations::resolve(&mut l, &disks);
+            if !l.online && l.kind == crate::roles::IGNORED && !l.retired_vault {
                 continue;
             }
             let role = match l.kind.as_str() {
@@ -108,9 +111,12 @@ pub fn list_dir(conn: &rusqlite::Connection, path: &str) -> Result<DirListing> {
                 "device" => "device",
                 _ => "ignored",
             };
-            entries.push(DirEntry { name: format!("{} · {role}", l.name), path: l.root_path.clone(), is_dir: true, size: 0, mtime: 0, hidden: false, location_id: Some(l.id.clone()) });
+            entries.push(DirEntry { name: format!("{} · {role}", l.name), path: if l.online { l.root_path.clone() } else { crate::planned::virtual_path(&l.id, "") }, is_dir: true, size: 0, mtime: 0, hidden: false, location_id: Some(l.id.clone()), away: !l.online });
         }
-        return Ok(DirListing { path: String::new(), parent: None, entries });
+        return Ok(DirListing { path: String::new(), parent: None, entries, away: None });
+    }
+    if crate::planned::is_virtual(path) {
+        return crate::planned::list_dir(conn, path);
     }
     let dir = checked(path)?;
     if !dir.is_dir() {
@@ -132,11 +138,12 @@ pub fn list_dir(conn: &rusqlite::Connection, path: &str) -> Result<DirListing> {
             mtime: mtime_secs(&md),
             hidden,
             location_id: None,
+            away: false,
         });
     }
     entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
     let parent = dir.parent().map(|p| p.to_string_lossy().to_string()).or(Some(String::new()));
-    Ok(DirListing { path: dir.to_string_lossy().to_string(), parent, entries })
+    Ok(DirListing { path: dir.to_string_lossy().to_string(), parent, entries, away: None })
 }
 
 #[cfg(windows)]
@@ -472,6 +479,7 @@ fn run_transfer(app: &AppHandle, key: &str, t: &Transfer, opts: &EngineOptions, 
                     dst,
                     size: it.size,
                     mtime: it.mtime,
+                    check: None,
                     known_hash: None,
                     on_existing: OnExisting::Trash { root: trash_root.clone(), stamp: stamp.clone() },
                 });

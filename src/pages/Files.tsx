@@ -10,6 +10,9 @@ const TRASH_DIR = ".vault-backup-trash";
 
 type Side = "left" | "right";
 
+/** A place on a drive that is not connected, shown from the record. */
+const isAway = (path: string) => path.startsWith("vault://");
+
 interface PaneState {
   path: string;
   listing: DirListing | null;
@@ -114,6 +117,19 @@ export default function Files({ store, sources, onClose }: { store: Store; sourc
     if (sources.length === 0) return;
     setBusy(true);
     try {
+      if (isAway(dest) || sources.some(isAway)) {
+        const r = await api.planTransfer(sources, dest, isMove);
+        const parts = [
+          r.planned > 0 && `${isMove ? "Move" : "Copy"} of ${formatCount(r.planned)} file${r.planned === 1 ? "" : "s"} (${formatBytes(r.bytes)}) planned${r.needs.length ? `; connect ${r.needs.join(" and ")}` : ""}`,
+          r.conflicts > 0 && `${formatCount(r.conflicts)} would replace a different file: decide under Back up`,
+          r.already > 0 && `${formatCount(r.already)} already there`,
+          r.skipped.length > 0 && `${formatCount(r.skipped.length)} left out (${r.skipped[0]})`,
+          r.short && "there may not be enough room",
+        ].filter(Boolean);
+        store.toast(parts.length ? `${parts.join(". ")}.` : "Nothing to plan.", r.short || r.skipped.length > 0 ? "error" : "success");
+        await store.refreshPlan();
+        return;
+      }
       await api.startTransfer(sources, dest, isMove, policyRef.current || undefined);
       store.toast(`${isMove ? "Moving" : "Copying"} ${formatCount(sources.length)} item${sources.length === 1 ? "" : "s"}…`);
     } catch (e) {
@@ -153,7 +169,7 @@ export default function Files({ store, sources, onClose }: { store: Store; sourc
 
   const open = (side: Side, entry: DirEntry) => {
     if (entry.is_dir) void load(side, entry.path);
-    else void api.revealPath(entry.path).catch((e) => store.toast(errorText(e), "error"));
+    else if (!entry.away) void api.revealPath(entry.path).catch((e) => store.toast(errorText(e), "error"));
   };
 
   const selectedEntries = (side: Side): DirEntry[] => {
@@ -164,6 +180,8 @@ export default function Files({ store, sources, onClose }: { store: Store; sourc
   const newFolder = async (side: Side) => {
     const name = window.prompt("Name of the new folder");
     if (!name) return;
+    // Away: the folder comes with the first file planned into it.
+    if (isAway(panes[side].path)) return void load(side, `${panes[side].path}/${name}`);
     try {
       await api.makeDir(panes[side].path, name);
       await load(side, panes[side].path, true);
@@ -237,7 +255,7 @@ export default function Files({ store, sources, onClose }: { store: Store; sourc
     <div className="sheet" role="dialog" aria-label="Copy to">
       <header className="page-head row-between">
         <div>
-          <div className="row"><h1>Copy to…</h1><Help>{sources.length > 0 ? "Your selection is in the left pane. Open the destination folder in the right pane and press Copy → (or Move →)." : "Browse any drive, select, and copy or move to the other pane."} Copies run through the same engine as backups: verified, replaced files go to the trash first, and the catalog follows. Drag from Explorer onto a pane to copy into it; hold Shift while dropping between panes to move.</Help></div>
+          <div className="row"><h1>Copy to…</h1><Help>{sources.length > 0 ? "Your selection is in the left pane. Open the destination folder in the right pane and press Copy → (or Move →)." : "Browse any drive, select, and copy or move to the other pane."} Copies run through the same engine as backups: verified, replaced files go to the trash first, and the catalog follows. Drag from Explorer onto a pane to copy into it; hold Shift while dropping between panes to move. Drives that are not connected are listed too: copies and moves with them are planned, checked when the drives are here, and start when you say so.</Help></div>
         </div>
         <div className="row">
           <label className="field" style={{ minWidth: 220 }}>
@@ -258,23 +276,26 @@ export default function Files({ store, sources, onClose }: { store: Store; sourc
           const sel = selectedEntries(side);
           const selBytes = sel.reduce((a, e) => a + (e.is_dir ? 0 : e.size), 0);
           const atRoot = !pane.path;
+          const away = pane.listing?.away ?? null;
+          const plan = away !== null || isAway(panes[other(side)].path) || sel.some((e) => e.away);
+          const planned = plan ? ". It waits until its drives are connected" : "";
           return (
             <section key={side} ref={side === "left" ? leftPaneRef : undefined} className={`pane ${active === side ? "pane-active" : ""} ${dropSide === side ? "pane-drop" : ""}`} onMouseDown={() => setActive(side)}
               onDragOver={(ev) => { ev.preventDefault(); setDropSide(side); }} onDragLeave={() => setDropSide(null)} onDrop={(ev) => onDrop(side, ev)}>
               <div className="pane-head">
                 <button className="btn btn-sm" title="Up one level" disabled={atRoot} onClick={() => load(side, pane.listing?.parent ?? "")}>↑</button>
                 <button className="btn btn-sm" title="Drives and registered locations" onClick={() => load(side, "")}>⌂</button>
-                <input value={pane.path} placeholder="Drives" onChange={(e) => setPanes((p) => ({ ...p, [side]: { ...p[side], path: e.target.value } }))} onKeyDown={(e) => { if (e.key === "Enter") void load(side, pane.path); }} />
+                <input value={away !== null ? `${away}: ${pane.path.replace(/^vault:\/\/[^/]+\/?/, "") || "top of the drive"}` : pane.path} readOnly={away !== null} title={away !== null ? "Not connected: what the last scan found" : undefined} placeholder="Drives" onChange={(e) => setPanes((p) => ({ ...p, [side]: { ...p[side], path: e.target.value } }))} onKeyDown={(e) => { if (e.key === "Enter") void load(side, pane.path); }} />
                 <button className="btn btn-sm" title="Reload" onClick={() => load(side, pane.path, true)}>↻</button>
               </div>
               <div className="pane-tools">
-                <button className="btn btn-sm" disabled={busy || sel.length === 0 || !panes[other(side)].path} title={`Copy the selection to the ${other(side)} pane`} onClick={() => transfer(sel.map((e) => e.path), panes[other(side)].path, false)}>Copy →</button>
-                <button className="btn btn-sm" disabled={busy || sel.length === 0 || !panes[other(side)].path} title={`Move the selection to the ${other(side)} pane`} onClick={() => transfer(sel.map((e) => e.path), panes[other(side)].path, true)}>Move →</button>
+                <button className="btn btn-sm" disabled={busy || sel.length === 0 || !panes[other(side)].path} title={`Copy the selection to the ${other(side)} pane${planned}`} onClick={() => transfer(sel.map((e) => e.path), panes[other(side)].path, false)}>{plan ? "Plan copy →" : "Copy →"}</button>
+                <button className="btn btn-sm" disabled={busy || sel.length === 0 || !panes[other(side)].path} title={`Move the selection to the ${other(side)} pane${planned}`} onClick={() => transfer(sel.map((e) => e.path), panes[other(side)].path, true)}>{plan ? "Plan move →" : "Move →"}</button>
                 <button className="btn btn-sm btn-ghost" disabled={atRoot} onClick={() => newFolder(side)}>New folder</button>
-                <button className="btn btn-sm btn-ghost" disabled={sel.length !== 1 || atRoot} onClick={() => renameOne(side)}>Rename</button>
-                <button className="btn btn-sm btn-ghost danger" disabled={sel.length === 0 || atRoot} onClick={() => remove(side)}>To trash</button>
-                <button className="btn btn-sm btn-ghost" disabled={sel.length !== 1 || sel[0]?.is_dir} onClick={() => checksum(side)}>Checksum</button>
-                <button className="btn btn-sm btn-ghost" disabled={atRoot} onClick={() => api.revealPath(pane.path).catch((e) => store.toast(errorText(e), "error"))}>Explorer</button>
+                <button className="btn btn-sm btn-ghost" disabled={sel.length !== 1 || atRoot || away !== null} onClick={() => renameOne(side)}>Rename</button>
+                <button className="btn btn-sm btn-ghost danger" disabled={sel.length === 0 || atRoot || away !== null} onClick={() => remove(side)}>To trash</button>
+                <button className="btn btn-sm btn-ghost" disabled={sel.length !== 1 || sel[0]?.is_dir || away !== null} onClick={() => checksum(side)}>Checksum</button>
+                <button className="btn btn-sm btn-ghost" disabled={atRoot || away !== null} onClick={() => api.revealPath(pane.path).catch((e) => store.toast(errorText(e), "error"))}>Explorer</button>
                 <span className="grow" />
                 <label className="check small"><input type="checkbox" checked={pane.showHidden} onChange={(e) => setPanes((p) => ({ ...p, [side]: { ...p[side], showHidden: e.target.checked } }))} /><span>hidden</span></label>
               </div>
@@ -286,9 +307,9 @@ export default function Files({ store, sources, onClose }: { store: Store; sourc
                   </thead>
                   <tbody>
                     {entries.map((e) => (
-                      <tr key={e.path} className={`${pane.selected.has(e.path) ? "sel" : ""} ${e.hidden ? "hid" : ""}`} draggable={!atRoot}
+                      <tr key={e.path} className={`${pane.selected.has(e.path) ? "sel" : ""} ${e.hidden || e.away ? "hid" : ""}`} draggable={!atRoot}
                         onClick={(ev) => select(side, e, ev)} onDoubleClick={() => open(side, e)} onDragStart={(ev) => onDragStart(side, e, ev)}>
-                        <td title={e.path}>{e.is_dir ? "▸ " : ""}{e.name}</td>
+                        <td title={e.away ? (atRoot ? "Not connected: what the last scan found" : undefined) : e.path}>{e.is_dir ? "▸ " : ""}{e.name}</td>
                         <td className="right">{e.is_dir ? (atRoot && e.size ? formatBytes(e.size) + " used" : "") : formatBytes(e.size)}</td>
                         <td className="muted">{e.mtime ? formatMtime(e.mtime) : ""}</td>
                       </tr>

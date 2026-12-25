@@ -187,6 +187,10 @@ pub fn after_device_scan(app: &AppHandle, device: &Location) {
     if let Err(e) = routines::sync_suggestions(&conn, &locs) {
         eprintln!("routine suggestions failed: {e}");
     }
+    // One notice, not two: approved work of this device has its own.
+    if crate::ready::expected(&device.id) && crate::approvals::has_work(&conn, &device.id).unwrap_or(false) {
+        return;
+    }
     match device_report(&conn, &locs, &device.id) {
         Ok(report) => {
             let _ = app.emit("device-report", &report);

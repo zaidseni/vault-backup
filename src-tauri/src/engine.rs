@@ -16,7 +16,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::mpsc;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// FAT and exFAT store timestamps with 2 second granularity.
@@ -145,6 +145,18 @@ pub enum OnExisting {
     Trash { root: PathBuf, stamp: String },
 }
 
+/// The last look before a file at the destination is touched, for a copy that
+/// was approved for certain files: asked when the copy starts and again when
+/// it has been read back. An error leaves the destination as it is.
+#[derive(Clone)]
+pub struct Check(pub Arc<dyn Fn() -> Result<()> + Send + Sync>);
+
+impl std::fmt::Debug for Check {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Check")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CopyOptions {
     pub verify: bool,
@@ -154,11 +166,12 @@ pub struct CopyOptions {
     /// not changed since the deep scan: saves reading the source twice.
     pub known_src_hash: Option<String>,
     pub on_existing: OnExisting,
+    pub check: Option<Check>,
 }
 
 impl Default for CopyOptions {
     fn default() -> Self {
-        CopyOptions { verify: true, unbuffered_over: 1 << 30, known_src_hash: None, on_existing: OnExisting::Remove }
+        CopyOptions { verify: true, unbuffered_over: 1 << 30, known_src_hash: None, on_existing: OnExisting::Remove, check: None }
     }
 }
 
@@ -178,6 +191,12 @@ pub const OPENS_ANOTHER: &str = "Windows opens another file under this name, one
 /// same batch gets a "(2)" name. Refused when Windows would move another
 /// file than the one named (see `twins.rs`).
 pub fn move_to_trash(root: &Path, rel: &str, stamp: &str) -> std::io::Result<()> {
+    trash_file(root, rel, stamp).map(|_| ())
+}
+
+/// `move_to_trash` that tells where the file is now, so that a step that
+/// fails afterwards can put it back.
+pub fn trash_file(root: &Path, rel: &str, stamp: &str) -> std::io::Result<PathBuf> {
     if twins::opens_another(&root.join(rel)) {
         return Err(std::io::Error::other(OPENS_ANOTHER));
     }
@@ -188,7 +207,35 @@ pub fn move_to_trash(root: &Path, rel: &str, stamp: &str) -> std::io::Result<()>
     if target.exists() {
         target = unique_name(&target);
     }
-    fs::rename(root.join(rel), &target)
+    fs::rename(root.join(rel), &target)?;
+    Ok(target)
+}
+
+/// Rename that never replaces a file which is there already (`fs::rename`
+/// does, without a word).
+#[cfg(windows)]
+pub fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    let (from, to) = (wide_verbatim(from), wide_verbatim(to));
+    // SAFETY: both strings are NUL-terminated and live for the call.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    if to.exists() {
+        return Err(std::io::ErrorKind::AlreadyExists.into());
+    }
+    fs::rename(from, to)
+}
+
+/// Do two paths lead to one file on the disk (a drive registered inside
+/// another, capitals that only Windows treats as equal, a trailing dot)?
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
 }
 
 /// Remove a file even when it is marked read-only (Windows refuses a plain
@@ -282,8 +329,13 @@ pub fn copy_file(
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
     }
-    let file_name = dst.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".to_string());
-    let tmp = dst.with_file_name(format!("{file_name}.vbtmp"));
+    // A name of its own: two copies to one place never write into each other.
+    let tmp = dst.with_file_name(format!("{}.vbtmp", uuid::Uuid::new_v4().simple()));
+    if same_file(src, dst) {
+        bail!("the source and the destination are the same file");
+    }
+    let check = || opts.check.as_ref().map_or(Ok(()), |c| (c.0)());
+    check()?;
     // A folder in the way is never swept aside: that is the user's call.
     if dst.is_dir() {
         bail!("a folder with this name is in the way at {}", dst.display());
@@ -350,22 +402,31 @@ pub fn copy_file(
     } else {
         None
     };
+    if let Err(e) = check() {
+        return fail(e);
+    }
     let mut replaced = false;
+    let mut aside: Option<PathBuf> = None;
     if dst.exists() {
         let moved = match &opts.on_existing {
-            OnExisting::Remove => remove_file_force(dst).map_err(anyhow::Error::from),
+            OnExisting::Remove => remove_file_force(dst).map(|_| None).map_err(anyhow::Error::from),
             OnExisting::Trash { root, stamp } => match dst.strip_prefix(root) {
-                Ok(rel) => move_to_trash(root, &rel.to_string_lossy().replace('\\', "/"), stamp).map_err(anyhow::Error::from),
+                Ok(rel) => trash_file(root, &rel.to_string_lossy().replace('\\', "/"), stamp).map(Some).map_err(anyhow::Error::from),
                 // Never fall back to deleting: refuse instead.
                 Err(_) => Err(anyhow!("{} is not under the trash root {}; refusing to replace it", dst.display(), root.display())),
             },
         };
-        if let Err(e) = moved {
-            return fail(anyhow!("could not move the existing file out of the way: {e}"));
+        match moved {
+            Ok(to) => aside = to,
+            Err(e) => return fail(anyhow!("could not move the existing file out of the way: {e}")),
         }
         replaced = true;
     }
-    if let Err(e) = fs::rename(&tmp, dst) {
+    if let Err(e) = rename_new(&tmp, dst) {
+        // The old file goes back where it was.
+        if let Some(old) = aside {
+            let _ = rename_new(&old, dst);
+        }
         return fail(e.into());
     }
     if read_only {
@@ -559,6 +620,7 @@ pub struct CopyTask<T> {
     pub mtime: i64,
     pub known_hash: Option<String>,
     pub on_existing: OnExisting,
+    pub check: Option<Check>,
 }
 
 pub struct CopyOutcome<T> {
@@ -606,6 +668,7 @@ pub fn run_copies<T: Send>(
                     unbuffered_over: opts.unbuffered_over,
                     known_src_hash: task.known_hash.clone(),
                     on_existing: task.on_existing.clone(),
+                    check: task.check.clone(),
                 };
                 let result = copy_file(&task.src, &task.dst, task.mtime, &copy_opts, cancel, pause, |n| {
                     bytes_done.fetch_add(n, Ordering::Relaxed);
@@ -795,7 +858,7 @@ mod tests {
             let src = dir.join(format!("s{i}.bin"));
             let size = if i % 10 == 0 { 300_000 } else { 1_000 + i };
             fs::write(&src, vec![i as u8; size]).unwrap();
-            tasks.push(CopyTask { tag: i, src, dst: dir.join("out").join(format!("d{i}.bin")), size: size as i64, mtime: 1_700_000_000, known_hash: None, on_existing: OnExisting::Remove });
+            tasks.push(CopyTask { tag: i, src, dst: dir.join("out").join(format!("d{i}.bin")), size: size as i64, mtime: 1_700_000_000, known_hash: None, on_existing: OnExisting::Remove, check: None });
         }
         let opts = EngineOptions { parallel: 4, big_file: 100_000, ..Default::default() };
         let (cancel, pause) = flags();

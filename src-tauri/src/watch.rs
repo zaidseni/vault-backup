@@ -246,6 +246,7 @@ fn run(app: AppHandle) -> Result<()> {
                 plan_dirty = true;
                 online.insert(l.id.clone());
                 crate::triggers::forget_attempts();
+                crate::fresh::forget(&l.id);
                 let report = ops::on_attached(&app, l, Some(std::time::SystemTime::now()));
                 if crate::roles::is_watched(&l.kind) {
                     let root = PathBuf::from(&l.root_path);
@@ -282,6 +283,8 @@ fn run(app: AppHandle) -> Result<()> {
             } else if !l.online && was {
                 plan_dirty = true;
                 online.remove(&l.id);
+                crate::fresh::forget(&l.id);
+                crate::ready::left(&app, &l.id);
                 dirty.remove(&l.id);
                 released.remove(&l.id);
                 if let Some(root) = watched.remove(&l.id) {
@@ -322,6 +325,7 @@ fn run(app: AppHandle) -> Result<()> {
             ops::rebuild_plan(&app);
             tray::sync_drives(&app, &locs);
         }
+        crate::ready::run_queue(&app, &locs);
         // Routines whose moment has come, and released work whose drives are
         // connected and free.
         if plan_dirty || ticks % TRIGGER_TICKS == 0 {

@@ -414,7 +414,11 @@ tr.muted td { opacity: .6; }
 .pair .card-head { flex-wrap: nowrap; }
 .pair-text { min-width: 0; flex: 1; word-break: break-all; }
 .dedup-opts select { width: auto; }
+.dedup-tie { flex-wrap: wrap; }
 .dedup-tie label { white-space: nowrap; }
+.dedup-tie select, .pair select { width: auto; }
+.dedup-tie .chip { padding: 3px 10px; font-size: 12.5px; }
+.dedup-tie .chip-active { border-color: var(--accent); color: var(--accent); }
 
 /* ---- v4 Backup rules ---- */
 .embedded { display: flex; flex-direction: column; gap: 14px; padding-top: 6px; }
@@ -846,6 +850,7 @@ th.sortable.on { color: var(--text); }
 .rv-drive { flex: none; width: 72px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11.5px; color: var(--muted); }
 .rv-mark { flex: none; font-size: 11px; color: var(--muted); }
 .rv-mark.same { color: var(--ok); }
+.rv-mark.warn { color: var(--warn); }
 .rv-open { flex: none; display: inline-flex; padding: 3px; border: 0; border-radius: 5px; background: none; color: var(--muted); cursor: pointer; }
 .rv-cell > .ellipsis { flex: 1 1 0; }
 .rv-open:hover:not(:disabled) { color: var(--accent); background: var(--bg-2); }

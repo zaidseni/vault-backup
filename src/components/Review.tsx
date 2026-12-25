@@ -16,6 +16,7 @@ const STATUSES: { value: ActionStatus | ""; label: string }[] = [
   { value: "approved", label: "Approved" },
   { value: "rejected", label: "Rejected" },
   { value: "failed", label: "Failed" },
+  { value: "void", label: "No longer valid" },
   { value: "done", label: "Done" },
   { value: "", label: "Everything" },
 ];
@@ -29,8 +30,9 @@ const PAGE = 200;
 interface Narrow { changes: string[]; others: string[]; families: Family[] }
 const NOTHING: Narrow = { changes: [], others: [], families: [] };
 
-const change = (g: ReviewFolder) => (g.kind === "delete" && g.reason.startsWith("Older version") ? "older" : g.kind);
-const CHANGE: Record<string, string> = { copy: "Copy", replace: "Replace", delete: "Erase", older: "Erase older", release: "Release", conflict: "Vault newer" };
+const change = (g: ReviewFolder) => (g.proof === "in_way" ? "in_way" : g.kind === "delete" && g.proof === "different" ? "version" : g.kind);
+const CHANGE: Record<string, string> = { copy: "Copy", move: "Move", replace: "Replace", delete: "Erase", version: "Not a copy", release: "Release", conflict: "Vault newer", in_way: "In the way" };
+const FAULT: Record<string, string> = { changed: "changed since", in_way: "new file there", gone: "gone", moved: "moved", different: "not a copy", confirm: "confirm again" };
 
 /** A folder with the files the filter leaves. */
 interface View { g: ReviewFolder; files: ReviewFile[]; ids: number[]; bytes: number }
@@ -231,7 +233,7 @@ export default function Review({ store, locationId, name, status, setStatus, rou
   };
   const swappable = (ids: number[]) => ids.filter((id) => {
     const x = info.get(id);
-    return !!x && x.g.kind === "delete" && !x.g.careful && x.f.status !== "done";
+    return !!x && x.g.kind === "delete" && !x.g.careful && x.f.status !== "done" && x.f.status !== "void";
   });
   const swap = (ids: number[]) => {
     const go = swappable(ids);
@@ -309,11 +311,14 @@ export default function Review({ store, locationId, name, status, setStatus, rou
     const ids = part(r);
     const st = ids.map((id) => info.get(id)?.f.status ?? "");
     const n = ids.length < r.ids.length ? ` ${formatCount(ids.length)}` : "";
-    const newer = g?.kind === "conflict";
+    const inWay = g?.proof === "in_way";
+    const newer = g?.kind === "conflict" || inWay;
+    const version = g?.kind === "delete" && g.proof === "different";
+    const theirs = inWay ? `a different file on ${name}` : "the vault's newer copy";
     if (st.some(undecided)) return (
       <>
-        <button className={`btn btn-sm ${newer ? "danger" : ""}`} disabled={busy} title={newer ? "Replace the vault's newer copy; it goes to the trash first" : undefined} onClick={() => decide(ids, "approved", r.t !== "bundle")}>{newer ? "Replace" : "Approve"}{n}</button>
-        <button className="btn btn-sm btn-ghost" disabled={busy} title={newer ? "Leave the vault's newer copy as it is" : undefined} onClick={() => decide(ids, "rejected", true)}>{newer ? "Keep" : "Reject"}{n}</button>
+        <button className={`btn btn-sm ${newer || version ? "danger" : ""}`} disabled={busy} title={newer ? `Replace ${theirs}; it goes to the trash first` : version ? `Erase the version on ${name}; it goes to the trash` : undefined} onClick={() => decide(ids, "approved", r.t !== "bundle")}>{newer ? "Replace" : version ? "Erase" : "Approve"}{n}</button>
+        <button className="btn btn-sm btn-ghost" disabled={busy} title={newer ? `Leave ${theirs} as it is` : undefined} onClick={() => decide(ids, "rejected", true)}>{newer || version ? "Keep" : "Reject"}{n}</button>
       </>
     );
     if (st.some(undoable)) return <button className="btn btn-sm btn-ghost" disabled={busy} onClick={() => decide(ids, "pending", true)}>Undo{n}</button>;
@@ -374,11 +379,13 @@ export default function Review({ store, locationId, name, status, setStatus, rou
     const full = r.v.files.length === g.files.length;
     const turn = swappable(part(r));
     const kind = change(g);
+    const faults = r.v.files.filter((f) => f.fault);
+    const likely = g.kind === "delete" && g.proof === "likely";
     return (
       <tr key={r.key} className={`rv-row ${on ? "sel" : ""}`} {...common}>
         <td className="sel-col">{box(r, g.folder || "Top of the drive")}</td>
         <td><span className={`tag tag-${g.kind}`} title={g.reason || undefined}>{CHANGE[kind] ?? kind}</span></td>
-        <td><div className="rv-cell" style={pad}>{chev(r.key)}{path(g.folder)}{full && g.whole && <span className={`rv-mark ${g.same ? "same" : ""}`} title={g.same ? "Both folders hold exactly the same files" : "Every file in this folder is also on the other side; the folder there holds more, or other names"}>{g.same ? "identical" : "whole folder"}</span>}{openBtn(locationId, g.folder, name)}</div></td>
+        <td><div className="rv-cell" style={pad}>{chev(r.key)}{path(g.folder)}{full && g.whole && !(g.same && likely) && <span className={`rv-mark ${g.same ? "same" : ""}`} title={g.same ? "Both folders hold exactly the same files" : "Every file in this folder is also on the other side; the folder there holds more, or other names"}>{g.same ? "identical" : "whole folder"}</span>}{likely && <span className="rv-mark" title="Same size, start and end. Both are read in full before anything is erased.">likely the same</span>}{faults.length > 0 && <span className="rv-mark warn" title={[...new Set(faults.map((f) => f.note ?? ""))].slice(0, 6).join("\n")}>{FAULT[faults[0].fault!] ?? "check again"}</span>}{openBtn(locationId, g.folder, name)}</div></td>
         <td><div className="rv-cell">{g.other_name && <span className="rv-drive" title={g.kind === "delete" || g.kind === "release" ? "The copy that stays" : "Where it comes from"}>{g.other_name}</span>}{path(g.other_folder)}{turn.length > 0 && <button type="button" className="rv-open" disabled={busy} aria-label="Keep the other one" title={`Keep the one on ${name}, erase this one`} onClick={() => swap(part(r))}><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round" strokeLinecap="round" aria-hidden="true"><path d="M2.5 5.5h10M10 3l2.5 2.5L10 8M13.5 10.5h-10M6 8l-2.5 2.5L6 13" /></svg></button>}{g.other_location_id && openBtn(g.other_location_id, g.other_folder, g.other_name)}</div></td>
         <td className="right nowrap" title={g.folder_files > 0 ? `${formatCount(r.v.files.length)} of the ${formatCount(g.folder_files)} files in this folder` : undefined}>{formatCount(r.v.files.length)}{g.folder_files > r.v.files.length && <span className="muted"> / {formatCount(g.folder_files)}</span>}</td>
         <td className="right nowrap">{formatBytes(r.v.bytes)}</td>
@@ -435,6 +442,7 @@ export default function Review({ store, locationId, name, status, setStatus, rou
         </span>
         <span className="rv-bulk">
           {some && <button className="btn btn-sm btn-ghost" title="Esc" onClick={() => setTicked(new Set())}>Clear</button>}
+          {status === "void" && all > 0 && <button className="btn btn-sm btn-ghost" disabled={busy} title="Take them off this list; no file is touched" onClick={() => void act(() => api.clearVoid(locationId))}>Clear the list</button>}
           {chosen.some((id) => undoable(info.get(id)!.f.status)) && <button className="btn btn-sm btn-ghost" disabled={busy} onClick={() => decide(chosen, "pending", false)}>Undo</button>}
           <button className="btn btn-sm" disabled={busy || !chosen.some((id) => undecided(info.get(id)!.f.status))} onClick={() => decide(chosen, "rejected", false)}>Reject ticked</button>
           <button className="btn btn-sm btn-primary" disabled={busy || !chosen.some((id) => undecided(info.get(id)!.f.status))} onClick={() => decide(chosen, "approved", false)}>Approve ticked</button>

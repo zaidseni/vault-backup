@@ -119,6 +119,13 @@ CREATE TABLE IF NOT EXISTS actions (
     due_at TEXT,
     UNIQUE(kind, target_location_id, target_rel, source_location_id)
 );
+CREATE TABLE IF NOT EXISTS keep_pairs (
+    keep_location_id TEXT NOT NULL,
+    keep_folder TEXT NOT NULL COLLATE NOCASE,
+    other_location_id TEXT NOT NULL,
+    other_folder TEXT NOT NULL COLLATE NOCASE,
+    PRIMARY KEY(keep_location_id, keep_folder, other_location_id, other_folder)
+);
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -383,6 +390,8 @@ fn migrate(c: &Connection) -> Result<()> {
         .query_row("SELECT sql FROM sqlite_master WHERE type='table' AND name='files'", [], |r| r.get(0))
         .optional()?;
     if files_sql.is_some_and(|s| !s.to_uppercase().contains("COLLATE NOCASE")) {
+        // It reads `files`, which is replaced here; made again further down.
+        c.execute_batch("DROP TRIGGER IF EXISTS actions_approved")?;
         c.execute_batch(
             "BEGIN;
              CREATE TABLE files_nocase (
@@ -406,6 +415,7 @@ fn migrate(c: &Connection) -> Result<()> {
         )?;
         eprintln!("catalog: file paths are now compared without regard to case");
     }
+    crate::approvals::migrate(c)?;
     // The start and end of a file, read by the staged scan (see scan.rs).
     if !has_column(c, "files", "fingerprint")? {
         c.execute_batch("ALTER TABLE files ADD COLUMN fingerprint TEXT")?;
@@ -642,8 +652,11 @@ pub fn delete_location(c: &Connection, id: &str) -> Result<()> {
     // The change log keeps its rows: they say what happened, the drive name becomes "a removed drive".
     c.execute("DELETE FROM role_history WHERE location_id=?1", params![id])?;
     c.execute("DELETE FROM folder_vaults WHERE location_id=?1", params![id])?;
+    c.execute("DELETE FROM keep_pairs WHERE keep_location_id=?1 OR other_location_id=?1", params![id])?;
     c.execute("DELETE FROM rules WHERE device_location_id=?1", params![id])?;
     c.execute("UPDATE rules SET vault_location_id=NULL, reason='The vault was removed' WHERE vault_location_id=?1", params![id])?;
+    // Work nobody can do any more; what was done stays as history.
+    c.execute("DELETE FROM actions WHERE (target_location_id=?1 OR source_location_id=?1) AND status <> 'done'", params![id])?;
     c.execute("DELETE FROM locations WHERE id=?1", params![id])?;
     Ok(())
 }
@@ -987,12 +1000,12 @@ pub fn mark_change_undone(c: &Connection, id: i64, note: &str) -> Result<()> {
 pub fn count_changes_in_trash(c: &Connection, location_id: &str, stamp: Option<&str>) -> Result<i64> {
     Ok(match stamp {
         Some(s) => c.query_row(
-            "SELECT COUNT(*) FROM changes WHERE location_id=?1 AND trash_stamp=?2 AND undone_at IS NULL AND kind IN ('replace','delete','release')",
+            "SELECT COUNT(*) FROM changes WHERE location_id=?1 AND trash_stamp=?2 AND undone_at IS NULL AND kind IN ('replace','delete','release','move')",
             params![location_id, s],
             |r| r.get(0),
         )?,
         None => c.query_row(
-            "SELECT COUNT(*) FROM changes WHERE location_id=?1 AND trash_stamp IS NOT NULL AND undone_at IS NULL AND kind IN ('replace','delete','release')",
+            "SELECT COUNT(*) FROM changes WHERE location_id=?1 AND trash_stamp IS NOT NULL AND undone_at IS NULL AND kind IN ('replace','delete','release','move')",
             params![location_id],
             |r| r.get(0),
         )?,
@@ -1097,7 +1110,7 @@ pub fn likely_duplicates(c: &Connection) -> Result<Vec<(String, String, i64, i64
 
 // ------------------------------------------------------------------ actions
 
-const ACTION_COLS: &str = "a.id, a.kind, a.target_location_id, lt.name, a.target_rel, a.source_location_id, ls.name, a.source_rel, a.size, a.reason, a.status, a.created_at, a.updated_at, a.note, a.routine_id, a.due_at";
+const ACTION_COLS: &str = "a.id, a.kind, a.target_location_id, lt.name, a.target_rel, a.source_location_id, ls.name, a.source_rel, a.size, a.reason, a.status, a.created_at, a.updated_at, a.note, a.routine_id, a.due_at, a.proof, a.fault";
 const ACTION_FROM: &str = "FROM actions a JOIN locations lt ON lt.id = a.target_location_id LEFT JOIN locations ls ON ls.id = a.source_location_id";
 
 fn row_action(r: &Row) -> rusqlite::Result<Action> {
@@ -1118,6 +1131,8 @@ fn row_action(r: &Row) -> rusqlite::Result<Action> {
         note: r.get(13)?,
         routine_id: r.get(14)?,
         due_at: r.get(15)?,
+        proof: r.get(16)?,
+        fault: r.get(17)?,
     })
 }
 
@@ -1131,13 +1146,15 @@ pub fn replace_pending_actions(c: &Connection, desired: &[NewAction]) -> Result<
     c.execute_batch("BEGIN")?;
     let result = (|| -> Result<()> {
         let mut st = c.prepare(
-            "INSERT INTO actions(kind, target_location_id, target_rel, source_location_id, source_rel, size, reason, status, created_at, updated_at, seen_stamp, routine_id, due_at)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?8, ?9, ?10, ?11)
+            "INSERT INTO actions(kind, target_location_id, target_rel, source_location_id, source_rel, size, reason, status, created_at, updated_at, seen_stamp, routine_id, due_at, proof)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(kind, target_location_id, target_rel, source_location_id) DO UPDATE SET
                 source_rel = excluded.source_rel,
                 size = excluded.size,
                 reason = excluded.reason,
-                seen_stamp = excluded.seen_stamp,
+                seen_stamp = CASE WHEN actions.seen_stamp = 'user' AND actions.status IN ('approved', 'pending') THEN 'user' ELSE excluded.seen_stamp END,
+                proof = CASE WHEN actions.fault = 'in_way' AND actions.status = 'pending' THEN 'in_way' ELSE excluded.proof END,
+                fault = CASE WHEN actions.status IN ('approved', 'rejected', 'pending') THEN actions.fault ELSE NULL END,
                 routine_id = excluded.routine_id,
                 due_at = excluded.due_at,
                 status = CASE WHEN actions.status IN ('approved', 'rejected', 'pending') THEN actions.status ELSE 'pending' END,
@@ -1145,17 +1162,33 @@ pub fn replace_pending_actions(c: &Connection, desired: &[NewAction]) -> Result<
                 updated_at = CASE WHEN actions.status IN ('approved', 'rejected', 'pending') THEN actions.updated_at ELSE excluded.updated_at END",
         )?;
         for a in desired {
-            st.execute(params![a.kind, a.target_location_id, a.target_rel, a.source_location_id, a.source_rel, a.size, a.reason, ts, stamp, a.routine_id, a.due_at])?;
+            st.execute(params![a.kind, a.target_location_id, a.target_rel, a.source_location_id, a.source_rel, a.size, a.reason, ts, stamp, a.routine_id, a.due_at, a.proof])?;
         }
         // A rejection is remembered as long as the file it concerns is in
         // the catalog (the planner leaves rejected files out of its queries);
         // so is an erase the owner asked for from the Library.
+        // An approved change that no longer holds stays on the list, with the
+        // reason, until the owner clears it.
         c.execute(
-            "DELETE FROM actions WHERE seen_stamp <> ?1 AND seen_stamp <> 'user' AND status NOT IN ('done', 'rejected')",
+            "UPDATE actions SET status = 'void' WHERE seen_stamp NOT IN (?1, 'user') AND status = 'pending' AND fault IS NOT NULL",
+            params![stamp],
+        )?;
+        // Nor does an approved erase vanish without a word, unless the plan
+        // now asks about the same file in another way.
+        c.execute(
+            "UPDATE actions SET status = 'void', fault = 'changed', note = 'the plan has changed: this erase is no longer proposed'
+             WHERE seen_stamp NOT IN (?1, 'user') AND status = 'approved' AND kind = 'delete' AND routine_id IS NULL
+             AND NOT EXISTS (SELECT 1 FROM actions b WHERE b.seen_stamp = ?1 AND b.kind = 'delete'
+                 AND ((b.target_location_id = actions.target_location_id AND b.target_rel = actions.target_rel)
+                   OR (b.target_location_id = actions.source_location_id AND b.target_rel = actions.source_rel)))",
             params![stamp],
         )?;
         c.execute(
-            "DELETE FROM actions WHERE (status = 'rejected' OR seen_stamp = 'user') AND seen_stamp <> ?1 AND NOT EXISTS (
+            "DELETE FROM actions WHERE seen_stamp <> ?1 AND seen_stamp <> 'user' AND status NOT IN ('done', 'rejected', 'void')",
+            params![stamp],
+        )?;
+        c.execute(
+            "DELETE FROM actions WHERE status <> 'void' AND (status = 'rejected' OR seen_stamp = 'user') AND seen_stamp <> ?1 AND NOT EXISTS (
                 SELECT 1 FROM files f WHERE
                     (actions.kind IN ('delete', 'release') AND f.location_id = actions.target_location_id AND f.rel_path = actions.target_rel)
                  OR (actions.kind NOT IN ('delete', 'release') AND f.location_id = actions.source_location_id AND f.rel_path = actions.source_rel))",
@@ -1180,10 +1213,20 @@ pub fn replace_pending_actions(c: &Connection, desired: &[NewAction]) -> Result<
 /// catalog. A row the planner already proposes keeps its decision.
 pub fn add_user_actions(c: &Connection, desired: &[NewAction]) -> Result<usize> {
     let ts = now();
+    // The two copies of a file never stand to be erased for each other's sake.
+    let mut opposite = c.prepare(
+        "DELETE FROM actions WHERE kind = 'delete' AND status IN ('pending', 'scheduled', 'approved', 'failed') AND routine_id IS NULL
+         AND target_location_id = ?1 AND target_rel = ?2 COLLATE NOCASE AND source_location_id = ?3 AND source_rel = ?4 COLLATE NOCASE",
+    )?;
     let mut st = c.prepare(
-        "INSERT INTO actions(kind, target_location_id, target_rel, source_location_id, source_rel, size, reason, status, created_at, updated_at, seen_stamp)
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?8, 'user')
+        "INSERT INTO actions(kind, target_location_id, target_rel, source_location_id, source_rel, size, reason, status, created_at, updated_at, seen_stamp, proof)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?8, 'user', ?9)
          ON CONFLICT(kind, target_location_id, target_rel, source_location_id) DO UPDATE SET
+            source_rel = CASE WHEN actions.status IN ('approved', 'rejected', 'pending') THEN actions.source_rel ELSE excluded.source_rel END,
+            size = excluded.size,
+            proof = excluded.proof,
+            fault = CASE WHEN actions.status IN ('approved', 'rejected', 'pending') THEN actions.fault ELSE NULL END,
+            seen_stamp = CASE WHEN actions.status IN ('approved', 'rejected', 'pending') THEN actions.seen_stamp ELSE 'user' END,
             status = CASE WHEN actions.status IN ('approved', 'rejected', 'pending') THEN actions.status ELSE 'pending' END,
             note = CASE WHEN actions.status IN ('approved', 'rejected', 'pending') THEN actions.note ELSE NULL END,
             reason = CASE WHEN actions.status IN ('approved', 'rejected', 'pending') THEN actions.reason ELSE excluded.reason END,
@@ -1191,7 +1234,11 @@ pub fn add_user_actions(c: &Connection, desired: &[NewAction]) -> Result<usize> 
     )?;
     let mut n = 0;
     for a in desired {
-        n += st.execute(params![a.kind, a.target_location_id, a.target_rel, a.source_location_id, a.source_rel, a.size, a.reason, ts])?;
+        let itself = a.source_location_id == a.target_location_id && a.source_rel.eq_ignore_ascii_case(&a.target_rel);
+        if a.kind == "delete" && !itself {
+            opposite.execute(params![a.source_location_id, a.source_rel, a.target_location_id, a.target_rel])?;
+        }
+        n += st.execute(params![a.kind, a.target_location_id, a.target_rel, a.source_location_id, a.source_rel, a.size, a.reason, ts, a.proof])?;
     }
     Ok(n)
 }
@@ -1260,15 +1307,22 @@ pub fn mark_actions(c: &Connection, ids: &[i64], status: &str) -> Result<usize> 
 }
 
 /// Bulk decision for one drive. Approving everything never approves a
-/// conflict (the vault's copy is newer) nor an erase of a copy that is not
-/// identical to the one kept (see `review::careful`): those take an explicit
-/// choice.
+/// conflict (the vault's copy is newer), a file in the way of a planned copy,
+/// nor an erase of anything but a copy of the file kept (`review::careful`):
+/// those take an explicit choice.
 pub fn set_actions_status_for_vault(c: &Connection, vault_id: &str, from: &str, to: &str) -> Result<usize> {
     Ok(c.execute(
-        "UPDATE actions SET status = ?1, updated_at = ?2 WHERE target_location_id = ?3 AND status = ?4
-         AND NOT (?1 = 'approved' AND (kind = 'conflict' OR (kind = 'delete' AND reason NOT LIKE 'Identical copy%' AND reason NOT LIKE 'Same content as%')))",
+        "UPDATE actions SET status = ?1, updated_at = ?2, note = NULL WHERE target_location_id = ?3 AND status = ?4
+         AND NOT (?1 = 'approved' AND (kind = 'conflict' OR proof IN ('different', 'in_way') OR (kind = 'delete' AND proof NOT IN ('same', 'likely'))))",
         params![to, now(), vault_id, from],
     )?)
+}
+
+/// Hand an approved change back to the owner, with the reason.
+pub fn return_action(c: &Connection, id: i64, status: &str, fault: &str, note: &str) -> Result<()> {
+    // Another file in the way takes its own click from here on.
+    c.execute("UPDATE actions SET status = ?1, fault = ?2, note = ?3, updated_at = ?4, proof = CASE WHEN ?2 = 'in_way' THEN 'in_way' ELSE proof END WHERE id = ?5", params![status, fault, note, now(), id])?;
+    Ok(())
 }
 
 /// The catalog's checksum of a file, if the file still has the recorded
@@ -1294,6 +1348,7 @@ pub fn set_action_result(c: &Connection, id: i64, status: &str, note: Option<&st
 
 pub fn plan_summary(c: &Connection, locs: &[Location]) -> Result<PlanSummary> {
     let mut summary = PlanSummary::default();
+    let mut readiness = crate::ready::by_target(c, locs)?;
     let mut st = c.prepare(
         "SELECT target_location_id, status, kind, COUNT(*), COALESCE(SUM(size), 0) FROM actions GROUP BY target_location_id, status, kind",
     )?;
@@ -1307,7 +1362,7 @@ pub fn plan_summary(c: &Connection, locs: &[Location]) -> Result<PlanSummary> {
         .collect();
     targets.sort_by_key(|l| (order(&l.kind), l.name.to_lowercase()));
     for l in targets {
-        let mut vp = TargetPlan { location_id: l.id.clone(), name: l.name.clone(), kind: l.kind.clone(), online: l.online, pending: 0, approved: 0, bytes: 0, copies: 0, copy_bytes: 0, replaces: 0, erases: 0, releases: 0, conflicts: 0, scheduled: 0, scheduled_bytes: 0 };
+        let mut vp = TargetPlan { location_id: l.id.clone(), name: l.name.clone(), kind: l.kind.clone(), online: l.online, pending: 0, approved: 0, bytes: 0, copies: 0, copy_bytes: 0, replaces: 0, erases: 0, releases: 0, conflicts: 0, scheduled: 0, scheduled_bytes: 0, ready: 0, ready_bytes: 0, waiting_for: Vec::new(), void: 0 };
         for (_, status, kind, n, bytes) in rows.iter().filter(|r| r.0 == l.id) {
             match status.as_str() {
                 "pending" => { vp.pending += n; vp.bytes += bytes; }
@@ -1317,10 +1372,14 @@ pub fn plan_summary(c: &Connection, locs: &[Location]) -> Result<PlanSummary> {
                     vp.scheduled_bytes += bytes;
                     continue;
                 }
+                "void" => {
+                    vp.void += n;
+                    continue;
+                }
                 _ => continue,
             }
             match kind.as_str() {
-                "copy" => { vp.copies += n; vp.copy_bytes += bytes; }
+                "copy" | "move" => { vp.copies += n; vp.copy_bytes += bytes; }
                 "replace" => vp.replaces += n,
                 "delete" => vp.erases += n,
                 "release" => vp.releases += n,
@@ -1328,6 +1387,12 @@ pub fn plan_summary(c: &Connection, locs: &[Location]) -> Result<PlanSummary> {
                 _ => {}
             }
         }
+        if let Some(r) = readiness.remove(&l.id) {
+            vp.ready = r.ready;
+            vp.ready_bytes = r.bytes;
+            vp.waiting_for = r.waiting;
+        }
+        summary.void += vp.void;
         summary.pending += vp.pending;
         summary.approved += vp.approved;
         summary.scheduled += vp.scheduled;
@@ -1638,7 +1703,7 @@ mod tests {
         insert_location(&c, &Location { id: "v".into(), name: "V".into(), kind: "vault".into(), root_path: "X:\\v".into(), created_at: now(), ..Default::default() }).unwrap();
         let a = &list_actions(&c, None, None, 10).unwrap()[0];
         assert_eq!((a.routine_id.as_deref(), a.due_at.as_deref()), (None, None), "old rows read back");
-        replace_pending_actions(&c, &[NewAction { kind: "delete".into(), target_location_id: "v".into(), target_rel: "b.txt".into(), source_location_id: "v".into(), source_rel: "b.txt".into(), size: 1, reason: String::new(), routine_id: Some("r".into()), due_at: Some("2030-01-01T00:00:00Z".into()) }]).unwrap();
+        replace_pending_actions(&c, &[NewAction { kind: "delete".into(), target_location_id: "v".into(), target_rel: "b.txt".into(), source_location_id: "v".into(), source_rel: "b.txt".into(), size: 1, reason: String::new(), routine_id: Some("r".into()), due_at: Some("2030-01-01T00:00:00Z".into()), ..Default::default() }]).unwrap();
         let b = list_actions(&c, None, None, 10).unwrap().into_iter().find(|a| a.target_rel == "b.txt").unwrap();
         assert_eq!((b.routine_id.as_deref(), b.due_at.as_deref()), (Some("r"), Some("2030-01-01T00:00:00Z")));
         let n: i64 = c.query_row("SELECT COUNT(*) FROM routines", [], |r| r.get(0)).unwrap();

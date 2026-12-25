@@ -1,4 +1,5 @@
 mod apply;
+mod approvals;
 mod commands;
 mod compare;
 mod db;
@@ -6,14 +7,20 @@ mod drives;
 mod eject;
 mod engine;
 mod files;
+mod fresh;
 mod health;
+mod keep;
 mod layout;
 mod library;
 mod locations;
 mod models;
+#[cfg(test)]
+mod offline_tests;
 mod ops;
 mod plan;
+mod planned;
 mod power;
+mod ready;
 mod review;
 mod roles;
 mod routines;
@@ -108,6 +115,7 @@ pub fn run() {
             commands::delete_to_trash,
             commands::file_checksum,
             commands::start_transfer,
+            commands::plan_transfer,
             commands::reveal_path,
             commands::restore_trash,
             commands::purge_trash,
@@ -134,6 +142,12 @@ pub fn run() {
             commands::space_report,
             commands::dedup_pairs,
             commands::dedup_erase,
+            commands::version_pairs,
+            commands::decide_versions,
+            commands::keep_rule,
+            commands::set_keep_rule,
+            commands::keep_folder,
+            commands::clear_void,
             commands::list_routines,
             commands::save_routine,
             commands::delete_routine,

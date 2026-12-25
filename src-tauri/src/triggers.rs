@@ -112,7 +112,8 @@ impl Waiting {
 
     /// Can it be carried out with these drives connected?
     fn doable(&self, online: &HashSet<&str>) -> bool {
-        online.contains(self.target.as_str()) && (self.is_erase() || online.contains(self.source.as_str()))
+        // An erase needs the drive of the copy that stays, unless it stands alone.
+        online.contains(self.target.as_str()) && ((self.is_erase() && self.source.is_empty()) || online.contains(self.source.as_str()))
     }
 }
 
@@ -338,14 +339,15 @@ fn start_ready(app: &AppHandle, conn: &Connection, locs: &[Location]) -> Result<
     let mut guard = TRIED.lock().map_err(|e| anyhow::anyhow!("{e}"))?;
     let tried = guard.get_or_insert_with(HashMap::new);
     tried.retain(|_, at| at.elapsed() < RETRY);
-    let work = ready(conn, locs, &|id| tried.contains_key(&id))?;
+    // By itself only on drives scanned since they came.
+    let work = ready(conn, &crate::fresh::only_checked(locs), &|id| tried.contains_key(&id))?;
     for (target, (ids, names)) in work {
         let Some(t) = locs.iter().find(|l| l.id == target) else { continue };
         // Being ejected, scanned or already written to: its turn comes.
-        if ["disconnect", "scan", "apply"].iter().any(|op| ops::is_running(app, &format!("{op}:{target}"))) {
+        if ["disconnect", "apply"].iter().any(|op| ops::is_running(app, &format!("{op}:{target}"))) || crate::ready::walking(app, &target) {
             continue;
         }
-        if ops::start_apply(app, t.clone()).is_err() {
+        if ops::start_apply_now(app, t.clone(), Some(ids.clone())).is_err() {
             continue;
         }
         let now = Instant::now();

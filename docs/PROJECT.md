@@ -67,19 +67,21 @@ vault B:\Pictures\x.jpg          <- copied in a backup session, verified by chec
 - **Direct copies are allowed but not preferred.** If a device and a vault are connected and the staging drive is not, the app may propose the direct copy; it is listed as such so the user can decline and wait for staging.
 - A file **already on a vault** and unchanged: nothing happens.
 - A file on a vault but **newer on the device** (later modified time, different size or checksum): a *replace* is proposed, staged like a new file. The old vault copy goes to the vault's trash.
-- A file on **two vaults**: an *erase* is proposed on the vault with the older copy (identical copies: on the vault the user did not assign for that folder). Identical content under two different names is also reported.
+- The **same file on two vaults**: an *erase* of one copy is proposed. Which one stays is one rule for the planner and for Find → Duplicates (section 7).
+- **Different files under one name on two vaults** are versions, not duplicates: they are only listed (Find → Duplicates → Different versions), and the user decides per folder.
 - **`Documents` has a second copy in OneDrive.** Everything under `Documents` is kept both on its vault and in the OneDrive / SharePoint sync folder (a location with the role **cloud**). Differences between the two are proposed like any other change. All other folders are single-copy on one vault.
 
 ## 5. Rules the app never breaks
 
 1. **Approval first.** No copy, replace, erase or move on a vault or staging drive without the user approving that change (individually or "approve all" for a listed set).
-2. **No silent deletion.** Erase = move to the drive's trash folder. Devices are never deleted from. A duplicate goes only after both copies were read in full and match.
-3. **Verify before trusting.** A copy is complete only when the destination's checksum matches the source. Until then the source copy is not released.
-4. **Never prune on a bad scan.** A scan that finds nothing, or far fewer files than the record (less than half), is treated as a drive problem: the record is kept and the scan is flagged.
-5. **One full read at a time.** Parallel deep scans over USB have already caused Windows timeouts. A drive that connects gets the light scan only; full checksums are asked for or scheduled.
-6. **Eject at once, safely.** Eject stops the app's own work on the drive and asks Windows until it lets go; it never forces. Updating the record first is a choice (Drives, right-click), since every connection starts with a scan anyway.
-7. **Minimal vault traffic.** New files go to staging first; a vault is written in sessions, in batches, as rarely as the user chooses. Direct device-to-vault copies are the exception, never the default.
-8. **The catalog is a cache.** If it is lost or damaged, drives are recognised again from their markers and rescanned. Nothing on any drive depends on the catalog.
+2. **No silent deletion.** Erase = move to the drive's trash folder. The planner never deletes from a device; only a move the user plans by hand takes the original off it, into that drive's trash. A duplicate goes only after both copies were read in full and match, with both drives connected. A vault cannot be registered inside another, where a file would be its own copy.
+3. **An approval is for the file as it was.** Size, date and checksum are kept with it. A file that changed since is asked about again; one that is gone is not acted on.
+4. **Verify before trusting.** A copy is complete only when the destination's checksum matches the source. Until then the source copy is not released.
+5. **Never prune on a bad scan.** A scan that finds nothing, or far fewer files than the record (less than half), is treated as a drive problem: the record is kept and the scan is flagged.
+6. **One full read at a time.** Parallel deep scans over USB have already caused Windows timeouts. A drive that connects gets the light scan only; full checksums are asked for or scheduled.
+7. **Eject at once, safely.** Eject stops the app's own work on the drive and asks Windows until it lets go; it never forces. Updating the record first is a choice (Drives, right-click), since every connection starts with a scan anyway.
+8. **Minimal vault traffic.** New files go to staging first; a vault is written in sessions, in batches, as rarely as the user chooses. Direct device-to-vault copies are the exception, never the default.
+9. **The catalog is a cache.** If it is lost or damaged, drives are recognised again from their markers and rescanned. Nothing on any drive depends on the catalog.
 
 ## 6. Schedule and recommendations
 
@@ -99,10 +101,10 @@ There is no automatic backup run. The app keeps the log and **recommends**.
 | Event | Reaction |
 |---|---|
 | Unknown drive appears | Prompt for role. |
-| Device connects | Layout check inside `to Backup`; offer a scan. |
+| Device connects | Layout check inside `to Backup`; offer a scan, or scan at once when approved work waits for it. |
 | Change inside a connected device's `to Backup` | Rescan that folder after changes settle; recompute pending changes. |
 | Staging drive connects | Layout check; scan; show what is waiting to go in and out. |
-| Vault connects | Layout check; full scan; recompute; if changes are waiting for this vault, prompt: Later / Review / Approve all and apply. |
+| Vault connects | Layout check; scan; recompute; then one notice (below). |
 | User asks to eject | Stop or finish the app's work on every drive of that USB device, close the folder watches, eject; on request a quick rescan first. |
 | Sunday (scheduled) | Build and show the recommendation. |
 | Any drive disappears | Mark offline; pending changes stay. |
@@ -119,6 +121,8 @@ Proposal types:
 - `release` a staging copy once the vault copy is verified;
 - `move` a file from a retiring vault to another vault.
 
+Copies and moves the user plans in the copier join the same list, already approved.
+
 ### Life of a pending change
 
 ```
@@ -126,6 +130,26 @@ proposed --approve--> approved --apply (both drives online, verified)--> done
    |                      |                                  \
    reject               waiting (a drive is offline)          failed (kept, with reason)
 ```
+
+### Planning while drives are away
+
+Every step except the last works from the record, so it needs no drive: deciding on proposals, asking for duplicates to be erased, and copying or moving in the copier, where drives that are away are listed from the last scan (`planned.rs`). The plan is kept in the catalog.
+
+- **Checked when the drives come.** A drive with approved work is scanned first. Then every approved change is compared with what the scan found (`approvals.rs`): a file that *changed* goes back to waiting for a decision; one that is *gone* or turns out *not to be a copy* becomes "no longer valid"; one that *moved* is followed for a copy planned by hand, and asked about again.
+- **One notice**, after the scan and never before it (`ready.rs`): what can be done now, what waits and for which drive, what no longer holds. *Do it now* / *Review* / *Later*.
+- **Ready means every drive of the change is connected and was scanned since it was connected** (`fresh.rs`). An erase needs the drive of the copy that stays, too. The disk is compared with the approval once more when each file's turn comes, right before anything at the destination is touched; an approval withdrawn meanwhile counts.
+- **Nothing starts by itself**: an approval, given on whatever day, still waits for *Do it now*. Routines set to act without asking are the only exception.
+
+### Which copy stays
+
+For two copies of the same file, the first of these that decides (`keep.rs`):
+
+1. what the user chose for those two folders;
+2. the vault the folder is assigned to;
+3. the user's *Keep on* order of vaults;
+4. the copy outside `Unprocessed`, then the shortest path, then the oldest or the newest.
+
+Changing a choice withdraws open erases the other way round, so the two sides never erase each other's copy. What is known of two copies is always shown: **identical** (checksums match), **likely the same** (size, start and end match; read in full before an erase) or **different versions** (never proposed, never part of "approve all"). A file that turns up where a planned copy should go takes its own click too.
 
 ### A backup session (vault connected)
 
@@ -144,6 +168,8 @@ proposed --approve--> approved --apply (both drives online, verified)--> done
 | `layout` | Standard folders; sweep inside `to Backup`; untouchable system files. |
 | `scan` | Walks a drive, records files, looks for likely duplicates by size and both ends, checksums on deep scans. Never prunes on a suspicious result. |
 | `plan` | The planner above. Pure function of the catalog, fully unit-tested. |
+| `keep`, `library` | Which copy stays; duplicates and versions for Find. |
+| `planned`, `approvals`, `ready`, `fresh` | Copies planned by hand; what an approval was given for; what can be done now and the notice; which drives were scanned since they were connected. |
 | `apply` | Executes approved changes with temp-file copy, checksum verification and trash moves. |
 | `schedule` (new) | Computes the next recommendation date, builds the recommendation, raises notifications. |
 | `sessions` (new) | Backup session log. |
@@ -164,14 +190,15 @@ Why Rust + Tauri: file hashing and walking millions of files need native speed a
 | **Duplicates** | Same content across and within drives. |
 | **Settings** (new) | Schedule, start with Windows, trash retention, exclusions. |
 
-Prompts (modal, one at a time): new drive role, scan now, vault changes waiting, record updated / eject failed, catalog reset.
+Prompts (modal, one at a time): new drive role, scan now, what the connected drives allow, record updated / eject failed, catalog reset.
 
 ## 10. Data model (SQLite)
 
 - `locations`: id, name, role, root path, online, free space, last seen, created. Plus `role_history` (new): location, old role, new role, date.
 - `files`: location, relative path, size, modified time, checksum (optional), fingerprint of both ends (optional), first seen, last seen.
 - `scans`: location, started, finished, files, bytes, deep, status, error.
-- `actions` (pending changes): kind, target location, target path, source location, source path, reason, status, decided at, result, error.
+- `actions` (pending changes): kind, target location, target path, source location, source path, reason, status, decided at, result, error, what is known of the two files, and the size, date and checksum of both when it was approved.
+- `keep_pairs`: two folders and the one that keeps its copies.
 - `sessions` (new): vault, started, finished, copied, replaced, erased, bytes, failures.
 - `schedule` (new): rule (1st and 3rd Sunday), last recommendation, last dismissed.
 - `folder_vaults` (new): standard folder → assigned vault (the remembered default per folder).
@@ -182,7 +209,7 @@ Prompts (modal, one at a time): new drive role, scan now, vault changes waiting,
 |---|---|
 | USB drive stops answering mid-scan (seen as Windows error 121) | One scan at a time; the record is never pruned on a suspicious result; the scan is marked failed or incomplete with the reason. |
 | Pulling a drive during a copy | Copies go to a temporary file and are renamed only after verification; a half copy is deleted on the next connection. |
-| Wrong "newest" decision because two devices' clocks differ, or FAT's 2-second timestamps | 2-second tolerance; when size and checksum are equal nothing is proposed; the user sees both dates before approving. |
+| Wrong "newest" decision because two devices' clocks differ, or FAT's 2-second timestamps | 2-second tolerance; when size and checksum are equal nothing is proposed; the user sees both dates before approving. An older file on another vault is never proposed for erasing. |
 | Same file name, different content | Checksums decide, not names. |
 | A vault dies (no RAID, one copy per file) | Accepted for everything except `Documents`, which has its second copy in OneDrive. Staging keeps its copy until the vault copy is verified; devices keep their files. |
 | Accidental erase approval | Erase is a move to the vault's trash; trash is listed and restorable; purge is a separate explicit action. |

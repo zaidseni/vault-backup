@@ -131,6 +131,7 @@ pub fn run_job(job: WorkerJob) -> WorkerResult {
                     dst: PathBuf::from(&it.dst),
                     size: it.size,
                     mtime: it.mtime,
+                    check: None,
                     known_hash: None,
                     on_existing: OnExisting::Trash { root: root.clone(), stamp: stamp.clone() },
                 })

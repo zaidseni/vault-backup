@@ -308,6 +308,7 @@ function ChangeLog({ store }: { store: Store }) {
           <select value={kind} onChange={(e) => setKind(e.target.value)}>
             <option value="">All changes</option>
             <option value="copy">Copies</option>
+            <option value="move">Moves</option>
             <option value="replace">Replacements</option>
             <option value="delete">Erasures</option>
             <option value="release">Releases</option>

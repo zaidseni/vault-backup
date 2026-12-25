@@ -45,6 +45,14 @@ export function changesSentence(t: TargetPlan): string {
   return parts.length ? parts.join(", ") : `${plural(t.pending + t.approved, "change")}`;
 }
 
+/** "3 wait for Alpha, 2 for a scan of Beta". */
+function waitsText(t: TargetPlan): string {
+  return t.waiting_for.map((w, i) => `${formatCount(w.files)} ${i > 0 ? "" : w.files === 1 ? "waits " : "wait "}${w.what === t.name ? "until it is connected" : `for ${w.what}`}`).join(", ");
+}
+
+/** Something can start: ready, or only a scan away (which "Do it now" starts). */
+const startable = (t: TargetPlan) => t.online && (t.ready > 0 || t.waiting_for.some((w) => w.what.split(" and ").every((x) => x.startsWith("a scan of "))));
+
 export default function Pending({ store }: { store: Store }) {
   const plan = store.plan;
   const targets = plan?.targets ?? [];
@@ -74,7 +82,9 @@ export default function Pending({ store }: { store: Store }) {
   const ruleRuns = Object.entries(store.runs).filter(([, r]) => !r.done);
   const copying = applying.length + ruleRuns.length > 0;
   const decideTargets = online.filter((t) => t.pending > 0);
-  const applyReady = online.filter((t) => t.approved > 0 && !applying.some((a) => a.location_id === t.location_id));
+  const applyReady = targets.filter((t) => startable(t) && !applying.some((a) => a.location_id === t.location_id));
+  // Approved, and nothing to do about it but connect a drive.
+  const held = targets.filter((t) => t.approved > 0 && !startable(t) && !applying.some((a) => a.location_id === t.location_id));
   const waitingOffline = targets.filter((t) => !t.online && t.pending + t.approved > 0);
   const runningOn = (id: string) =>
     (store.scans[id] && !store.scans[id].done) || (store.applies[id] && !store.applies[id].done) || store.opStates.some((s) => s.key === `disconnect:${id}`);
@@ -90,11 +100,13 @@ export default function Pending({ store }: { store: Store }) {
   else step = "eject";
   const stepIndex = STEPS.findIndex((s) => s.id === step);
 
+  // No drive needed to decide: the plan is kept until they are here.
+  const planAhead = waitingOffline.some((t) => t.pending > 0);
   // The current step's section is open; the user may open the others too.
   const [open, setOpen] = useState<Record<StepId, boolean>>({ connect: false, scan: false, decide: false, copy: false, eject: false });
   useEffect(() => {
-    setOpen((o) => ({ ...o, [step]: true }));
-  }, [step]);
+    setOpen((o) => ({ ...o, [step]: true, ...(step === "connect" && planAhead ? { decide: true } : {}) }));
+  }, [step, planAhead]);
   const toggle = (id: StepId) => setOpen((o) => ({ ...o, [id]: !o[id] }));
 
   // Review table: which drive, which filter. The
@@ -154,8 +166,8 @@ export default function Pending({ store }: { store: Store }) {
   const summary: Record<StepId, string> = {
     connect: targets.length === 0 ? "No vault registered yet" : online.length === 0 ? (nextToConnect.length ? `Connect ${list(nextToConnect.map((t) => t.name))}` : "No vault connected") : `${online.length} of ${targets.length} connected`,
     scan: scanning.length > 0 ? `Scanning ${list(scanning.map(([id]) => (id === "candidates" ? "likely duplicates" : locationById(store, id)?.name ?? id)))}` : online.length === 0 ? "Waits for a drive" : "Nothing scanning",
-    decide: decideTargets.length > 0 ? `${plural(toDecide, "change")} ${toDecide === 1 ? "waits" : "wait"} for you on ${list(decideTargets.map((t) => t.name))}` : waitingOffline.length > 0 && online.length === 0 ? `${plural(waitingOffline.reduce((s, t) => s + t.pending, 0), "change")} wait on drives that are not connected` : "Nothing to decide",
-    copy: applying.length > 0 ? `Applying on ${list(applying.map((t) => t.name))}` : ruleRuns.length > 0 ? `${plural(ruleRuns.length, "manual job")} copying` : applyReady.length > 0 ? `${plural(applyReady.reduce((s, t) => s + t.approved, 0), "approved change")} ready to apply` : "Nothing to copy",
+    decide: decideTargets.length > 0 ? `${plural(toDecide, "change")} ${toDecide === 1 ? "waits" : "wait"} for you on ${list(decideTargets.map((t) => t.name))}` : waitingOffline.length > 0 && online.length === 0 ? `${plural(waitingOffline.reduce((s, t) => s + t.pending, 0), "change")} to decide ahead` : "Nothing to decide",
+    copy: applying.length > 0 ? `Applying on ${list(applying.map((t) => t.name))}` : ruleRuns.length > 0 ? `${plural(ruleRuns.length, "manual job")} copying` : applyReady.length > 0 ? `${plural(applyReady.reduce((s, t) => s + (t.ready || t.approved), 0), "approved change")} ready` : held.length > 0 ? `${plural(held.reduce((s, t) => s + t.approved, 0), "approved change")} waiting for a drive` : "Nothing to copy",
     eject: online.filter((t) => t.kind !== "cloud").length > 0 ? `${plural(online.filter((t) => t.kind !== "cloud").length, "drive")} connected` : waitingOffline.length > 0 ? "Waits for the next drive" : "Done for today",
   };
 
@@ -183,7 +195,7 @@ export default function Pending({ store }: { store: Store }) {
         title="Back up"
         help={
           <>
-            <p>One backup is five steps, and the app lights the one you are at: <b>Connect</b> the vault of the day, let it <b>Scan</b>, <b>Decide</b> on the changes it proposes, let it <b>Copy</b>, then <b>Eject</b> safely. Nothing is written to a drive until you approve it, and every replaced or erased file goes to the drive's trash first.</p>
+            <p>One backup is five steps, and the app lights the one you are at: <b>Connect</b> the vault of the day, let it <b>Scan</b>, <b>Decide</b> on the changes it proposes, let it <b>Copy</b>, then <b>Eject</b> safely. You can <b>Decide</b> while a drive is away: the plan is kept, and checked again file by file when its drives are here. Nothing is written to a drive until you approve it, and every replaced or erased file goes to the drive's trash first.</p>
             <p>Each step is also a section below; the current one is open, the others fold to one line and open on click.</p>
           </>
         }
@@ -279,28 +291,28 @@ export default function Pending({ store }: { store: Store }) {
                   <button className="btn btn-sm" onClick={() => store.go("routines")}>Routines</button>
                 </div>
               )}
-              {online.filter((t) => t.pending + t.approved > 0).map((t) => {
+              {targets.filter((t) => t.pending + t.approved > 0).map((t) => {
                 const isReview = reviewVault === t.location_id;
                 return (
                   <div key={t.location_id} className="card">
                     <div className="card-head">
-                      <OnlineDot online />
-                      <span><b>On {t.name}:</b> {changesSentence(t)}{t.approved > 0 && t.pending > 0 ? ` · ${formatCount(t.approved)} already approved` : t.pending === 0 ? " · all approved" : ""}</span>
+                      <OnlineDot online={t.online} />
+                      <span title={t.online ? undefined : "Not connected. What you decide now is kept and checked again when it is"}><b>On {t.name}:</b> {changesSentence(t)}{t.approved > 0 && t.pending > 0 ? ` · ${formatCount(t.approved)} already approved` : t.pending === 0 ? " · all approved" : ""}</span>
                       <span className="row" style={{ marginLeft: "auto" }}>
                         <button className="btn btn-sm btn-ghost" disabled={busy} onClick={() => setReviewVault(isReview ? null : t.location_id)}>{isReview ? "Hide list" : "Review"}</button>
                         {t.pending > 0 && <button className="btn btn-sm btn-ghost" disabled={busy} onClick={() => act(() => api.decideAll(t.location_id, "rejected"), (n) => `${plural(Number(n), "change")} rejected`)}>Reject all</button>}
-                        {t.pending > 0 && <button className="btn btn-sm btn-primary" disabled={busy} title="All but the careful ones: a newer copy on the vault, or an erase that is not of an identical copy" onClick={() => act(() => api.decideAll(t.location_id, "approved"), (n) => approvedText(Number(n), t.pending))}>Approve all</button>}
+                        {t.pending > 0 && <button className="btn btn-sm btn-primary" disabled={busy} title="All but the careful ones: a newer copy on the vault, a different file in the way, or the erase of another version" onClick={() => act(() => api.decideAll(t.location_id, "approved"), (n) => approvedText(Number(n), t.pending))}>Approve all</button>}
                       </span>
                     </div>
                   </div>
                 );
               })}
-              {waitingOffline.map((t) => (
-                <div key={t.location_id} className="target-row off">
-                  <OnlineDot online={false} />
-                  <span className="small muted">Connect <b>{t.name}</b> to decide {plural(t.pending + t.approved, "change")}.</span>
+              {targets.filter((t) => t.void > 0).map((t) => (
+                <div key={`v:${t.location_id}`} className="target-row">
+                  <OnlineDot online={t.online} />
+                  <span className="small muted" title="The file is gone, or is not the one you approved. Nothing was done with it">{plural(t.void, "approved change")} on <b>{t.name}</b> no longer {t.void === 1 ? "holds" : "hold"}.</span>
                   <span className="grow" />
-                  <button className="btn btn-sm btn-ghost" onClick={() => setReviewVault(reviewVault === t.location_id ? null : t.location_id)}>{reviewVault === t.location_id ? "Hide list" : "Look"}</button>
+                  <button className="btn btn-sm btn-ghost" onClick={() => { setFilter("void"); setReviewVault(t.location_id); }}>Look</button>
                 </div>
               ))}
               {targets.filter((t) => t.scheduled > 0).map((t) => (
@@ -355,17 +367,23 @@ export default function Pending({ store }: { store: Store }) {
                 </div>
               ))}
               {applyReady.map((t) => {
-                const held = store.health[t.location_id]?.needs_check;
+                const unwell = store.health[t.location_id]?.needs_check;
                 return (
                   <div key={t.location_id} className="target-row">
                     <OnlineDot online />
-                    <span><b>{t.name}</b>: {plural(t.approved, "approved change")} ({formatBytes(t.bytes)}) ready.{held ? <span className="warn" title="Windows wants to check this disk first; copies to it wait. Drives → Tools → Scan and repair."> Held by Windows.</span> : ""}</span>
+                    <span><b>{t.name}</b>: {t.ready > 0 ? <>{plural(t.ready, "approved change")} ({formatBytes(t.ready_bytes)}) ready.</> : <>{plural(t.approved, "approved change")}, scanned first.</>}{t.ready > 0 && t.waiting_for.length > 0 && <span className="small muted"> {waitsText(t)}.</span>}{unwell ? <span className="warn" title="Windows wants to check this disk first; copies to it wait. Drives → Tools → Scan and repair."> Held by Windows.</span> : ""}</span>
                     <span className="grow" />
-                    <button className="btn btn-sm btn-primary" disabled={busy || !!held} onClick={() => act(() => api.applyActions(t.location_id), `Applying changes on ${t.name}…`)}>Apply approved</button>
+                    <button className="btn btn-sm btn-primary" disabled={busy || !!unwell} onClick={() => act(() => api.applyActions(t.location_id), t.ready > 0 ? `Applying changes on ${t.name}…` : undefined)}>Do it now</button>
                   </div>
                 );
               })}
-              {!copying && applyReady.length === 0 && <div className="small muted">Nothing to copy.</div>}
+              {held.map((t) => (
+                <div key={t.location_id} className={`target-row ${t.online ? "" : "off"}`}>
+                  <OnlineDot online={t.online} />
+                  <span className="small muted"><b>{t.name}</b>: {waitsText(t)}.</span>
+                </div>
+              ))}
+              {!copying && applyReady.length === 0 && held.length === 0 && <div className="small muted">Nothing to copy.</div>}
               {(copying || applyReady.length > 0) && settings && !settings.keep_awake && (
                 <div className="small muted">The computer may sleep while copying (Settings → Keep awake).</div>
               )}

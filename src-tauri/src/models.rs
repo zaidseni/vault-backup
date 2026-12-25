@@ -226,6 +226,9 @@ pub struct Location {
     // Derived at request time, never stored.
     #[serde(default)]
     pub online: bool,
+    /// Listed by a scan since it was connected (see `fresh`).
+    #[serde(default)]
+    pub checked: bool,
     #[serde(default)]
     pub file_count: i64,
     #[serde(default)]
@@ -466,9 +469,6 @@ pub struct DedupOptions {
     /// "within": extra copies inside one vault; "vaults": the same file on two vaults.
     #[serde(default)]
     pub scope: String,
-    /// Tie-break by the newest copy instead of the oldest.
-    #[serde(default)]
-    pub newest: bool,
     /// Ignore files smaller than this (bytes).
     #[serde(default)]
     pub min_size: i64,
@@ -485,6 +485,46 @@ pub struct DupSample {
     pub keep_rel: String,
     pub other_rel: String,
     pub size: i64,
+    pub keep_mtime: i64,
+    pub other_mtime: i64,
+    /// "same" (checksums match) | "likely" (not both read in full yet)
+    pub proof: String,
+}
+
+/// Which copy of a duplicate stays, after the choices made for two folders
+/// and the vaults folders are assigned to (see `keep`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct KeepRule {
+    /// Vault ids, the first one is kept before the others.
+    pub order: Vec<String>,
+    /// What is still tied: the newest copy instead of the oldest.
+    pub newest: bool,
+}
+
+/// A folder that holds different files under the same names on two vaults.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct VersionPair {
+    pub key: String,
+    pub folder: String,
+    pub a_location_id: String,
+    pub a_name: String,
+    pub b_location_id: String,
+    pub b_name: String,
+    pub files: i64,
+    pub a_newer: i64,
+    pub b_newer: i64,
+    /// Of those, files with an erase already asked for.
+    pub asked: i64,
+    pub sample: Vec<VersionFile>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct VersionFile {
+    pub rel: String,
+    pub a_size: i64,
+    pub a_mtime: i64,
+    pub b_size: i64,
+    pub b_mtime: i64,
 }
 
 /// Every duplicate between one keeper folder and one other folder, as one row.
@@ -500,6 +540,10 @@ pub struct DupPair {
     /// Extra copies that would be erased.
     pub files: i64,
     pub bytes: i64,
+    /// Of those, copies only likely to be the same.
+    pub likely: i64,
+    /// The owner chose this side for these two folders.
+    pub chosen: bool,
     /// Of those, erases already waiting or approved in Pending.
     pub proposed: i64,
     /// Copies the owner refused to erase earlier (left alone).
@@ -657,6 +701,8 @@ pub struct JobProgress {
     pub deleted: i64,
     pub failed: i64,
     pub conflicts: i64,
+    /// Approved changes given back because a file is not what was approved.
+    pub returned: i64,
     pub done: bool,
     pub status: String,
 }
@@ -676,7 +722,8 @@ pub struct Action {
     pub source_rel: String,
     pub size: i64,
     pub reason: String,
-    /// "pending" | "approved" | "rejected" | "done" | "failed"
+    /// "pending" | "scheduled" | "approved" | "rejected" | "done" | "failed"
+    /// | "void" (approved once, no longer holds)
     pub status: String,
     pub created_at: String,
     pub updated_at: String,
@@ -687,6 +734,15 @@ pub struct Action {
     /// For a scheduled erase: not carried out before this time.
     #[serde(default)]
     pub due_at: Option<String>,
+    /// For an erase, what is known of the two files: "same" (checksums
+    /// match), "likely" (not read in full yet), "different" (another version)
+    /// or "". "in_way": a planned copy that would replace a different file.
+    #[serde(default)]
+    pub proof: String,
+    /// Why an approval was taken back: "changed" | "in_way" | "gone" | "moved" |
+    /// "different" | "confirm" (see `approvals`).
+    #[serde(default)]
+    pub fault: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -700,6 +756,7 @@ pub struct NewAction {
     pub reason: String,
     pub routine_id: Option<String>,
     pub due_at: Option<String>,
+    pub proof: String,
 }
 
 /// Pending work for one target drive (a vault, the staging drive or the
@@ -724,6 +781,56 @@ pub struct TargetPlan {
     /// Changes of routines that act without asking, waiting for their trigger.
     pub scheduled: i64,
     pub scheduled_bytes: i64,
+    /// Approved changes whose drives are all here and scanned.
+    pub ready: i64,
+    pub ready_bytes: i64,
+    /// What the other approved ones wait for.
+    pub waiting_for: Vec<WaitingFor>,
+    /// Approved once, no longer valid.
+    pub void: i64,
+}
+
+/// Approved changes that wait for the same thing: drives, or a day.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct WaitingFor {
+    pub what: String,
+    pub files: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DriveRef {
+    pub location_id: String,
+    pub name: String,
+    pub kind: String,
+}
+
+/// Approvals that no longer hold, for one reason.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FaultCount {
+    /// "changed" | "in_way" | "gone" | "moved" | "different" | "confirm"
+    pub kind: String,
+    pub files: i64,
+    /// A few of them, with the reason in words.
+    pub sample: Vec<String>,
+}
+
+/// What approved work the drives that just came allow (see `ready`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ReadyReport {
+    pub drives: Vec<DriveRef>,
+    pub ready: i64,
+    pub copies: i64,
+    pub copy_bytes: i64,
+    pub moves: i64,
+    pub erases: i64,
+    /// Drives the ready changes are written to.
+    pub targets: Vec<String>,
+    pub waiting: Vec<WaitingFor>,
+    pub faults: Vec<FaultCount>,
+    /// Proposals on the drives that came, not decided yet.
+    pub to_decide: i64,
+    /// The drive whose list to open for a look.
+    pub review: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -733,6 +840,7 @@ pub struct PlanSummary {
     pub approved: i64,
     pub scheduled: i64,
     pub done: i64,
+    pub void: i64,
 }
 
 /// One row of the review: the changes between two folders (docs/DESIGN-v5-draft.md, M21).
@@ -742,6 +850,8 @@ pub struct ReviewFolder {
     pub kind: String,
     /// Takes its own click: never part of a bulk approval.
     pub careful: bool,
+    /// As in `Action`; "likely" when one of the files is only that.
+    pub proof: String,
     pub routine_id: Option<String>,
     /// On the reviewed drive; empty for files at its top.
     pub folder: String,
@@ -771,6 +881,8 @@ pub struct ReviewFile {
     pub family: String,
     pub status: String,
     pub note: Option<String>,
+    /// Why its approval was taken back, if it was.
+    pub fault: Option<String>,
     pub reason: Option<String>,
     pub updated_at: String,
 }
@@ -927,6 +1039,9 @@ pub struct DirEntry {
     pub hidden: bool,
     /// Set when the entry is a registered location (root listing).
     pub location_id: Option<String>,
+    /// On a drive that is not connected: shown from the catalog.
+    #[serde(default)]
+    pub away: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -934,6 +1049,25 @@ pub struct DirListing {
     pub path: String,
     pub parent: Option<String>,
     pub entries: Vec<DirEntry>,
+    /// The name of the drive, when it is not connected.
+    #[serde(default)]
+    pub away: Option<String>,
+}
+
+/// What became of a copy or move planned by hand (see `planned`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PlannedReport {
+    pub planned: i64,
+    /// Another file is at the destination: these wait for a decision.
+    pub conflicts: i64,
+    pub already: i64,
+    pub bytes: i64,
+    /// Drives to connect.
+    pub needs: Vec<String>,
+    pub skipped: Vec<String>,
+    /// More than was free on the destination when it was last here.
+    pub short: bool,
+    pub target_location_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

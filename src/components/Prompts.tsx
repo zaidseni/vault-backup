@@ -1,18 +1,18 @@
 import { TWINS_WHY } from "./ui";
 import { useState } from "react";
 import { confirm } from "@tauri-apps/plugin-dialog";
-import { api, errorText, type ConflictAnswer, type ConflictQuestion, type DeniedFiles, type DeviceReport, type DiskInfo, type EjectBlocker, type Location, type LocationKind, type Recommendation } from "../api";
+import { api, errorText, type ConflictAnswer, type ConflictQuestion, type DeniedFiles, type DeviceReport, type DiskInfo, type EjectBlocker, type Location, type LocationKind, type ReadyReport, type Recommendation } from "../api";
 import { formatMtime } from "../format";
 import { describeTarget } from "./Recommendation";
 import { formatBytes, formatCount } from "../format";
-import type { Store } from "../store";
+import { locationById, type Store } from "../store";
 
 export type Prompt =
   | { id: number; kind: "unknown-drive"; mount: string; disk: DiskInfo | null }
   | { id: number; kind: "formatted-drive"; mount: string; disk: DiskInfo | null; location: Location }
   | { id: number; kind: "scan-device"; location: Location; message: string | null }
   | { id: number; kind: "device-report"; report: DeviceReport }
-  | { id: number; kind: "vault-plan"; locationId: string; name: string; role: LocationKind; pending: number; approved: number; bytes: number }
+  | { id: number; kind: "work-ready"; report: ReadyReport }
   | { id: number; kind: "notice"; title: string; text: string; tone: "info" | "warn" }
   | { id: number; kind: "catalog-corrupt"; text: string }
   | { id: number; kind: "backup-day"; rec: Recommendation }
@@ -37,7 +37,7 @@ export default function Prompts({ prompts, dismiss, store }: { prompts: Prompt[]
         {current.kind === "formatted-drive" && <FormattedDrive p={current} dismiss={dismiss} store={store} />}
         {current.kind === "scan-device" && <ScanDevice p={current} dismiss={dismiss} store={store} />}
         {current.kind === "device-report" && <DeviceReportPrompt p={current} dismiss={dismiss} store={store} />}
-        {current.kind === "vault-plan" && <VaultPlanPrompt p={current} dismiss={dismiss} store={store} />}
+        {current.kind === "work-ready" && <WorkReady key={current.id} p={current} dismiss={dismiss} store={store} />}
         {current.kind === "catalog-corrupt" && <CatalogCorrupt p={current} dismiss={dismiss} store={store} />}
         {current.kind === "conflict" && <ConflictPrompt p={current} dismiss={dismiss} store={store} />}
         {current.kind === "denied" && <DeniedPrompt p={current} dismiss={dismiss} store={store} />}
@@ -346,37 +346,63 @@ function DeviceReportPrompt({ p, dismiss, store }: { p: Extract<Prompt, { kind: 
   );
 }
 
-function VaultPlanPrompt({ p, dismiss, store }: { p: Extract<Prompt, { kind: "vault-plan" }>; dismiss: (id: number) => void; store: Store }) {
+const FAULT: Record<string, string> = {
+  changed: "changed since you approved",
+  in_way: "met another file at the destination",
+  gone: "no longer there",
+  moved: "moved elsewhere",
+  different: "not a copy after all",
+  confirm: "to confirm once more",
+};
+
+/** After the scan of drives that came: what can be done now, what waits, and what no longer holds. */
+function WorkReady({ p, dismiss, store }: { p: Extract<Prompt, { kind: "work-ready" }>; dismiss: (id: number) => void; store: Store }) {
   const [busy, setBusy] = useState(false);
-  const review = () => {
-    store.setFocusVault(p.locationId);
-    store.go("pending");
-    dismiss(p.id);
-  };
-  const approveAll = async () => {
+  const r = p.report;
+  const names = r.drives.map((d) => d.name).join(" and ");
+  const what = [
+    r.copies && `copy ${formatCount(r.copies)}`,
+    r.moves && `move ${formatCount(r.moves)}`,
+    r.erases && `erase ${formatCount(r.erases)} (to the trash)`,
+  ].filter(Boolean).join(", ");
+  // Nothing approved, only proposals: the shortcut takes those of the drives that came.
+  const proposals = r.ready === 0 && r.faults.length === 0 ? (store.plan?.targets ?? []).filter((t) => t.online && t.pending > 0 && r.drives.some((d) => d.location_id === t.location_id)) : [];
+
+  const run = async (ids: string[], approve: boolean) => {
     setBusy(true);
     try {
-      await api.decideAll(p.locationId, "approved");
-      await api.applyActions(p.locationId);
-      store.toast(`Applying changes on ${p.name}…`, "success");
+      for (const id of ids) {
+        if (approve) await api.decideAll(id, "approved");
+        await api.applyActions(id);
+      }
+      store.toast(`Working on ${ids.map((id) => locationById(store, id)?.name ?? "the drive").join(" and ")}…`, "success");
       dismiss(p.id);
     } catch (e) {
       store.toast(errorText(e), "error");
-    } finally {
       setBusy(false);
     }
+    await store.refreshPlan();
+  };
+  const review = () => {
+    const id = r.review ?? r.targets[0];
+    if (id) store.setFocusVault(id);
+    store.go("pending");
+    dismiss(p.id);
   };
   return (
     <>
-      <h3>{p.name} has changes waiting</h3>
-      <p className="muted">
-        {formatCount(p.pending)} proposed change{p.pending === 1 ? "" : "s"}
-        {p.approved ? ` and ${formatCount(p.approved)} already approved` : ""} ({formatBytes(p.bytes)}) for this {p.role === "staging" ? "staging drive" : p.role === "cloud" ? "cloud folder" : "vault"}. Review them, or approve everything and apply now. Erased and released files go to the drive's trash folder, never straight to deletion.
-      </p>
+      <h3>{names} checked</h3>
+      <ul className="plain report-lines">
+        {r.ready > 0 && <li><b className="ok">Ready now:</b> {what}{r.copy_bytes > 0 && <span className="muted"> · {formatBytes(r.copy_bytes)}</span>}</li>}
+        {r.waiting.map((w) => <li key={w.what} className="muted">{formatCount(w.files)} {w.files === 1 ? "waits" : "wait"} for {w.what}</li>)}
+        {r.faults.map((f) => <li key={f.kind} className="warn" title={`${f.sample.join("\n")}${f.files > f.sample.length ? `\nand ${formatCount(f.files - f.sample.length)} more` : ""}`}>{formatCount(f.files)} {FAULT[f.kind] ?? "no longer valid"}</li>)}
+        {r.to_decide > 0 && <li className="muted">{formatCount(r.to_decide)} new {r.to_decide === 1 ? "change" : "changes"} to look at</li>}
+      </ul>
       <div className="row-end">
         <button className="btn btn-ghost" disabled={busy} onClick={() => dismiss(p.id)}>Later</button>
-        <button className="btn" disabled={busy} onClick={review}>Review changes</button>
-        <button className="btn btn-primary" disabled={busy} onClick={approveAll}>Approve all & apply</button>
+        <button className={`btn ${r.ready === 0 && proposals.length === 0 ? "btn-primary" : ""}`} disabled={busy} onClick={review}>Review</button>
+        {r.ready > 0 && <button className="btn btn-primary" disabled={busy} title="Erased and replaced files go to the drive's trash first" onClick={() => run(r.targets, false)}>Do it now</button>}
+        {proposals.length > 0 && <button className="btn btn-primary" disabled={busy} title="Erased and replaced files go to the drive's trash first; the careful ones stay for you" onClick={() => run(proposals.map((t) => t.location_id), true)}>Approve all & start</button>}
       </div>
     </>
   );

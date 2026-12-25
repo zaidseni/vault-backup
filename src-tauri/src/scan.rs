@@ -60,6 +60,7 @@ impl Sink for AppHandle {
         if loc.kind == crate::roles::DEVICE {
             crate::rules::after_device_scan(self, loc);
         }
+        crate::ready::listed(self, &loc.id);
     }
     fn ask_conflict(&self, q: &ConflictQuestion, cancel: &AtomicBool) -> ConflictAnswer {
         use tauri::Manager;
@@ -820,6 +821,7 @@ fn scan_inner(
     let suspicious = (prog.files == 0 && previous_count > 0) || (previous_count >= 100 && prog.files < previous_count / 2);
     if suspicious {
         write(&changed, false)?;
+        crate::fresh::unmark(loc);
         let msg = format!("{}: found {} files but the record had {}. The old record was kept; check the drive and scan again.", loc.name, prog.files, previous_count);
         db::finish_scan(&conn, scan_id, "incomplete", prog.files, prog.bytes, Some(&msg))?;
         anyhow::bail!(msg);
@@ -850,6 +852,7 @@ fn scan_inner(
         conn.execute("DELETE FROM mismatches WHERE location_id=?1 AND rel_path NOT IN (SELECT rel_path FROM files WHERE location_id=?1)", rusqlite::params![loc.id])?;
         conn.execute_batch("COMMIT")?;
     }
+    crate::fresh::mark(loc);
     app.catalog_changed(loc);
     if skipped > 0 {
         // Folders that could not be read: what was found is kept, but
@@ -917,7 +920,10 @@ fn scan_inner(
     // 4. Likely duplicates, from the start and end of files sharing a size.
     //    Light enough to run beside another drive's checksums.
     if mode != ScanMode::Quick && loc.kind == crate::roles::VAULT {
-        compare_ends(&conn, app, loc, cancel, prog)?;
+        crate::fresh::set_reading(&loc.id, mode == ScanMode::Staged);
+        let read = compare_ends(&conn, app, loc, cancel, prog);
+        crate::fresh::set_reading(&loc.id, false);
+        read?;
     }
     Ok(())
 }

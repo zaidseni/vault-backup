@@ -114,6 +114,16 @@ fn add_location_inner(app: &AppHandle, db: &db::Db, name: String, kind: String, 
             return Err(format!("This folder is already registered as '{}'", other.name));
         }
     }
+    if kind == "vault" {
+        let mut locs = db::list_locations(&conn).map_err(err)?;
+        let disks = locations::list_disks();
+        for l in locs.iter_mut() {
+            locations::resolve(l, &disks);
+        }
+        if let Some(other) = locations::overlapping(&root, locs.iter()) {
+            return Err(format!("This folder and the vault '{}' share the same files; a vault cannot be inside another", other.name));
+        }
+    }
     let id = uuid::Uuid::new_v4().to_string();
     // A read-only device cannot take a marker; it is then tracked by path.
     let has_marker = locations::write_marker(&root, &id, &name, &kind).is_ok();
@@ -289,6 +299,21 @@ pub fn start_transfer(app: AppHandle, state: State<AppState>, sources: Vec<Strin
         }
     };
     crate::files::start_transfer(&app, crate::files::Transfer { sources, dest_dir, is_move, policy })
+}
+
+/// Plan a copy or move for when the drives are here.
+#[tauri::command]
+pub async fn plan_transfer(app: AppHandle, state: State<'_, AppState>, sources: Vec<String>, dest_dir: String, is_move: bool) -> CmdResult<PlannedReport> {
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = db.conn().map_err(err)?;
+        let locs = resolved_locations(&conn).map_err(err)?;
+        let r = crate::planned::plan(&conn, &locs, &sources, &dest_dir, is_move).map_err(err)?;
+        ops::rebuild_plan(&app);
+        Ok(r)
+    })
+    .await
+    .map_err(err)?
 }
 
 #[tauri::command]
@@ -1030,6 +1055,69 @@ pub async fn dedup_erase(app: AppHandle, state: State<'_, AppState>, opts: Dedup
             use tauri::Emitter;
             let _ = app.emit("plan-updated", &summary);
         }
+    }
+    Ok(n)
+}
+
+/// Files with the same path and different content on two vaults.
+#[tauri::command]
+pub async fn version_pairs(state: State<'_, AppState>, opts: DedupOptions) -> CmdResult<Vec<VersionPair>> {
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = db.conn().map_err(err)?;
+        let locs = resolved_locations(&conn).map_err(err)?;
+        crate::library::versions(&conn, &opts, &locs, 300).map_err(err)
+    })
+    .await
+    .map_err(err)?
+}
+
+#[tauri::command]
+pub async fn decide_versions(app: AppHandle, state: State<'_, AppState>, opts: DedupOptions, key: String, keep: String) -> CmdResult<usize> {
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = db.conn().map_err(err)?;
+        let locs = resolved_locations(&conn).map_err(err)?;
+        let n = crate::library::decide_versions(&conn, &opts, &locs, &key, &keep).map_err(err)?;
+        ops::rebuild_plan(&app);
+        Ok(n)
+    })
+    .await
+    .map_err(err)?
+}
+
+/// Which copy of a duplicate stays: one rule for Find and the planner.
+#[tauri::command]
+pub fn keep_rule(state: State<AppState>) -> CmdResult<KeepRule> {
+    crate::library::keep_rule(&state.db.conn().map_err(err)?).map_err(err)
+}
+
+#[tauri::command]
+pub async fn set_keep_rule(app: AppHandle, state: State<'_, AppState>, rule: KeepRule) -> CmdResult<()> {
+    crate::library::set_keep_rule(&state.db.conn().map_err(err)?, &rule).map_err(err)?;
+    tauri::async_runtime::spawn_blocking(move || ops::rebuild_plan(&app)).await.map_err(err)?;
+    Ok(())
+}
+
+/// For two folders with the same files: keep those on this side, or (with
+/// `forget`) follow the general rule again.
+#[tauri::command]
+pub async fn keep_folder(app: AppHandle, state: State<'_, AppState>, keep_id: String, keep_folder: String, other_id: String, other_folder: String, forget: bool) -> CmdResult<()> {
+    let conn = state.db.conn().map_err(err)?;
+    let (k, o) = ((keep_id.as_str(), keep_folder.as_str()), (other_id.as_str(), other_folder.as_str()));
+    if forget { crate::keep::forget_pair(&conn, k, o) } else { crate::keep::set_pair(&conn, k, o) }.map_err(err)?;
+    drop(conn);
+    tauri::async_runtime::spawn_blocking(move || ops::rebuild_plan(&app)).await.map_err(err)?;
+    Ok(())
+}
+
+/// Take approvals that no longer hold off the list.
+#[tauri::command]
+pub fn clear_void(app: AppHandle, state: State<AppState>, location_id: Option<String>) -> CmdResult<usize> {
+    let n = crate::approvals::clear_void(&state.db.conn().map_err(err)?, location_id.as_deref()).map_err(err)?;
+    if let Some(summary) = ops::current_plan(&app) {
+        use tauri::Emitter;
+        let _ = app.emit("plan-updated", &summary);
     }
     Ok(n)
 }

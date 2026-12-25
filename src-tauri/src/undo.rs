@@ -55,6 +55,22 @@ pub fn annotate(ch: &mut Change, loc: Option<&Location>) {
                 ch.undo_why = "moves the copied file to the drive's trash".into();
             }
         }
+        "move" if ch.source_location_id != ch.location_id => {
+            ch.undo = "none".into();
+            ch.undo_why = "undo the erase of the original on its own drive; this copy stays".into();
+        }
+        "move" => {
+            if !fs::metadata(&live).is_ok_and(|m| m.is_file() && m.len() as i64 == ch.size) {
+                ch.undo = "gone".into();
+                ch.undo_why = "the moved file is no longer there, or it changed".into();
+            } else if root.join(&ch.source_rel).exists() {
+                ch.undo = "gone".into();
+                ch.undo_why = "a file is already back at that path".into();
+            } else {
+                ch.undo = "ready".into();
+                ch.undo_why = if trashed_path(root, ch).is_some_and(|t| t.is_file()) { "moves the file back, and the one it replaced" } else { "moves the file back" }.into();
+            }
+        }
         "replace" | "delete" | "release" => match trashed_path(root, ch) {
             Some(t) if t.is_file() => {
                 if ch.kind != "replace" && live.exists() {
@@ -124,6 +140,23 @@ pub fn undo_one(conn: &rusqlite::Connection, loc: &Location, ch: &mut Change, un
             record_present(conn, loc, &ch.rel_path, &live)?;
             db::insert_change(conn, None, &loc.id, "copy", &ch.rel_path, &ch.source_location_id, &ch.source_rel, ch.size, if ch.kind == "release" { "Undo of a release" } else { "Undo of an erase" }, None, Some("put back from the drive's trash folder by undo"))?;
             format!("{} is back", ch.rel_path)
+        }
+        "move" => {
+            let back = root.join(&ch.source_rel);
+            if let Some(p) = back.parent() {
+                fs::create_dir_all(p)?;
+            }
+            crate::engine::rename_new(&live, &back)?;
+            db::delete_file(conn, &loc.id, &ch.rel_path)?;
+            record_present(conn, loc, &ch.source_rel, &back)?;
+            db::insert_change(conn, None, &loc.id, "move", &ch.source_rel, &loc.id, &ch.rel_path, ch.size, "Undo of a move", None, Some("moved back by undo"))?;
+            // The file the move had replaced returns to its place.
+            if let Some(old) = trashed_path(root, ch).filter(|t| t.is_file()) {
+                crate::engine::rename_new(&old, &live)?;
+                record_present(conn, loc, &ch.rel_path, &live)?;
+                db::insert_change(conn, None, &loc.id, "copy", &ch.rel_path, "", "", fs::metadata(&live)?.len() as i64, "Undo of a move", None, Some("put back from the drive's trash folder by undo"))?;
+            }
+            format!("{} is back", ch.source_rel)
         }
         other => bail!("'{other}' cannot be undone"),
     };

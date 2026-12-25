@@ -5,18 +5,19 @@
 use crate::db;
 use crate::library::family;
 use crate::models::*;
-use anyhow::{bail, Result};
+use anyhow::Result;
 use rusqlite::{params, Connection};
 use std::collections::{HashMap, HashSet};
 
 /// As many rows as the planner ever makes: the review must count them all.
 const MAX_ROWS: i64 = 50_000;
 
-/// Changes no bulk approval may include: the vault's copy is newer, or the
-/// erased file is not a copy of the one kept. `set_actions_status_for_vault`
+/// Changes no bulk approval may include: the vault's copy is newer, a
+/// different file is in the way, or the erased file is not a copy of the one
+/// kept. `set_actions_status_for_vault`
 /// applies the same rule in SQL.
-pub fn careful(kind: &str, reason: &str) -> bool {
-    kind == "conflict" || (kind == "delete" && !reason.starts_with("Identical copy") && !reason.starts_with("Same content as"))
+pub fn careful(kind: &str, proof: &str) -> bool {
+    kind == "conflict" || matches!(proof, "different" | "in_way") || (kind == "delete" && !matches!(proof, "same" | "likely"))
 }
 
 fn dirs(rel: &str) -> Vec<&str> {
@@ -72,7 +73,7 @@ impl Item {
         // Never up to the root of either side: a drive is not a folder.
         let most = t.len().min(s.len()).saturating_sub(1);
         let mirrored = (0..most).take_while(|i| same_name(t[t.len() - 1 - i], s[s.len() - 1 - i])).count();
-        let class = format!("{}|{}|{}|{}", a.kind, careful(&a.kind, &a.reason), a.routine_id.as_deref().unwrap_or(""), a.source_location_id);
+        let class = format!("{}|{}|{}|{}", a.kind, careful(&a.kind, &a.proof), a.routine_id.as_deref().unwrap_or(""), a.source_location_id);
         Item { a, target, source, class, mirrored }
     }
 
@@ -141,7 +142,7 @@ pub fn folders(c: &Connection, location_id: &str, status: Option<&str>) -> Resul
         let (folder, other_folder) = first.pair(up(depth));
         let other_depth = dirs(&other_folder).len() + usize::from(!other_folder.is_empty());
         let common_reason = list.iter().all(|i| i.a.reason == first.a.reason);
-        let plain_copy = |a: &Action| a.kind == "delete" && !careful(&a.kind, &a.reason);
+        let plain_copy = |a: &Action| a.kind == "delete" && !careful(&a.kind, &a.proof);
         let files: Vec<ReviewFile> = list
             .iter()
             .map(|i| {
@@ -155,6 +156,7 @@ pub fn folders(c: &Connection, location_id: &str, status: Option<&str>) -> Resul
                     size: i.a.size,
                     status: i.a.status.clone(),
                     note: i.a.note.clone(),
+                    fault: i.a.fault.clone(),
                     reason: (!common_reason && !plain_copy(&i.a)).then(|| i.a.reason.clone()),
                     updated_at: i.a.updated_at.clone(),
                 }
@@ -165,7 +167,8 @@ pub fn folders(c: &Connection, location_id: &str, status: Option<&str>) -> Resul
         out.push(ReviewFolder {
             key,
             kind: first.a.kind.clone(),
-            careful: careful(&first.a.kind, &first.a.reason),
+            careful: careful(&first.a.kind, &first.a.proof),
+            proof: if list.iter().any(|i| i.a.proof == "likely") { "likely".into() } else { first.a.proof.clone() },
             routine_id: first.a.routine_id.clone(),
             folder_files: if first.a.kind == "delete" && !folder.is_empty() { total(location_id, &folder) } else { 0 },
             folder,
@@ -194,13 +197,10 @@ pub fn swap(c: &Connection, ids: &[i64], locs: &[Location]) -> Result<usize> {
     for id in ids {
         let Some(a) = db::get_action(c, *id)? else { continue };
         let itself = a.source_location_id == a.target_location_id && same_name(&a.source_rel, &a.target_rel);
-        if a.kind != "delete" || a.status == "done" || a.source_location_id.is_empty() || itself || careful(&a.kind, &a.reason) {
+        if a.kind != "delete" || a.status == "done" || a.source_location_id.is_empty() || itself || careful(&a.kind, &a.proof) {
             continue;
         }
         let Some(kept) = locs.iter().find(|l| l.id == a.target_location_id) else { continue };
-        if !crate::plan::record_is_fresh(kept) {
-            bail!("{} has not been seen for a while; connect it first", kept.name);
-        }
         turned.push(NewAction {
             kind: "delete".into(),
             target_location_id: a.source_location_id.clone(),
@@ -209,12 +209,15 @@ pub fn swap(c: &Connection, ids: &[i64], locs: &[Location]) -> Result<usize> {
             source_rel: a.target_rel.clone(),
             size: a.size,
             reason: format!("Same content as {}: {} (the copy you chose to keep)", kept.name, a.target_rel),
+            proof: a.proof.clone(),
             ..Default::default()
         });
         wanted.push(a);
     }
     c.execute_batch("BEGIN")?;
     let done = (|| -> Result<()> {
+        // Rejected first: adding an erase withdraws an open opposite one.
+        db::mark_actions(c, &wanted.iter().map(|a| a.id).collect::<Vec<_>>(), "rejected")?;
         db::add_user_actions(c, &turned)?;
         let mut approve = c.prepare(
             "UPDATE actions SET status = 'approved', note = NULL, seen_stamp = 'user', updated_at = ?1
@@ -223,7 +226,6 @@ pub fn swap(c: &Connection, ids: &[i64], locs: &[Location]) -> Result<usize> {
         for t in &turned {
             approve.execute(params![db::now(), t.target_location_id, t.target_rel, t.source_location_id])?;
         }
-        db::mark_actions(c, &wanted.iter().map(|a| a.id).collect::<Vec<_>>(), "rejected")?;
         Ok(())
     })();
     match done {
@@ -260,7 +262,7 @@ mod tests {
     }
 
     fn dup(rel: &str, keep: &str, size: i64) -> NewAction {
-        NewAction { kind: "delete".into(), target_location_id: "a".into(), target_rel: rel.into(), source_location_id: "b".into(), source_rel: keep.into(), size, reason: format!("Same content as B: {keep}"), ..Default::default() }
+        NewAction { kind: "delete".into(), target_location_id: "a".into(), target_rel: rel.into(), source_location_id: "b".into(), source_rel: keep.into(), size, reason: format!("Same content as B: {keep}"), proof: "same".into(), ..Default::default() }
     }
 
     #[test]
@@ -333,7 +335,7 @@ mod tests {
         let c = db.conn().unwrap();
         let new = |kind: &str, rel: &str, reason: &str| NewAction { kind: kind.into(), target_location_id: "a".into(), target_rel: rel.into(), source_location_id: "phone".into(), source_rel: rel.into(), size: 1, reason: reason.into(), ..Default::default() };
         let mut older = dup("Pictures/2026/b.jpg", "Pictures/2026/b.jpg", 1);
-        older.reason = "Older version; B has the most recent one".into();
+        older.proof = "different".into();
         let mut dup_root = dup("loose.txt", "loose.txt", 1);
         dup_root.reason = "Identical copy also on B".into();
         file(&c, "a", "loose.txt", 1, None);
@@ -381,7 +383,7 @@ mod tests {
         }
         // Older versions are not copies: nothing to turn around.
         let mut older = dup("Pictures/v.txt", "Pictures/v.txt", 1);
-        older.reason = "Older version; B has the most recent one".into();
+        older.proof = "different".into();
         db::add_user_actions(&c, &[older]).unwrap();
         let id = db::list_actions(&c, Some("pending"), None, 10).unwrap()[0].id;
         assert_eq!(swap(&c, &[id], &locs).unwrap(), 0);

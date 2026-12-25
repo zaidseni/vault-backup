@@ -98,6 +98,8 @@ export function actionLabel(kind: string): string {
   switch (kind) {
     case "copy":
       return "Copy";
+    case "move":
+      return "Move";
     case "replace":
       return "Replace";
     case "delete":
@@ -119,6 +121,8 @@ export function actionStatusLabel(status: string): string {
       return "Waiting for your decision";
     case "scheduled":
       return "Scheduled";
+    case "void":
+      return "No longer valid";
     case "approved":
       return "Approved";
     case "rejected":

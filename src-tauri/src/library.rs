@@ -2,11 +2,11 @@
 //! every drive; metrics per folder; the space report per vault; and
 //! duplicates grouped as folder pairs with the keep rule (design v4 §6, §7).
 
+use crate::keep::{self, compare, parent, Copy, Keep, Proof};
 use crate::models::*;
-use crate::{db, layout, plan, roles};
+use crate::{db, layout, roles};
 use anyhow::Result;
 use rusqlite::{params, Connection};
-use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
 pub const FAMILIES: [&str; 6] = ["photos", "video", "audio", "documents", "archives", "other"];
@@ -42,22 +42,8 @@ pub fn top_folder(rel: &str) -> String {
         .unwrap_or_else(|| "Other".to_string())
 }
 
-fn parent(rel: &str) -> &str {
-    rel.rfind('/').map(|i| &rel[..i]).unwrap_or("")
-}
-
 fn leaf(rel: &str) -> &str {
     rel.rfind('/').map(|i| &rel[i + 1..]).unwrap_or(rel)
-}
-
-/// The keep rule (design §7): the copy on the folder's assigned vault, else
-/// the one outside Unprocessed, else the shortest path, else the oldest
-/// (or the newest when asked). Higher ranks win.
-pub fn keeper_rank(location_id: &str, rel: &str, mtime: i64, assigned: Option<&str>, newest: bool) -> (bool, bool, Reverse<usize>, i64) {
-    let unproc = rel.len() > layout::UNPROCESSED.len()
-        && rel[..layout::UNPROCESSED.len()].eq_ignore_ascii_case(layout::UNPROCESSED)
-        && rel.as_bytes()[layout::UNPROCESSED.len()] == b'/';
-    (assigned == Some(location_id), !unproc, Reverse(rel.len()), if newest { mtime } else { -mtime })
 }
 
 // ------------------------------------------------------------------ browse
@@ -438,71 +424,116 @@ pub fn space_report(conn: &Connection, locs: &[Location]) -> Result<SpaceReport>
 
 // -------------------------------------------------------------- duplicates
 
-#[derive(Clone)]
-struct Copy {
-    location_id: String,
-    rel: String,
-    size: i64,
-    mtime: i64,
+const COPY: &str = "f.location_id, f.rel_path, f.size, f.mtime, f.hash, f.fingerprint";
+
+fn row_copy(r: &rusqlite::Row) -> rusqlite::Result<Copy> {
+    Ok(Copy { location_id: r.get(0)?, rel: norm(&r.get::<_, String>(1)?), size: r.get(2)?, mtime: r.get(3)?, hash: r.get(4)?, ends: r.get(5)? })
+}
+
+/// Files on the vaults that are, or are likely to be, one and the same:
+/// checksums that match, then files with the same ends not read in full yet,
+/// then (across vaults) the same path and size with nothing read at all.
+fn groups(conn: &Connection, min_size: i64, within: bool) -> Result<Vec<Vec<Copy>>> {
+    let shared = if within { "GROUP BY g.location_id, g.x HAVING COUNT(*) > 1" } else { "GROUP BY g.x HAVING COUNT(DISTINCT g.location_id) > 1" };
+    let again = |col: &str| format!("SELECT g.x FROM (SELECT f2.location_id, f2.{col} AS x FROM files f2 JOIN locations l2 ON l2.id = f2.location_id WHERE l2.kind = 'vault' AND f2.{col} IS NOT NULL AND f2.size > 0) g {shared}");
+    let mut st = conn.prepare(&format!(
+        "SELECT {COPY} FROM files f JOIN locations l ON l.id = f.location_id
+         WHERE l.kind = 'vault' AND f.size >= ?1 AND (f.hash IN ({}) OR f.fingerprint IN ({}))",
+        again("hash"),
+        again("fingerprint")
+    ))?;
+    let place = |c: &Copy| if within { c.location_id.clone() } else { String::new() };
+    let mut by_hash: HashMap<(String, String), Vec<Copy>> = HashMap::new();
+    let mut unread: Vec<Copy> = Vec::new();
+    for c in st.query_map(params![min_size.max(1)], row_copy)? {
+        let c = c?;
+        match &c.hash {
+            Some(h) => by_hash.entry((place(&c), h.clone())).or_default().push(c),
+            None => unread.push(c),
+        }
+    }
+    // One not read in full joins the files its ends match, unless those are
+    // known to be different files: then only a full read can tell.
+    let mut ends: HashMap<(String, String), HashSet<String>> = HashMap::new();
+    for ((at, h), list) in &by_hash {
+        for e in list.iter().filter_map(|c| c.ends.clone()) {
+            ends.entry((at.clone(), e)).or_default().insert(h.clone());
+        }
+    }
+    let mut by_ends: HashMap<(String, String), Vec<Copy>> = HashMap::new();
+    for c in unread {
+        let at = place(&c);
+        let Some(e) = c.ends.clone() else { continue };
+        match ends.get(&(at.clone(), e.clone())).map(|h| h.iter().collect::<Vec<_>>()).as_deref() {
+            None => by_ends.entry((at, e)).or_default().push(c),
+            Some([one]) => {
+                if let Some(list) = by_hash.get_mut(&(at, one.to_string())) {
+                    list.push(c);
+                }
+            }
+            Some(_) => {}
+        }
+    }
+    let enough = |g: &Vec<Copy>| g.len() > 1 && (within || g.iter().any(|c| c.location_id != g[0].location_id));
+    let mut out: Vec<Vec<Copy>> = by_hash.into_values().chain(by_ends.into_values()).filter(enough).collect();
+    if !within {
+        let listed: HashSet<(String, String)> = out.iter().flatten().map(|c| (c.location_id.clone(), c.rel.to_lowercase())).collect();
+        for list in same_paths(conn, min_size)? {
+            for g in crate::plan::alike(list) {
+                if !g.iter().any(|c| listed.contains(&(c.location_id.clone(), c.rel.to_lowercase()))) {
+                    out.push(g);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The files that have the same path on two or more vaults, by path.
+fn same_paths(conn: &Connection, min_size: i64) -> Result<Vec<Vec<Copy>>> {
+    let mut st = conn.prepare(&format!(
+        "SELECT {COPY} FROM files f JOIN locations l ON l.id = f.location_id
+         WHERE l.kind = 'vault' AND f.size >= ?1 AND f.rel_path IN (
+            SELECT g.rel_path FROM files g JOIN locations k ON k.id = g.location_id WHERE k.kind = 'vault'
+            GROUP BY g.rel_path HAVING COUNT(DISTINCT g.location_id) > 1)
+         ORDER BY f.rel_path"
+    ))?;
+    let mut out: Vec<Vec<Copy>> = Vec::new();
+    for c in st.query_map(params![min_size.max(0)], row_copy)? {
+        let c = c?;
+        match out.last_mut() {
+            Some(l) if l[0].rel.eq_ignore_ascii_case(&c.rel) || l[0].rel.to_lowercase() == c.rel.to_lowercase() => l.push(c),
+            _ => out.push(vec![c]),
+        }
+    }
+    out.retain(|l| l.len() > 1);
+    Ok(out)
+}
+
+fn rejected_erases(conn: &Connection) -> Result<HashSet<(String, String)>> {
+    let mut st = conn.prepare("SELECT target_location_id, target_rel FROM actions WHERE kind = 'delete' AND status = 'rejected'")?;
+    let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, norm(&r.get::<_, String>(1)?).to_lowercase())))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 /// Walk every duplicate group on the vaults under `opts`, choose the keeper
 /// with the keep rule and report each (keeper, extra copy) pair.
-fn dedup_scan(conn: &Connection, opts: &DedupOptions, locs: &[Location], mut visit: impl FnMut(&Copy, &Copy, bool)) -> Result<i64> {
+fn dedup_scan(conn: &Connection, opts: &DedupOptions, rule: &Keep, mut visit: impl FnMut(&Copy, &Copy, Proof, bool)) -> Result<i64> {
     let within = opts.scope != "vaults";
-    let sql = if within {
-        "SELECT f.location_id, f.rel_path, f.size, f.mtime, f.hash FROM files f JOIN locations l ON l.id = f.location_id
-         WHERE l.kind = 'vault' AND f.hash IS NOT NULL AND f.size >= ?1 AND f.hash IN (
-            SELECT hash FROM files WHERE hash IS NOT NULL AND size > 0 GROUP BY location_id, hash HAVING COUNT(*) > 1)"
-    } else {
-        "SELECT f.location_id, f.rel_path, f.size, f.mtime, f.hash FROM files f JOIN locations l ON l.id = f.location_id
-         WHERE l.kind = 'vault' AND f.hash IS NOT NULL AND f.size >= ?1 AND f.hash IN (
-            SELECT f2.hash FROM files f2 JOIN locations l2 ON l2.id = f2.location_id
-            WHERE l2.kind = 'vault' AND f2.hash IS NOT NULL AND f2.size > 0 GROUP BY f2.hash HAVING COUNT(DISTINCT f2.location_id) > 1)"
-    };
-    let mut st = conn.prepare(sql)?;
-    let mut groups: HashMap<String, Vec<Copy>> = HashMap::new();
-    for row in st.query_map(params![opts.min_size.max(1)], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?, r.get::<_, String>(4)?))
-    })? {
-        let (loc, rel, size, mtime, hash) = row?;
-        let key = if within { format!("{loc}|{hash}") } else { hash };
-        groups.entry(key).or_default().push(Copy { location_id: loc, rel: norm(&rel), size, mtime });
-    }
-    let assignments = db::folder_vaults(conn)?;
-    let fresh: HashMap<&str, bool> = locs.iter().map(|l| (l.id.as_str(), plan::record_is_fresh(l))).collect();
-    let mut rejected: HashSet<(String, String)> = HashSet::new();
-    let mut rst = conn.prepare("SELECT target_location_id, target_rel FROM actions WHERE kind = 'delete' AND status = 'rejected'")?;
-    for row in rst.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
-        let (l, rel) = row?;
-        rejected.insert((l, norm(&rel).to_lowercase()));
-    }
+    let rejected = rejected_erases(conn)?;
     let mut n_groups = 0;
-    for copies in groups.values() {
-        if copies.len() < 2 {
-            continue;
-        }
-        let distinct: HashSet<&str> = copies.iter().map(|c| c.location_id.as_str()).collect();
-        if !within && distinct.len() < 2 {
-            continue;
-        }
-        let Some(keep) = copies.iter().max_by_key(|c| {
-            let assigned = assignments.get(&top_folder(&c.rel)).map(|s| s.as_str());
-            keeper_rank(&c.location_id, &c.rel, c.mtime, assigned, opts.newest)
-        }) else { continue };
-        if !within && !fresh.get(keep.location_id.as_str()).copied().unwrap_or(false) {
-            continue; // the keeper's record is too old to erase on its strength
-        }
+    for copies in groups(conn, opts.min_size, within)? {
+        let Some(at) = rule.choose(&copies) else { continue };
+        let keep = &copies[at];
         n_groups += 1;
-        for c in copies {
-            if std::ptr::eq(c, keep) {
-                continue;
-            }
-            if !within && c.location_id == keep.location_id {
+        for (i, c) in copies.iter().enumerate() {
+            if i == at || (!within && c.location_id == keep.location_id) {
                 continue; // copies inside the kept vault are a within-drive matter
             }
-            let is_rejected = rejected.contains(&(c.location_id.clone(), c.rel.to_lowercase()));
-            visit(keep, c, is_rejected);
+            let proof = compare(keep, c);
+            if proof != Proof::Different {
+                visit(keep, c, proof, rejected.contains(&(c.location_id.clone(), c.rel.to_lowercase())));
+            }
         }
     }
     Ok(n_groups)
@@ -541,7 +572,8 @@ pub fn dedup_pairs(conn: &Connection, opts: &DedupOptions, locs: &[Location], li
     }
     let mut pairs: HashMap<String, DupPair> = HashMap::new();
     let mut total_wasted = 0;
-    let groups = dedup_scan(conn, opts, locs, |keep, other, is_rejected| {
+    let rule = Keep::load(conn)?;
+    let groups = dedup_scan(conn, opts, &rule, |keep, other, proof, is_rejected| {
         if !pair_matches(opts, keep, other) {
             return;
         }
@@ -554,6 +586,7 @@ pub fn dedup_pairs(conn: &Connection, opts: &DedupOptions, locs: &[Location], li
             other_location_id: other.location_id.clone(),
             other_name: name_of(&other.location_id),
             other_folder: parent(&other.rel).to_string(),
+            chosen: rule.chosen(keep, other),
             ..Default::default()
         });
         if is_rejected {
@@ -562,12 +595,13 @@ pub fn dedup_pairs(conn: &Connection, opts: &DedupOptions, locs: &[Location], li
         }
         p.files += 1;
         p.bytes += other.size;
+        p.likely += i64::from(proof == Proof::Likely);
         total_wasted += other.size;
         if proposed.contains(&(other.location_id.clone(), other.rel.to_lowercase())) {
             p.proposed += 1;
         }
         if p.sample.len() < 12 {
-            p.sample.push(DupSample { keep_rel: keep.rel.clone(), other_rel: other.rel.clone(), size: other.size });
+            p.sample.push(DupSample { keep_rel: keep.rel.clone(), other_rel: other.rel.clone(), size: other.size, keep_mtime: keep.mtime, other_mtime: other.mtime, proof: proof.as_str().into() });
         }
     })?;
     let mut pairs: Vec<DupPair> = pairs.into_values().filter(|p| p.files > 0 || p.rejected > 0).collect();
@@ -592,11 +626,13 @@ pub fn dedup_pairs(conn: &Connection, opts: &DedupOptions, locs: &[Location], li
 pub fn dedup_erase(conn: &Connection, opts: &DedupOptions, locs: &[Location], key: &str) -> Result<usize> {
     let name_of = |id: &str| locs.iter().find(|l| l.id == id).map(|l| l.name.clone()).unwrap_or_else(|| id.to_string());
     let mut out: Vec<NewAction> = Vec::new();
-    dedup_scan(conn, opts, locs, |keep, other, is_rejected| {
+    dedup_scan(conn, opts, &Keep::load(conn)?, |keep, other, proof, is_rejected| {
         if is_rejected || pair_key(keep, other) != key {
             return;
         }
-        let reason = if keep.location_id == other.location_id {
+        let reason = if proof == Proof::Likely {
+            format!("Likely the same as {} on {}; both are read in full before this one is erased", keep.rel, name_of(&keep.location_id))
+        } else if keep.location_id == other.location_id {
             format!("Same content as {} on this drive (asked from the Library)", keep.rel)
         } else {
             format!("Same content as {}: {} (asked from the Library)", name_of(&keep.location_id), keep.rel)
@@ -609,6 +645,7 @@ pub fn dedup_erase(conn: &Connection, opts: &DedupOptions, locs: &[Location], ke
             source_rel: keep.rel.clone(),
             size: other.size,
             reason,
+            proof: proof.as_str().into(),
             ..Default::default()
         });
     })?;
@@ -616,6 +653,115 @@ pub fn dedup_erase(conn: &Connection, opts: &DedupOptions, locs: &[Location], ke
         return Ok(0);
     }
     db::add_user_actions(conn, &out)
+}
+
+// ------------------------------------------------------ different versions
+
+/// Two files at one path that are known to differ, `a` on the drive that
+/// comes first by id.
+fn differing(conn: &Connection, min_size: i64) -> Result<Vec<(Copy, Copy)>> {
+    let mut out = Vec::new();
+    for mut list in same_paths(conn, min_size)? {
+        list.sort_by(|a, b| a.location_id.cmp(&b.location_id));
+        for i in 0..list.len() {
+            for j in i + 1..list.len() {
+                if compare(&list[i], &list[j]) == Proof::Different {
+                    out.push((list[i].clone(), list[j].clone()));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn version_key(a: &Copy, b: &Copy) -> String {
+    format!("{}|{}|{}", a.location_id, b.location_id, parent(&a.rel).to_lowercase())
+}
+
+/// Files that share a path on two vaults and are not the same: listed per
+/// folder with both dates and sizes, never counted or erased as duplicates.
+pub fn versions(conn: &Connection, opts: &DedupOptions, locs: &[Location], limit: usize) -> Result<Vec<VersionPair>> {
+    let name_of = |id: &str| locs.iter().find(|l| l.id == id).map(|l| l.name.clone()).unwrap_or_else(|| id.to_string());
+    let both = rejected_erases(conn)?;
+    let mut asked: HashSet<(String, String)> = HashSet::new();
+    let mut st = conn.prepare("SELECT target_location_id, target_rel FROM actions WHERE kind = 'delete' AND status IN ('pending', 'approved')")?;
+    for row in st.query_map([], |r| Ok((r.get::<_, String>(0)?, norm(&r.get::<_, String>(1)?).to_lowercase())))? {
+        asked.insert(row?);
+    }
+    let key = |c: &Copy| (c.location_id.clone(), c.rel.to_lowercase());
+    let mut out: HashMap<String, VersionPair> = HashMap::new();
+    for (a, b) in differing(conn, opts.min_size)? {
+        if !pair_matches(opts, &a, &b) || both.contains(&key(&a)) || both.contains(&key(&b)) {
+            continue; // both stay: decided
+        }
+        let p = out.entry(version_key(&a, &b)).or_insert_with(|| VersionPair {
+            key: version_key(&a, &b),
+            folder: parent(&a.rel).to_string(),
+            a_location_id: a.location_id.clone(),
+            a_name: name_of(&a.location_id),
+            b_location_id: b.location_id.clone(),
+            b_name: name_of(&b.location_id),
+            ..Default::default()
+        });
+        p.files += 1;
+        p.a_newer += i64::from(a.mtime > b.mtime);
+        p.b_newer += i64::from(b.mtime > a.mtime);
+        p.asked += i64::from(asked.contains(&key(&a)) || asked.contains(&key(&b)));
+        if p.sample.len() < 12 {
+            p.sample.push(VersionFile { rel: a.rel.clone(), a_size: a.size, a_mtime: a.mtime, b_size: b.size, b_mtime: b.mtime });
+        }
+    }
+    let mut out: Vec<VersionPair> = out.into_values().collect();
+    out.sort_by(|a, b| b.files.cmp(&a.files).then_with(|| a.key.cmp(&b.key)));
+    out.truncate(limit);
+    Ok(out)
+}
+
+/// What the owner wants done with the versions in one folder: keep the
+/// "newer" ones, those on "a" or on "b" (the others become erases that wait
+/// for approval, each by its own click), or "both". Returns the files.
+pub fn decide_versions(conn: &Connection, opts: &DedupOptions, locs: &[Location], pair: &str, keep: &str) -> Result<usize> {
+    let name_of = |id: &str| locs.iter().find(|l| l.id == id).map(|l| l.name.clone()).unwrap_or_else(|| id.to_string());
+    let mut out: Vec<NewAction> = Vec::new();
+    for (a, b) in differing(conn, opts.min_size)?.into_iter().filter(|(a, b)| version_key(a, b) == pair) {
+        let (stays, goes) = match keep {
+            "a" | "both" => (a, b),
+            "b" => (b, a),
+            "newer" if a.mtime > b.mtime => (a, b),
+            "newer" if b.mtime > a.mtime => (b, a),
+            "newer" => continue,
+            other => anyhow::bail!("unknown choice '{other}'"),
+        };
+        out.push(NewAction {
+            kind: "delete".into(),
+            target_location_id: goes.location_id.clone(),
+            target_rel: goes.rel.clone(),
+            source_location_id: stays.location_id.clone(),
+            source_rel: stays.rel.clone(),
+            size: goes.size,
+            reason: format!("Another version, not a copy: you keep the one on {}", name_of(&stays.location_id)),
+            proof: Proof::Different.as_str().into(),
+            ..Default::default()
+        });
+    }
+    db::add_user_actions(conn, &out)?;
+    if keep == "both" {
+        let mut st = conn.prepare("UPDATE actions SET status = 'rejected', reason = 'Two versions; you keep both', updated_at = ?1 WHERE kind = 'delete' AND target_location_id = ?2 AND target_rel = ?3 AND source_location_id = ?4")?;
+        for a in &out {
+            st.execute(params![db::now(), a.target_location_id, a.target_rel, a.source_location_id])?;
+        }
+    }
+    Ok(out.len())
+}
+
+/// The owner's order of drives and tie-break, for the page.
+pub fn keep_rule(conn: &Connection) -> Result<KeepRule> {
+    let k = Keep::load(conn)?;
+    Ok(KeepRule { order: k.order, newest: k.newest })
+}
+
+pub fn set_keep_rule(conn: &Connection, rule: &KeepRule) -> Result<()> {
+    keep::set_order(conn, &rule.order, rule.newest)
 }
 
 #[cfg(test)]

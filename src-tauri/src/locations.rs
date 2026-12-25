@@ -23,6 +23,14 @@ pub struct Marker {
 /// Windows opens every volume for a moment, and that can block the eject.
 static LAST: std::sync::Mutex<Vec<DiskInfo>> = std::sync::Mutex::new(Vec::new());
 
+/// The connected vault that `root` lies inside, or that lies inside `root`:
+/// two vaults over the same files would take each file for its own copy.
+pub fn overlapping<'a>(root: &Path, vaults: impl Iterator<Item = &'a Location>) -> Option<&'a Location> {
+    let whole = |p: &Path| std::fs::canonicalize(p).ok();
+    let new = whole(root)?;
+    vaults.filter(|l| l.kind == "vault" && l.online).find(|l| whole(Path::new(&l.root_path)).is_some_and(|r| new.starts_with(&r) || r.starts_with(&new)))
+}
+
 pub fn list_disks() -> Vec<DiskInfo> {
     if crate::eject::active() {
         if let Some(last) = LAST.lock().ok().filter(|l| !l.is_empty()) {
@@ -167,6 +175,7 @@ pub fn resolve(loc: &mut Location, disks: &[DiskInfo]) -> bool {
         }
     }
     loc.online = online;
+    loc.checked = online && crate::fresh::is_checked(loc);
     if online {
         if let Some(d) = disk_for(Path::new(&loc.root_path), disks) {
             loc.total_bytes = Some(d.total_bytes as i64);

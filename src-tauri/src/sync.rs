@@ -227,6 +227,7 @@ fn execute(
                     dst: dst_file,
                     size: w.size,
                     mtime: w.mtime,
+                    check: None,
                     known_hash: None,
                     on_existing: OnExisting::Trash { root: dst_root.clone(), stamp: stamp.clone() },
                 });

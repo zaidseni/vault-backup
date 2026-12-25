@@ -203,6 +203,8 @@ mod tests {
             db::replace_pending_actions(&c, actions).unwrap();
             let ids: Vec<i64> = db::list_actions(&c, Some("pending"), None, 100).unwrap().iter().map(|a| a.id).collect();
             db::set_actions_status(&c, &ids, "approved").unwrap();
+            // As if every drive had been scanned since it came.
+            self.locs.iter().for_each(crate::fresh::mark);
             crate::apply::apply(&self.db, &NoSink, self.loc(id), Arc::default(), Arc::default(), &EngineOptions::default());
             db::list_actions(&c, None, None, 100).unwrap()
         }

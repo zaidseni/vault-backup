@@ -146,35 +146,3 @@ export function formatEta(secs: number | null | undefined): string {
   const rest = m % 60;
   return `${h} h${rest ? ` ${rest} min` : ""} left`;
 }
-
-/** Whether a scan is past the listing and reading files, so its bar goes by bytes. */
-export function scanReads(phase: string): boolean {
-  return phase === "comparing" || phase === "checksumming" || phase === "verifying";
-}
-
-/** What a scan is doing right now, in a few words, from its progress report. */
-export function scanPhaseText(s: { phase: string; files: number; bytes: number; expected_files: number; hash_done: number; hash_total: number; hash_bytes_done: number; hash_bytes_total: number; rate: number; eta_secs: number | null }, compact = false): string {
-  switch (s.phase) {
-    case "checksumming":
-    case "verifying": {
-      const pct = s.hash_bytes_total > 0 ? Math.min(99, Math.floor((s.hash_bytes_done / s.hash_bytes_total) * 100)) : 0;
-      const eta = formatEta(s.eta_secs);
-      if (compact) return `${s.phase === "verifying" ? "verify" : "checksums"} ${pct}%${eta ? ` · ${eta}` : ""}`;
-      return `${s.phase === "verifying" ? "Verifying" : "Checksums"} ${pct}% · ${formatBytes(s.hash_bytes_done)} of ${formatBytes(s.hash_bytes_total)}${s.rate > 0 ? ` · ${formatBytes(s.rate)}/s` : ""}${eta ? ` · ${eta}` : ""}`;
-    }
-    case "comparing": {
-      const pct = s.hash_bytes_total > 0 ? Math.min(99, Math.floor((s.hash_bytes_done / s.hash_bytes_total) * 100)) : 0;
-      const eta = formatEta(s.eta_secs);
-      const count = compact ? "" : ` · ${formatCount(s.hash_done)} of ${formatCount(s.hash_total)} files`;
-      return `${compact ? "duplicates" : "Looking for duplicates"} ${pct}%${count}${eta ? ` · ${eta}` : ""}`;
-    }
-    case "waiting": return compact ? "waiting to checksum" : "Recorded · waiting its turn to checksum";
-    case "writing": return "Updating the record";
-    default: {
-      const known = s.expected_files > 0;
-      const pct = known ? Math.min(99, Math.floor((s.files / s.expected_files) * 100)) : 0;
-      if (compact) return known ? `${pct}% · ${formatCount(s.files)} files` : `${formatCount(s.files)} files`;
-      return `${known ? `${pct}% · ` : ""}${formatCount(s.files)} files · ${formatBytes(s.bytes)}`;
-    }
-  }
-}

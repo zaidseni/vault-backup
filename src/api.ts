@@ -575,6 +575,8 @@ export interface DirEntry {
   location_id: string | null;
   /** On a drive that is not connected: from the record. */
   away: boolean;
+  /** Files in a folder and below it by the last scan (`size` is theirs); null when not known. */
+  files: number | null;
 }
 
 export interface DirListing {
@@ -583,6 +585,15 @@ export interface DirListing {
   entries: DirEntry[];
   /** The drive's name when it is not connected. */
   away: string | null;
+  /** Free on the drive this folder is on. */
+  free: number | null;
+}
+
+/** How much a selection holds; `more`: at least this much. */
+export interface Measure {
+  files: number;
+  bytes: number;
+  more: boolean;
 }
 
 export interface PlannedReport {
@@ -1095,6 +1106,8 @@ export interface ScanProgress {
   hash_bytes_total: number;
   rate: number;
   eta_secs: number | null;
+  /** The letter of the drive other work has, while it waits; empty for the one place there is for full reads. */
+  drive: string;
 }
 
 export interface JobProgress {
@@ -1115,6 +1128,20 @@ export interface JobProgress {
   returned: number;
   done: boolean;
   status: string;
+  rate: number;
+  eta_secs: number | null;
+  /** Bytes to copy and to read back; 0 until the copies start. */
+  work_done: number;
+  work_total: number;
+  current_size: number;
+  current_done: number;
+  /** What it does, or why nothing moves; `drive` is the letter it is about. */
+  step: "" | "checking" | "comparing" | "busy" | "gone" | "quiet";
+  drive: string;
+  /** Copies started by hand: the folder they go to and what was chosen. */
+  to: string;
+  moving: boolean;
+  items: { name: string; is_dir: boolean }[];
 }
 
 export const api = {
@@ -1238,6 +1265,7 @@ export const api = {
   recommendation: () => invoke<Recommendation>("recommendation"),
   listTrash: (locationId: string) => invoke<TrashBatch[]>("list_trash", { locationId }),
   listDir: (path: string) => invoke<DirListing>("list_dir", { path }),
+  measure: (paths: string[]) => invoke<Measure>("measure", { paths }),
   makeDir: (parent: string, name: string) => invoke<string>("make_dir", { parent, name }),
   renamePath: (path: string, newName: string) => invoke<string>("rename_path", { path, newName }),
   deleteToTrash: (paths: string[]) => invoke<TrashReport>("delete_to_trash", { paths }),

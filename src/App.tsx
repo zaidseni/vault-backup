@@ -12,6 +12,7 @@ import Library from "./pages/Library";
 import Settings from "./pages/Settings";
 import History from "./pages/History";
 import { Safe } from "./components/ui";
+import { Strip } from "./components/Work";
 import { checkForUpdate, useUpdateState } from "./updates";
 
 /// The sidebar follows the three jobs (Home, Back up, Find), then the
@@ -43,6 +44,8 @@ export default function App() {
   const [applies, setApplies] = useState<Record<string, JobProgress>>({});
   const [fileOps, setFileOps] = useState<Record<string, JobProgress>>({});
   const [fileErrors, setFileErrors] = useState<Record<string, string[]>>({});
+  const errorsRef = useRef(fileErrors);
+  errorsRef.current = fileErrors;
   const dismissFileOp = useCallback((opId: string) => {
     setFileOps((m) => { const n = { ...m }; delete n[opId]; return n; });
     setFileErrors((m) => { const n = { ...m }; delete n[opId]; return n; });
@@ -379,8 +382,10 @@ export default function App() {
     void api.onFilesProgress((p) => {
       setFileOps((m) => ({ ...m, [p.job_id]: p }));
       if (p.done) {
-        const text = p.status === "done" ? `Copied ${p.copied} file${p.copied === 1 ? "" : "s"}` : p.status === "cancelled" ? "Copy stopped" : p.status === "done_with_errors" ? `Copied ${p.copied}, ${p.failed} failed` : "Copy failed";
+        const text = p.status === "done" ? `${p.moving ? "Moved" : "Copied"} ${p.copied} file${p.copied === 1 ? "" : "s"}` : p.status === "cancelled" ? "Copy stopped" : p.status === "done_with_errors" ? `Copied ${p.copied}, ${p.failed} failed` : "Copy failed";
         toast(text, p.status === "done" ? "success" : p.status === "cancelled" ? "info" : "error");
+        // One with something to read stays until it is dismissed.
+        if (p.status === "done" || p.status === "cancelled") window.setTimeout(() => { if (!errorsRef.current[p.job_id]) dismissFileOp(p.job_id); }, 6000);
       }
     }).then(keep);
     void api.onFilesErrors((e) => {
@@ -404,7 +409,7 @@ export default function App() {
       if ((PAGES as string[]).includes(p)) setPage(p as Page);
     }).then(keep);
     return () => { disposed = true; unlisteners.forEach((u) => u()); };
-  }, [refresh, toast, pushPrompt, clearEject, showFinishReport]);
+  }, [refresh, toast, pushPrompt, clearEject, showFinishReport, dismissFileOp]);
 
   const store: Store = { locations, ejects, clearEject, jobs, scans, runs, applies, fileOps, fileErrors, dismissFileOp, opStates, setPaused, finish, setFinish, finishNow, plan, focusVault, setFocusVault, focusDrive, setFocusDrive, focusPath, setFocusPath, focusRoutine, setFocusRoutine, health, checkHealth, loading, refresh, refreshPlan, toast, prompt: pushPrompt, go: setPage };
   const busy =
@@ -459,6 +464,7 @@ export default function App() {
         {page === "settings" && <Settings store={store} />}
         </Safe>
       </main>
+      <Safe><Strip store={store} hidden={page === "activity"} /></Safe>
       <Safe><Prompts prompts={prompts} dismiss={dismiss} store={store} /></Safe>
       <FinishCountdown store={store} />
       <div className="toasts">

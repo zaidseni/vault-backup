@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
 import { api, errorText, type FolderProtection, type Recommendation, type Routine, type Session } from "../api";
-import { dayLabel, formatBytes, formatCount, formatDate, timeAgo, scanPhaseText } from "../format";
+import { dayLabel, formatBytes, formatCount, formatDate, timeAgo } from "../format";
 import { askDisconnect, canEject, type Store } from "../store";
 import { Empty, HealthLight, PageHead, whereNow } from "../components/ui";
+import { scanWork, workLine } from "../components/Work";
 
 /** Days unplugged before a reminder: an SSD's unpowered retention is rated in months, a hard drive's in years. */
 function shelfLimit(media: string | null): number {
@@ -78,7 +79,7 @@ export default function Dashboard({ store }: { store: Store }) {
       word: copying.length > 0 ? "Backing up" : "Scanning",
       text: copying.length > 0
         ? `${copying.length === 1 ? "A copy is" : `${copying.length} copies are`} running${scanning.length ? `, and ${list(names)} ${scanning.length === 1 ? "is" : "are"} being scanned` : ""}. The computer stays awake until it is done.`
-        : scanning.map(([id, s]) => `${nameOf(id)}: ${scanPhaseText(s, scanning.length > 1)}`).join("  |  "),
+        : scanning.map(([id, s]) => `${nameOf(id)}: ${workLine(scanWork(store, id, s))}`).join("  |  "),
       action: { label: "Watch", go: () => store.go("activity") },
     };
   } else if (onlineTargets.length > 0) {

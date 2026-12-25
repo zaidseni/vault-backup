@@ -3,7 +3,8 @@ import { confirm } from "@tauri-apps/plugin-dialog";
 import { api, errorText, type DiskInfo, type DriveEventRow, type DriveHealth, type Location, type LocationKind, type Mismatch, type SmartReading, type TrashBatch, type Twin } from "../api";
 import { formatBytes, formatCount, formatDate, timeAgo } from "../format";
 import { askDisconnect, canEject, type Store } from "../store";
-import { DriveName, Empty, HealthLight, Help, KindBadge, LIGHT_LABEL, OnlineDot, PageHead, Progress, ROLE_LABEL, roleLabel, Safe, ScanBar, Sparkline, TWINS_WHY, whereNow } from "../components/ui";
+import { DriveName, Empty, HealthLight, Help, KindBadge, LIGHT_LABEL, OnlineDot, PageHead, Progress, ROLE_LABEL, roleLabel, Safe, Sparkline, TWINS_WHY, whereNow } from "../components/ui";
+import { scanWork, WorkBar } from "../components/Work";
 import DriveTools from "../components/DriveTools";
 import { sortBy, Th, useContextMenu, useSort, type MenuItem } from "../components/desk";
 import Files from "./Files";
@@ -326,7 +327,7 @@ function DriveRow({ l, store, open, toggle, menu }: { l: Location; store: Store;
           )}
         </td>
         <td className="small nowrap">
-          {running ? <ScanBar live={live} compact /> : <span className="muted">{timeAgo(l.last_scan)}</span>}
+          {running ? <WorkBar w={scanWork(store, l.id, live)} compact /> : <span className="muted">{timeAgo(l.last_scan)}</span>}
         </td>
       </tr>
     </>
@@ -517,7 +518,7 @@ function DrivePanel({ l, store }: { l: Location; store: Store }) {
                 {l.total_bytes ? (
                   <><dt>Space</dt><dd><div className="row" title={`${formatBytes(used)} used of ${formatBytes(l.total_bytes)}`}><Progress value={used} total={l.total_bytes} className="grow" /><span className="small muted nowrap">{formatBytes(l.free_bytes)} free of {formatBytes(l.total_bytes)}</span></div></dd></>
                 ) : null}
-                <dt>Last scan</dt><dd>{running ? <><ScanBar live={live} /><div className="small muted ellipsis">{live.current}</div></> : l.last_scan ? <>{timeAgo(l.last_scan)} · {formatCount(l.file_count)} files · {formatBytes(l.byte_count)}</> : <span className="warn">never scanned</span>}</dd>
+                <dt>Last scan</dt><dd>{running ? <WorkBar w={scanWork(store, l.id, live)} /> : l.last_scan ? <>{timeAgo(l.last_scan)} · {formatCount(l.file_count)} files · {formatBytes(l.byte_count)}</> : <span className="warn">never scanned</span>}</dd>
                 {l.kind === "vault" && (
                   <><dt>Verified</dt><dd>
                     {health?.last_verify
@@ -688,7 +689,7 @@ function DrivePanel({ l, store }: { l: Location; store: Store }) {
           </div>
         )}
       </section>
-      {copier && <Safe onClose={() => setCopier(false)}><Files store={store} sources={[l.root_path]} onClose={() => setCopier(false)} /></Safe>}
+      {copier && <Safe onClose={() => setCopier(false)}><Files store={store} sources={[]} start={l.root_path} onClose={() => setCopier(false)} /></Safe>}
     </div>
   );
 }

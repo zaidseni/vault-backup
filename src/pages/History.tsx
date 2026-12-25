@@ -1,21 +1,12 @@
 import { Fragment, useEffect, useMemo, useState } from "react";
 import { confirm } from "@tauri-apps/plugin-dialog";
-import { api, errorText, type Change, type JobProgress, type ScanProgress, type Session } from "../api";
-import { actionLabel, formatBytes, formatCount, formatDate, scanPhaseText, scanReads } from "../format";
-import { locationById, type Page, type Store } from "../store";
+import { api, errorText, type Change, type Session } from "../api";
+import { actionLabel, formatBytes, formatCount, formatDate } from "../format";
+import { type Page, type Store } from "../store";
 import { FinishButton } from "../components/Finish";
-import { Empty, Help, PageHead, Progress } from "../components/ui";
+import { Empty, Help, PageHead } from "../components/ui";
+import { WorkList } from "../components/Work";
 import { sortBy, Th, useContextMenu, useSort, type MenuItem } from "../components/desk";
-
-interface Row {
-  key: string;
-  title: string;
-  detail: string;
-  value: number;
-  total: number;
-  current: string;
-  pausable: boolean;
-}
 
 /** History: what runs now, every backup session, and the change log with undo. */
 export default function History({ store, page }: { store: Store; page: Page }) {
@@ -39,70 +30,10 @@ export default function History({ store, page }: { store: Store; page: Page }) {
 }
 
 function RunningNow({ store }: { store: Store }) {
-  const states = store.opStates;
-  const rows: Row[] = [];
-  for (const [id, s] of Object.entries(store.scans) as [string, ScanProgress][]) {
-    if (s.done) continue;
-    const loc = locationById(store, id);
-    const hashing = scanReads(s.phase);
-    rows.push({
-      key: id === "candidates" ? "hash-candidates" : `scan:${id}`,
-      title: id === "candidates" ? "Checksumming likely duplicates" : `Scanning ${loc?.name ?? id}`,
-      detail: hashing && s.phase !== "comparing" ? `${scanPhaseText(s)} · ${formatCount(s.hash_done)} of ${formatCount(s.hash_total)} files` : scanPhaseText(s),
-      value: hashing ? s.hash_bytes_done : s.files,
-      total: hashing ? s.hash_bytes_total : s.expected_files > 0 ? Math.max(s.expected_files, s.files + 1) : 0,
-      current: s.current,
-      pausable: false,
-    });
-  }
-  const jobRows = (map: Record<string, JobProgress>, prefix: string, label: (id: string) => string) => {
-    for (const [id, p] of Object.entries(map)) {
-      if (p.done) continue;
-      rows.push({ key: prefix ? `${prefix}:${id}` : id, title: label(id), detail: `${p.phase} · ${formatCount(p.files_done)} / ${formatCount(p.files_total)} files · ${formatBytes(p.bytes_done)} / ${formatBytes(p.bytes_total)}`, value: p.bytes_done, total: p.bytes_total, current: p.current, pausable: true });
-    }
-  };
-  jobRows(store.runs, "job", (id) => `Manual job: ${store.jobs.find((j) => j.id === id)?.name ?? id}`);
-  jobRows(store.applies, "apply", (id) => `Applying changes on ${locationById(store, id)?.name ?? id}`);
-  jobRows(store.fileOps, "", () => "Copying files");
-  for (const s of states) {
-    if (rows.some((r) => r.key === s.key)) continue;
-    const [kind, id] = s.key.split(":");
-    rows.push({ key: s.key, title: kind === "disconnect" ? `Ejecting ${locationById(store, id ?? "")?.name ?? id}` : s.key, detail: "running", value: 0, total: 0, current: "", pausable: false });
-  }
-  const pausedKeys = new Set(states.filter((s) => s.paused).map((s) => s.key));
-  const waitingKeys = new Set(states.filter((s) => s.waiting).map((s) => s.key));
-  const act = async (f: () => Promise<unknown>) => {
-    try {
-      await f();
-    } catch (e) {
-      store.toast(errorText(e), "error");
-    }
-  };
   return (
     <section>
       <div className="section-head row-between"><h2>Running now</h2><FinishButton store={store} /></div>
-      {rows.length === 0 ? (
-        <div className="small muted">Nothing is running.</div>
-      ) : (
-        <div className="ops-bar">
-          {rows.map((r) => (
-            <div key={r.key} className="op-row">
-              <div>
-                <div className="row-between small">
-                  <span className="accent">{r.title}{pausedKeys.has(r.key) ? " · paused" : ""}{waitingKeys.has(r.key) ? " · waiting for your answer" : ""}</span>
-                  <span className="muted">{r.detail}</span>
-                </div>
-                {r.total > 0 && <Progress value={r.value} total={r.total} />}
-                {r.current && <div className="small muted ellipsis">{r.current}</div>}
-              </div>
-              <div className="row">
-                {r.pausable && <button className="btn btn-sm" onClick={() => void store.setPaused(r.key, !pausedKeys.has(r.key))}>{pausedKeys.has(r.key) ? "Resume" : "Pause"}</button>}
-                <button className="btn btn-sm btn-danger" onClick={() => act(() => api.cancelOp(r.key))}>Stop</button>
-              </div>
-            </div>
-          ))}
-        </div>
-      )}
+      <WorkList store={store} />
     </section>
   );
 }

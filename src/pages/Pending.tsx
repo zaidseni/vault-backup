@@ -1,9 +1,10 @@
 import { useEffect, useState } from "react";
 import { api, errorText, type ActionStatus, type FolderVault, type Recommendation, type Routine, type Settings as SettingsData, type TargetPlan } from "../api";
 import { dayLabel, formatBytes, formatCount, timeAgo } from "../format";
-import { askDisconnect, locationById, PauseButton, type Store } from "../store";
+import { askDisconnect, locationById, type Store } from "../store";
 import Review from "../components/Review";
-import { Empty, Help, KindBadge, OnlineDot, PageHead, Progress, ScanBar } from "../components/ui";
+import { Empty, Help, KindBadge, OnlineDot, PageHead } from "../components/ui";
+import { allWork, scanWork, WorkBar } from "../components/Work";
 
 /// The Back up page is the loop as a sequence: Connect → Scan → Decide →
 /// Copy → Eject. The app lights the step from its own state (design v5 §5);
@@ -75,6 +76,7 @@ export default function Pending({ store }: { store: Store }) {
   const applying = targets.filter((t) => store.applies[t.location_id] && !store.applies[t.location_id].done);
   const ruleRuns = Object.entries(store.runs).filter(([, r]) => !r.done);
   const copying = applying.length + ruleRuns.length > 0;
+  const copies = allWork(store).filter((w) => !w.done && /^(apply|job):/.test(w.key));
   const decideTargets = online.filter((t) => t.pending > 0);
   const applyReady = targets.filter((t) => startable(t) && !applying.some((a) => a.location_id === t.location_id));
   // Approved, and nothing to do about it but connect a drive.
@@ -231,7 +233,7 @@ export default function Pending({ store }: { store: Store }) {
               {scanning.map(([id, s]) => (
                 <div key={id} className="scan-row">
                   <span className="row nowrap"><span className="name">{id === "candidates" ? "Likely duplicates" : locationById(store, id)?.name ?? id}</span></span>
-                  <ScanBar live={s} className="grow" />
+                  <WorkBar w={scanWork(store, id, s)} className="grow" />
                   <span className="row-end"><button className="btn btn-sm btn-danger" onClick={() => stop(s.op_id)}>Stop</button></span>
                 </div>
               ))}
@@ -296,35 +298,11 @@ export default function Pending({ store }: { store: Store }) {
 
           {section("copy", (
             <>
-              {applying.map((t) => {
-                const live = store.applies[t.location_id];
-                return (
-                  <div key={t.location_id} className="run-live">
-                    <div className="row-between small">
-                      <span className="accent">Applying on {t.name} · {formatCount(live.files_done)} / {formatCount(live.files_total)} files</span>
-                      <span className="row">
-                        <span className="muted">{formatBytes(live.bytes_done)} / {formatBytes(live.bytes_total)}</span>
-                        <PauseButton opId={`apply:${t.location_id}`} store={store} />
-                        <button className="btn btn-sm btn-danger" onClick={() => stop(`apply:${t.location_id}`)}>Stop</button>
-                      </span>
-                    </div>
-                    <Progress value={live.bytes_done} total={live.bytes_total} />
-                    <div className="small muted ellipsis">{live.current}</div>
-                  </div>
-                );
-              })}
-              {ruleRuns.map(([id, p]) => (
-                <div key={id} className="run-live">
-                  <div className="row-between small">
-                    <span className="accent">Manual job: {store.jobs.find((j) => j.id === id)?.name ?? id} · {formatCount(p.files_done)} / {formatCount(p.files_total)} files</span>
-                    <span className="row">
-                      <span className="muted">{formatBytes(p.bytes_done)} / {formatBytes(p.bytes_total)}</span>
-                      <PauseButton opId={`job:${id}`} store={store} />
-                      <button className="btn btn-sm btn-danger" onClick={() => stop(`job:${id}`)}>Stop</button>
-                    </span>
-                  </div>
-                  <Progress value={p.bytes_done} total={p.bytes_total} />
-                  <div className="small muted ellipsis">{p.current}</div>
+              {copies.map((w) => (
+                <div key={w.key} className="scan-row">
+                  <span className="name ellipsis" title={w.title}>{w.title}</span>
+                  <WorkBar w={w} className="grow" />
+                  <span className="row-end"><button className="btn btn-sm btn-danger" onClick={() => stop(w.key)}>Stop</button></span>
                 </div>
               ))}
               {applyReady.map((t) => {

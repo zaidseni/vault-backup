@@ -3,7 +3,8 @@ import { confirm } from "@tauri-apps/plugin-dialog";
 import { api, errorText, type CompareResult, type DiffStatus, type Job, type JobInput, type JobMode, type Run, CONFLICT_POLICIES, type ConflictPolicy } from "../api";
 import { diffLabel, formatBytes, formatCount, formatDate, formatMtime, statusLabel, timeAgo } from "../format";
 import { locationById, PauseButton, type Store } from "../store";
-import { Empty, Help, OnlineDot, Progress } from "../components/ui";
+import { Empty, Help, OnlineDot } from "../components/ui";
+import { copyWork, WorkBar } from "../components/Work";
 
 const EMPTY: JobInput = {
   name: "",
@@ -246,23 +247,7 @@ export default function Jobs({ store, embedded = false }: { store: Store; embedd
               </div>
 
               {running ? (
-                <div className="run-live">
-                  <div className="row-between small">
-                    <span className="accent">
-                      {live.phase === "scanning" && `Looking through the source… ${formatCount(live.files_total)} files, ${formatBytes(live.bytes_total)}`}
-                      {live.phase === "copying" && `Copying ${formatCount(live.files_done)} / ${formatCount(live.files_total)} files`}
-                      {live.phase === "mirroring" && `Moving ${formatCount(live.deleted)} removed files to trash…`}
-                    </span>
-                    <span className="muted">{formatBytes(live.bytes_done)} / {formatBytes(live.bytes_total)}</span>
-                  </div>
-                  <Progress value={live.bytes_done} total={live.bytes_total} />
-                  <div className="small muted ellipsis">{live.current}</div>
-                  <div className="small muted">
-                    {formatCount(live.copied)} copied · {formatCount(live.skipped)} unchanged
-                    {live.conflicts ? ` · ${live.conflicts} conflicts` : ""}
-                    {live.failed ? ` · ${live.failed} failed` : ""}
-                  </div>
-                </div>
+                <WorkBar w={copyWork(store, `job:${job.id}`, job.name, live)} className="grow" />
               ) : last ? (
                 <div className="small">
                   <span className={`status status-${last.status}`}>{statusLabel(last.status)}</span>

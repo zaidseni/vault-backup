@@ -1,8 +1,9 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 import { api, errorText, type DedupOptions, type DedupScope, type DupPair, type DupPick, type DupReport, type DriveRoom, type DupSample, type KeepRule, type Location, type VersionPair } from "../api";
-import { formatBytes, formatCount, formatMtime, scanPhaseText } from "../format";
+import { formatBytes, formatCount, formatMtime } from "../format";
 import { locationById, type Store } from "../store";
 import { Empty, Help } from "../components/ui";
+import { scanWork, workLine } from "../components/Work";
 import FindBar, { activeCount, NO_FILTERS, searchFilter, type Filters } from "../components/FindBar";
 import KeepSelect, { driveChoice, keptText, shortName, type Choice } from "../components/KeepOn";
 import { onControl, pickRows, sortBy, Th, useContextMenu, useSort } from "../components/desk";
@@ -264,7 +265,7 @@ export default function Duplicates({ store }: { store: Store }) {
             <span className="row small muted">
               {report && <span title={report.truncated ? `The ${formatCount(ROWS)} largest rows are listed` : "Keeping one copy of each"}>{plural(report.total_files, "extra copy", "extra copies")} · {formatBytes(report.total_wasted)}{report.truncated ? " · largest shown" : ""}</span>}
               {hashingLive ? (
-                <span className="accent">{scanPhaseText(hashing, true)} <button className="link-btn" onClick={() => void api.cancelOp("hash-candidates")}>Stop</button></span>
+                <span className="accent">{workLine(scanWork(store, "candidates", hashing))} <button className="link-btn" onClick={() => void api.cancelOp("hash-candidates")}>Stop</button></span>
               ) : report && report.likely_here > 0 ? (
                 <button className="link-btn" title={`${formatCount(report.likely)} files only look the same so far. Reads ${formatCount(report.likely_here)} of them in full (${formatBytes(report.likely_here_bytes)}). Stop and go on any time.`} onClick={() => api.startHashCandidates().catch((e) => store.toast(errorText(e), "error"))}>Confirm {formatCount(report.likely_here)} likely</button>
               ) : null}

@@ -125,6 +125,7 @@ src-tauri/src/
   eject.rs         Safe eject: the USB device behind a drive, and who blocks it
   triggers.rs       When routines act: backup days, a time, scans, low space
   rules.rs          The device report and unattended routine runs
+  twins.rs          Files whose names differ only in capitals: listed, never touched
   library.rs        Library browsing, space and duplicate folders
   engine.rs         Native copy engine with verify, pause and stop
   health.rs         Drive health (Windows reliability data, smartctl)

@@ -9,7 +9,7 @@ use crate::engine::{self, CopyTask, EngineOptions, Existing, OnExisting, Policy,
 use crate::locations::{self, TRASH_DIR};
 use crate::models::*;
 use crate::scan::{mtime_secs, Cancelled, Sink};
-use crate::{ops, schedule, AppState};
+use crate::{ops, schedule, twins, AppState};
 use anyhow::{anyhow, bail, Result};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -172,7 +172,12 @@ pub fn rename(path: &str, new_name: &str) -> Result<String> {
     }
     let p = checked(path)?;
     let target = p.with_file_name(new_name);
-    if target.exists() && !same_file_case_change(&p, &target) {
+    if twins::opens_another(&p) {
+        bail!(engine::OPENS_ANOTHER);
+    }
+    // A change of capitals finds the file itself at the new name, unless
+    // another file already has exactly those capitals.
+    if target.exists() && (!same_file_case_change(&p, &target) || (p != target && twins::listed(&target))) {
         bail!("Something called '{new_name}' is already there");
     }
     fs::rename(&p, &target)?;
@@ -318,6 +323,11 @@ fn run_transfer(app: &AppHandle, key: &str, t: &Transfer, opts: &EngineOptions, 
         }
         let sp = PathBuf::from(s);
         let name = sp.file_name().ok_or_else(|| anyhow!("{} has no name", sp.display()))?;
+        if twins::opens_another(&sp) {
+            prog.failed += 1;
+            errors.push(format!("{}: {}", sp.display(), engine::OPENS_ANOTHER));
+            continue;
+        }
         if sp.is_dir() {
             // Same drive and moving: one rename does it all.
             if t.is_move && same_file_case_change(&drive_root(&sp), &dest_root) && !dest.join(name).exists() {
@@ -408,7 +418,7 @@ fn run_transfer(app: &AppHandle, key: &str, t: &Transfer, opts: &EngineOptions, 
             continue;
         }
         // Same drive and moving a single file: rename when the way is clear.
-        if t.is_move && same_file_case_change(&drive_root(&it.src), &dest_root) && !it.dst.exists() {
+        if t.is_move && same_file_case_change(&drive_root(&it.src), &dest_root) && !it.dst.exists() && !twins::opens_another(&it.src) {
             if let Some(parent) = it.dst.parent() {
                 let _ = fs::create_dir_all(parent);
             }

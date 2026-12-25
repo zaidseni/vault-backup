@@ -34,9 +34,10 @@ fn below(rel: &str, depth: usize) -> String {
     rel.split('/').filter(|p| !p.is_empty()).skip(depth).collect::<Vec<_>>().join("/")
 }
 
-/// How many files each folder of a drive holds, everything below included.
+/// How many files each folder of a drive holds, everything below included
+/// (twins too: a folder that keeps them does not go completely).
 fn folder_totals(c: &Connection, location_id: &str) -> Result<HashMap<String, i64>> {
-    let mut st = c.prepare("SELECT rel_path FROM files WHERE location_id = ?1")?;
+    let mut st = c.prepare("SELECT rel_path FROM files WHERE location_id = ?1 UNION ALL SELECT rel_path FROM twins WHERE location_id = ?1")?;
     let mut out: HashMap<String, i64> = HashMap::new();
     for row in st.query_map(params![location_id], |r| r.get::<_, String>(0))? {
         let rel = row?.replace('\\', "/").to_lowercase();

@@ -183,6 +183,13 @@ pub fn rebuild_with(db: &Db, locs: Vec<Location>) -> Result<usize> {
     }
     routine_cloud(&conn, &ctx, &mut out)?;
     routine_erases(&conn, &ctx, &mut out)?;
+    // Twins have no record, so a file elsewhere can look missing beside them:
+    // nothing is planned to or from their names (see twins.rs).
+    let twins = db::twin_keys(&conn)?;
+    if !twins.is_empty() {
+        let is_twin = |loc: &str, rel: &str| twins.contains(&(loc.to_string(), crate::twins::key(rel)));
+        out.retain(|a| !is_twin(&a.target_location_id, &a.target_rel) && !is_twin(&a.source_location_id, &a.source_rel));
+    }
     // Deduplicate on the same key the table enforces.
     let mut seen = HashSet::new();
     out.retain(|a| seen.insert((a.kind.clone(), a.target_location_id.clone(), a.target_rel.clone(), a.source_location_id.clone())));

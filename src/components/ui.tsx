@@ -115,6 +115,9 @@ export function PageHead({ title, help, children }: { title: ReactNode; help?: R
   );
 }
 
+/** Hover text wherever files with the same name in other capitals are counted. */
+export const TWINS_WHY = "Windows and the app treat such names as one file, so these are not tracked, copied, replaced or erased. Rename one of each pair, then scan.";
+
 export const LIGHT_LABEL: Record<string, string> = {
   green: "Healthy (SMART read)",
   basic: "No problem known (Windows' flag only)",

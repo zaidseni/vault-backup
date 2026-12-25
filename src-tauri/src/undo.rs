@@ -103,6 +103,9 @@ pub fn undo_one(conn: &rusqlite::Connection, loc: &Location, ch: &mut Change, un
         }
         "replace" => {
             let old = trashed_path(root, ch).ok_or_else(|| anyhow!("no trash copy recorded"))?;
+            if crate::twins::has_twin(&live) {
+                bail!("another file has this name in other capitals; rename it first");
+            }
             move_to_trash(root, &ch.rel_path, undo_stamp)?;
             if let Some(p) = live.parent() {
                 fs::create_dir_all(p)?;

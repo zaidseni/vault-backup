@@ -158,6 +158,7 @@ fn execute(
     }
     let mut tasks: Vec<CopyTask<Planned>> = Vec::new();
     let total = list.len();
+    let mut twins = crate::twins::Guard::load(&conn)?;
     for (i, w) in list.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             break;
@@ -168,6 +169,15 @@ fn execute(
         let dst_path = dst_root.join(&w.rel);
         let src_rel = join_rel(&job.source_subpath, &w.rel);
         let dst_rel = join_rel(&job.dest_subpath, &w.rel);
+        if let Some(why) = twins.refuse(src, &src_rel).or_else(|| twins.refuse(dst, &dst_rel)) {
+            prog.failed += 1;
+            prog.files_done += 1;
+            prog.bytes_done += w.size;
+            if errors.len() < 2000 {
+                errors.push(why);
+            }
+            continue;
+        }
         let dst_md = fs::metadata(&dst_path).ok();
         let existing = engine::compare(w.size, w.mtime, dst_md.as_ref().map(|m| (m.len() as i64, mtime_secs(m))));
         let mut res = engine::resolve(policy, existing);
@@ -335,6 +345,13 @@ fn execute(
                 break;
             }
             prog.current = w.rel.clone();
+            if let Some(why) = twins.refuse(dst, &join_rel(&job.dest_subpath, &w.rel)) {
+                prog.failed += 1;
+                if errors.len() < 2000 {
+                    errors.push(why);
+                }
+                continue;
+            }
             match move_to_trash(&dst_root, &w.rel, &stamp) {
                 Ok(()) => {
                     prog.deleted += 1;

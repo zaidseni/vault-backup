@@ -9,6 +9,7 @@
 
 use crate::locations::TRASH_DIR;
 use crate::scan::Cancelled;
+use crate::twins;
 use anyhow::{anyhow, bail, Result};
 use std::collections::VecDeque;
 use std::fs;
@@ -168,11 +169,18 @@ pub struct Copied {
     pub replaced: bool,
 }
 
+/// Why a file is left alone when its name leads to its twin.
+pub const OPENS_ANOTHER: &str = "Windows opens another file under this name, one that differs only in capitals; rename that one first";
+
 /// Move a file under `root` into the dated trash folder on the same drive,
 /// keeping its relative path so it can be found again. Nothing already in
 /// the trash is ever overwritten: a second version of the same path in the
-/// same batch gets a "(2)" name.
+/// same batch gets a "(2)" name. Refused when Windows would move another
+/// file than the one named (see `twins.rs`).
 pub fn move_to_trash(root: &Path, rel: &str, stamp: &str) -> std::io::Result<()> {
+    if twins::opens_another(&root.join(rel)) {
+        return Err(std::io::Error::other(OPENS_ANOTHER));
+    }
     let mut target = root.join(TRASH_DIR).join(stamp).join(rel);
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
@@ -279,6 +287,13 @@ pub fn copy_file(
     // A folder in the way is never swept aside: that is the user's call.
     if dst.is_dir() {
         bail!("a folder with this name is in the way at {}", dst.display());
+    }
+    if twins::opens_another(src) {
+        bail!(OPENS_ANOTHER);
+    }
+    // With the old file gone, the new one could land on its twin.
+    if dst.exists() && twins::has_twin(dst) {
+        bail!("another file at the destination has this name in other capitals; neither is replaced");
     }
     let src_md = fs::metadata(src)?;
     let size = src_md.len();

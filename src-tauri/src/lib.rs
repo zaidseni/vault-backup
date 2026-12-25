@@ -24,6 +24,7 @@ mod sync;
 mod trash;
 mod tray;
 mod triggers;
+mod twins;
 mod undo;
 mod watch;
 mod worker;
@@ -170,6 +171,7 @@ pub fn run() {
             commands::undo_session,
             commands::changes_in_trash,
             commands::list_mismatches,
+            commands::list_twins,
             commands::start_self_test,
             commands::readopt_location,
             commands::protection,

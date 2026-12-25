@@ -189,6 +189,7 @@ Prompts (modal, one at a time): new drive role, scan now, vault changes waiting,
 | Catalog damaged or lost | Integrity check at startup; damaged file moved aside; drives re-adopted from markers; everything rescannable. |
 | Drive letters change | Markers identify drives, not letters. |
 | Long paths, reserved names, case differences | Long-path aware APIs; case-insensitive comparison on Windows; names that cannot exist on the destination are reported, not silently renamed. |
+| Two files in one folder whose names differ only in capitals | Paths compare without case, so one record cannot stand for both. A scan lists them apart; nothing is copied, replaced or erased under either name until one is renamed (`twins.rs`). |
 | App not running on Sunday | Starts with Windows, lives in the tray; a missed Sunday is shown at next start. |
 | Unsigned installer | Windows SmartScreen will warn on first run. Code signing is a later decision (costs money). |
 

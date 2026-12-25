@@ -232,6 +232,17 @@ pub struct Location {
     pub byte_count: i64,
     #[serde(default)]
     pub last_scan: Option<String>,
+    /// Files left out because their names differ only in capitals.
+    #[serde(default)]
+    pub twins: i64,
+}
+
+/// A file with a namesake in other capitals (`twins.rs`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Twin {
+    pub rel_path: String,
+    pub size: i64,
+    pub mtime: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

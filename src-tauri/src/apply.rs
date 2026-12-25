@@ -204,12 +204,16 @@ fn apply_inner(
     // Pass 1: erasures and releases now; copies are checked and queued.
     let mut tasks: Vec<CopyTask<Tagged>> = Vec::new();
     let mut planner_batch_marked = false;
+    let mut twins = crate::twins::Guard::load(&conn)?;
     for a in actions {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
         prog.current = a.target_rel.clone();
+        // Neither end may be one of two files that differ only in capitals.
+        let twin = twins.refuse(vault, &a.target_rel).or_else(|| locs.iter().find(|l| l.id == a.source_location_id).and_then(|l| twins.refuse(l, &a.source_rel)));
         let outcome: Result<Option<&'static str>> = match a.kind.as_str() {
+            _ if twin.is_some() => Err(anyhow!("{}", twin.unwrap_or_default())),
             "delete" | "release" => (|| {
                 // A scheduled erase waits for its day.
                 if let Some(due) = a.due_at.as_deref() {

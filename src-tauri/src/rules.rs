@@ -99,7 +99,8 @@ pub fn approve_device_actions(conn: &Connection, device_id: &str, target_id: &st
 /// What a freshly scanned device needs: per folder, what waits and under
 /// which routine; per target, the copies the planner has lined up.
 pub fn device_report(conn: &Connection, locs: &[Location], device_id: &str) -> Result<DeviceReport> {
-    let device = locs.iter().find(|l| l.id == device_id).cloned().ok_or_else(|| anyhow!("Device not found"))?;
+    let mut device = locs.iter().find(|l| l.id == device_id).cloned().ok_or_else(|| anyhow!("Device not found"))?;
+    device.twins = db::count_twins(conn, device_id)?;
     let covering = routines::list_raw(conn)?;
     let mut folders = Vec::new();
     let mut waiting_files = 0;

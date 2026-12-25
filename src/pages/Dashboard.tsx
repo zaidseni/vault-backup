@@ -39,7 +39,7 @@ export default function Dashboard({ store }: { store: Store }) {
   const [rec, setRec] = useState<Recommendation | null>(null);
   const [last, setLast] = useState<Session | null | undefined>(undefined);
   const [suggested, setSuggested] = useState<Routine[]>([]);
-  const key = `${store.plan?.done ?? 0}/${store.plan?.pending ?? 0}/${store.plan?.approved ?? 0}/${locations.map((l) => `${l.id}:${l.online ? 1 : 0}:${l.file_count}`).join(",")}`;
+  const key = `${store.plan?.done ?? 0}/${store.plan?.pending ?? 0}/${store.plan?.approved ?? 0}/${locations.map((l) => `${l.id}:${l.online ? 1 : 0}:${l.file_count}:${l.twins}`).join(",")}`;
   useEffect(() => {
     api.protection().then(setProt).catch((e) => { store.toast(errorText(e), "error"); setProt([]); });
     api.recommendation().then(setRec).catch(() => setRec(null));
@@ -123,6 +123,9 @@ export default function Dashboard({ store }: { store: Store }) {
     const age = l.last_seen ? (now - new Date(l.last_seen).getTime()) / 86_400_000 : 0;
     if (!l.online && l.kind !== "device" && age > shelfLimit(l.disk_media)) {
       notes.push({ key: `s-${l.id}`, text: `${l.name} has not been connected for ${Math.round(age)} days. ${shelfLimit(l.disk_media) === 60 ? "An unpowered SSD keeps its data for months, not years: plug it in and let it verify." : "Plug it in now and then and let it verify, so its data is read and checked."}` });
+    }
+    if (l.twins > 0) {
+      notes.push({ key: `t-${l.id}`, text: `${l.name}: ${formatCount(l.twins)} file names differ only in capitals; those files are left alone.`, go: () => { store.setFocusDrive(l.id); store.go("locations"); } });
     }
     if (l.online && l.kind === "vault" && store.health[l.id]?.verify_due && !(store.scans[l.id] && !store.scans[l.id].done)) {
       notes.push({ key: `v-${l.id}`, text: `${l.name} is due for a full verification: every file read back against its checksum.`, go: () => { store.setFocusDrive(l.id); store.go("locations"); } });

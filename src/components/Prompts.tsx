@@ -1,3 +1,4 @@
+import { TWINS_WHY } from "./ui";
 import { useState } from "react";
 import { confirm } from "@tauri-apps/plugin-dialog";
 import { api, errorText, type ConflictAnswer, type ConflictQuestion, type DeniedFiles, type DeviceReport, type DiskInfo, type EjectBlocker, type Location, type LocationKind, type Recommendation } from "../api";
@@ -313,8 +314,9 @@ function DeviceReportPrompt({ p, dismiss, store }: { p: Extract<Prompt, { kind: 
       <p className="muted">
         {r.waiting_files > 0
           ? <>{formatCount(r.waiting_files)} file{r.waiting_files === 1 ? "" : "s"} ({formatBytes(r.waiting_bytes)}) on it {r.waiting_files === 1 ? "is" : "are"} not on a vault yet.</>
-          : <>Everything on it is already on a vault.</>}
+          : <>Everything {r.location.twins > 0 ? "else " : ""}on it is already on a vault.</>}
       </p>
+      {r.location.twins > 0 && <p className="warn" title={TWINS_WHY}>{formatCount(r.location.twins)} file names differ only in capitals; those files are not backed up.</p>}
       {(vaults.length > 0 || toStaging || newFolders.length > 0) && (
         <ul className="plain report-lines">
           {vaults.map((t) => (

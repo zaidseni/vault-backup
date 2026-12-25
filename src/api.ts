@@ -180,6 +180,15 @@ export interface Location {
   file_count: number;
   byte_count: number;
   last_scan: string | null;
+  /** Files left out because their names differ only in capitals. */
+  twins: number;
+}
+
+/** A file with a namesake in other capitals: not tracked, copied, replaced or erased. */
+export interface Twin {
+  rel_path: string;
+  size: number;
+  mtime: number;
 }
 
 export interface Run {
@@ -954,6 +963,7 @@ export const api = {
   changesInTrash: (locationId: string, stamp?: string) => invoke<number>("changes_in_trash", { locationId, stamp: stamp ?? null }),
   smartHistory: (locationId: string, limit = 120) => invoke<SmartReading[]>("smart_history", { locationId, limit }),
   listMismatches: (locationId: string) => invoke<Mismatch[]>("list_mismatches", { locationId }),
+  listTwins: (locationId: string) => invoke<Twin[]>("list_twins", { locationId }),
   startSelfTest: (locationId: string, long: boolean, deviceType?: string) =>
     invoke<string>("start_self_test", { locationId, long, deviceType: deviceType ?? null }),
   cancelOp: (opId: string) => invoke<void>("cancel_op", { opId }),

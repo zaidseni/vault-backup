@@ -79,6 +79,15 @@ CREATE TABLE IF NOT EXISTS mismatches (
     actual TEXT NOT NULL,
     UNIQUE(location_id, rel_path)
 );
+-- Files whose names differ only in capitals (twins.rs). `files` compares paths
+-- without case and has no record for them; here the capitals count.
+CREATE TABLE IF NOT EXISTS twins (
+    location_id TEXT NOT NULL,
+    rel_path TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    mtime INTEGER NOT NULL,
+    PRIMARY KEY(location_id, rel_path)
+);
 CREATE TABLE IF NOT EXISTS files (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     location_id TEXT NOT NULL,
@@ -612,6 +621,7 @@ pub fn last_sessions(c: &Connection) -> Result<std::collections::HashMap<String,
 /// Drop a location's file records and scan history (the location stays).
 pub fn reset_records(c: &Connection, id: &str) -> Result<()> {
     c.execute("DELETE FROM files WHERE location_id=?1", params![id])?;
+    c.execute("DELETE FROM twins WHERE location_id=?1", params![id])?;
     c.execute("DELETE FROM scans WHERE location_id=?1", params![id])?;
     c.execute("DELETE FROM smart_readings WHERE location_id=?1", params![id])?;
     c.execute("DELETE FROM mismatches WHERE location_id=?1", params![id])?;
@@ -625,6 +635,7 @@ pub fn reset_records(c: &Connection, id: &str) -> Result<()> {
 
 pub fn delete_location(c: &Connection, id: &str) -> Result<()> {
     c.execute("DELETE FROM files WHERE location_id=?1", params![id])?;
+    c.execute("DELETE FROM twins WHERE location_id=?1", params![id])?;
     c.execute("DELETE FROM scans WHERE location_id=?1", params![id])?;
     c.execute("DELETE FROM smart_readings WHERE location_id=?1", params![id])?;
     c.execute("DELETE FROM mismatches WHERE location_id=?1", params![id])?;
@@ -637,10 +648,10 @@ pub fn delete_location(c: &Connection, id: &str) -> Result<()> {
     Ok(())
 }
 
-/// (file count, total bytes, time of the last completed scan)
+/// (file count with twins, total bytes, time of the last completed scan)
 pub fn location_stats(c: &Connection, id: &str) -> Result<(i64, i64, Option<String>)> {
     let (count, bytes): (i64, i64) = c.query_row(
-        "SELECT COUNT(*), COALESCE(SUM(size), 0) FROM files WHERE location_id=?1",
+        "SELECT COUNT(*), COALESCE(SUM(size), 0) FROM (SELECT size FROM files WHERE location_id=?1 UNION ALL SELECT size FROM twins WHERE location_id=?1)",
         params![id],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
@@ -657,6 +668,8 @@ pub fn location_stats(c: &Connection, id: &str) -> Result<(i64, i64, Option<Stri
 
 // -------------------------------------------------------------------- files
 
+/// Record a file as it is now. Twins are left out: the row would stand for
+/// two files.
 pub fn upsert_file(
     c: &Connection,
     location_id: &str,
@@ -668,7 +681,8 @@ pub fn upsert_file(
 ) -> Result<()> {
     c.execute(
         "INSERT INTO files(location_id, rel_path, size, mtime, hash, last_seen)
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6
+         WHERE NOT EXISTS (SELECT 1 FROM twins t WHERE t.location_id = ?1 AND t.rel_path = ?2 COLLATE NOCASE)
          ON CONFLICT(location_id, rel_path) DO UPDATE SET
             hash = CASE
                 WHEN excluded.hash IS NOT NULL THEN excluded.hash
@@ -759,6 +773,39 @@ pub fn delete_file(c: &Connection, location_id: &str, rel_path: &str) -> Result<
     Ok(())
 }
 
+/// What a walk found of files whose names differ only in capitals. They
+/// leave `files`, where the pair had one row. A complete walk replaces the
+/// list, any other only adds to it.
+pub fn record_twins(c: &Connection, location_id: &str, found: &[Twin], complete: bool) -> Result<()> {
+    let tx = c.unchecked_transaction()?;
+    if complete {
+        tx.execute("DELETE FROM twins WHERE location_id=?1", params![location_id])?;
+    }
+    for t in found {
+        tx.execute("INSERT OR REPLACE INTO twins(location_id, rel_path, size, mtime) VALUES(?1, ?2, ?3, ?4)", params![location_id, t.rel_path, t.size, t.mtime])?;
+        delete_file(&tx, location_id, &t.rel_path)?;
+        clear_mismatch(&tx, location_id, &t.rel_path)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn list_twins(c: &Connection, location_id: &str) -> Result<Vec<Twin>> {
+    let mut st = c.prepare("SELECT rel_path, size, mtime FROM twins WHERE location_id=?1 ORDER BY rel_path COLLATE NOCASE, rel_path")?;
+    let rows = st.query_map(params![location_id], |r| Ok(Twin { rel_path: r.get(0)?, size: r.get(1)?, mtime: r.get(2)? }))?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+pub fn count_twins(c: &Connection, location_id: &str) -> Result<i64> {
+    Ok(c.query_row("SELECT COUNT(*) FROM twins WHERE location_id=?1", params![location_id], |r| r.get(0))?)
+}
+
+/// (location, `twins::key` of the path) of every twin on record.
+pub fn twin_keys(c: &Connection) -> Result<std::collections::HashSet<(String, String)>> {
+    let mut st = c.prepare("SELECT location_id, rel_path FROM twins")?;
+    let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, crate::twins::key(&r.get::<_, String>(1)?))))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
 
 pub fn insert_scan(c: &Connection, location_id: &str, started: &str, deep: bool) -> Result<i64> {
     c.execute(
@@ -1539,6 +1586,34 @@ mod tests {
         upsert_file(&c, "v", "PICTURES/IMG_1.JPG", 3, 3, None, "s").unwrap();
         let n: i64 = c.query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 1, "an upsert in another case updates the same row");
+        drop(c);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The twins table is new; an existing catalog gets it and keeps the rest.
+    #[test]
+    fn a_catalog_from_before_twins_keeps_everything() {
+        let (db, c, dir) = fresh();
+        for l in ["v", "w"] {
+            insert_location(&c, &loc(l)).unwrap();
+        }
+        upsert_file(&c, "v", "Pictures/a.jpg", 5, 1, Some("abc"), "s").unwrap();
+        upsert_file(&c, "w", "Pictures/A.jpg", 5, 1, None, "s").unwrap();
+        let change = NewAction { kind: "delete".into(), target_location_id: "v".into(), target_rel: "Pictures/a.jpg".into(), source_location_id: "w".into(), source_rel: "Pictures/A.jpg".into(), size: 5, reason: "Identical copy also on W".into(), ..Default::default() };
+        replace_pending_actions(&c, &[change]).unwrap();
+        c.execute_batch("DROP TABLE twins").unwrap();
+        let dump = |c: &Connection| -> Vec<String> {
+            ["SELECT id || rel_path || size || mtime || COALESCE(hash, '-') || last_seen FROM files", "SELECT id || kind || target_rel || source_rel || status || seen_stamp FROM actions"]
+                .iter()
+                .flat_map(|q| c.prepare(q).unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect::<Vec<String>>())
+                .collect()
+        };
+        let before = dump(&c);
+        assert_eq!(before.len(), 3);
+        drop((c, db));
+        let c = Db::open(&dir).unwrap().conn().unwrap();
+        assert_eq!(dump(&c), before);
+        assert_eq!(count_twins(&c, "v").unwrap(), 0);
         drop(c);
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { confirm } from "@tauri-apps/plugin-dialog";
-import { api, errorText, type DiskInfo, type DriveEventRow, type DriveHealth, type Location, type LocationKind, type Mismatch, type SmartReading, type TrashBatch } from "../api";
+import { api, errorText, type DiskInfo, type DriveEventRow, type DriveHealth, type Location, type LocationKind, type Mismatch, type SmartReading, type TrashBatch, type Twin } from "../api";
 import { formatBytes, formatCount, formatDate, timeAgo } from "../format";
 import { askDisconnect, canEject, type Store } from "../store";
-import { DriveName, Empty, HealthLight, Help, KindBadge, LIGHT_LABEL, OnlineDot, PageHead, Progress, ROLE_LABEL, roleLabel, ScanBar, Sparkline, whereNow } from "../components/ui";
+import { DriveName, Empty, HealthLight, Help, KindBadge, LIGHT_LABEL, OnlineDot, PageHead, Progress, ROLE_LABEL, roleLabel, ScanBar, Sparkline, TWINS_WHY, whereNow } from "../components/ui";
 import DriveTools from "../components/DriveTools";
 import { sortBy, Th, useContextMenu, useSort, type MenuItem } from "../components/desk";
 import Files from "./Files";
@@ -342,6 +342,7 @@ function DrivePanel({ l, store }: { l: Location; store: Store }) {
   const [reading, setReading] = useState(false);
   const [trend, setTrend] = useState<SmartReading[] | null>(null);
   const [mismatches, setMismatches] = useState<Mismatch[] | null>(null);
+  const [twins, setTwins] = useState<Twin[]>([]);
   const [testing, setTesting] = useState(false);
   const [testNote, setTestNote] = useState<string | null>(null);
   const live = store.scans[l.id];
@@ -464,6 +465,11 @@ function DrivePanel({ l, store }: { l: Location; store: Store }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [l.id, health?.checked_at, health?.mismatches]);
 
+  useEffect(() => {
+    if (l.twins > 0) api.listTwins(l.id).then(setTwins).catch(() => setTwins([]));
+    else setTwins([]);
+  }, [l.id, l.twins, l.last_scan]);
+
   const mount = mountOf(l);
   const smart = health?.smart;
   const lightKind = !l.online ? "grey" : health?.light ?? "basic";
@@ -562,6 +568,15 @@ function DrivePanel({ l, store }: { l: Location; store: Store }) {
               <ul className="role-history small" style={{ marginTop: 6 }}>
                 {mismatches.slice(0, 20).map((m) => <li key={m.rel_path} className="mono" title={`found ${formatDate(m.found_at)}`}>{m.rel_path}</li>)}
                 {mismatches.length > 20 && <li>and {formatCount(mismatches.length - 20)} more</li>}
+              </ul>
+            </div>
+          )}
+          {twins.length > 0 && (
+            <div className="callout warn">
+              <b title={TWINS_WHY}>{formatCount(twins.length)} file names differ only in capitals.</b> Left alone until one of each is renamed.
+              <ul className="role-history small" style={{ marginTop: 6 }}>
+                {twins.slice(0, 20).map((t) => <li key={t.rel_path} className="mono" title={formatBytes(t.size)}>{t.rel_path}</li>)}
+                {twins.length > 20 && <li>and {formatCount(twins.length - 20)} more</li>}
               </ul>
             </div>
           )}

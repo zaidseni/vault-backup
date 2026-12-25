@@ -5,7 +5,7 @@ use crate::locations::{MARKER, TRASH_DIR};
 use crate::models::*;
 use anyhow::Result;
 use globset::{Glob, GlobSet, GlobSetBuilder};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, Metadata};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -737,7 +737,10 @@ fn scan_inner(
     //    and only the rows that changed, instead of a query and a write per
     //    file (and, for deep scans, a disk flush per hashed file).
     let index = db::files_index(&conn, &loc.id)?;
-    let mut seen: HashSet<String> = HashSet::with_capacity(index.len());
+    // By key, with the name, size and date found: a second file under the
+    // same key is a twin of the first.
+    let mut seen: HashMap<String, Twin> = HashMap::with_capacity(index.len());
+    let mut twins: Vec<Twin> = Vec::new();
     let mut changed: Vec<Walked> = Vec::new(); // new, or a different size/date
     let mut unhashed: Vec<Walked> = Vec::new(); // unchanged, deep scan, no checksum yet
     let mut to_verify: Vec<(Walked, String)> = Vec::new(); // unchanged and hashed: read back on a verify
@@ -747,6 +750,7 @@ fn scan_inner(
         prog.files += 1;
         prog.bytes += w.size;
         let key = w.rel.to_lowercase();
+        let found = Twin { rel_path: w.rel.clone(), size: w.size, mtime: w.mtime };
         match index.get(&key) {
             Some(f) if f.size == w.size && f.mtime == w.mtime => {
                 if deep && !f.hashed {
@@ -759,7 +763,7 @@ fn scan_inner(
             }
             _ => changed.push(w),
         }
-        seen.insert(key);
+        twins.extend(seen.insert(key, found.clone()).map(|first| [first, found]).into_iter().flatten());
         if last_emit.elapsed() > EMIT_EVERY {
             prog.phase = "looking".to_string();
             prog.current = format!("Looking: {} files", prog.files);
@@ -769,8 +773,17 @@ fn scan_inner(
         Ok(true)
     });
 
+    // Twins get no record, and nothing is read of them (see twins.rs).
+    if !twins.is_empty() {
+        let keys: HashSet<String> = twins.iter().map(|t| t.rel_path.to_lowercase()).collect();
+        let single = |w: &Walked| !keys.contains(&w.rel.to_lowercase());
+        changed.retain(single);
+        unhashed.retain(single);
+        to_verify.retain(|(w, _)| single(w));
+    }
     // New and changed files go into the record; their old checksums go.
-    let write = |changed: &[Walked]| -> Result<()> {
+    let write = |changed: &[Walked], complete: bool| -> Result<()> {
+        db::record_twins(&conn, &loc.id, &twins, complete)?;
         conn.execute_batch("BEGIN")?;
         for (i, w) in changed.iter().enumerate() {
             db::upsert_file(&conn, &loc.id, &w.rel, w.size, w.mtime, None, &seen_stamp)?;
@@ -788,7 +801,7 @@ fn scan_inner(
         Ok(skipped) => skipped,
         Err(e) => {
             // Keep what was learned so far, but do not prune.
-            let _ = write(&changed);
+            let _ = write(&changed, false);
             let status = if e.is::<Cancelled>() { "cancelled" } else { "failed" };
             let _ = db::finish_scan(&conn, scan_id, status, prog.files, prog.bytes, Some(&e.to_string()));
             return Err(e);
@@ -806,7 +819,7 @@ fn scan_inner(
     // its files. Never throw the old record away on that basis.
     let suspicious = (prog.files == 0 && previous_count > 0) || (previous_count >= 100 && prog.files < previous_count / 2);
     if suspicious {
-        write(&changed)?;
+        write(&changed, false)?;
         let msg = format!("{}: found {} files but the record had {}. The old record was kept; check the drive and scan again.", loc.name, prog.files, previous_count);
         db::finish_scan(&conn, scan_id, "incomplete", prog.files, prog.bytes, Some(&msg))?;
         anyhow::bail!(msg);
@@ -819,12 +832,12 @@ fn scan_inner(
     prog.phase = "writing".to_string();
     prog.current = "Updating the record…".to_string();
     app.scan(prog);
-    write(&changed)?;
+    write(&changed, skipped == 0)?;
     if skipped == 0 {
         conn.execute_batch("BEGIN")?;
         let mut gone = 0usize;
         for (key, f) in &index {
-            if !seen.contains(key) {
+            if !seen.contains_key(key) {
                 db::delete_file(&conn, &loc.id, &f.rel)?;
                 gone += 1;
                 if gone % 5000 == 0 {

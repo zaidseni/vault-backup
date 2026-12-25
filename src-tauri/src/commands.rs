@@ -76,6 +76,7 @@ pub async fn list_locations(state: State<'_, AppState>) -> CmdResult<Vec<Locatio
             loc.file_count = count;
             loc.byte_count = bytes;
             loc.last_scan = last;
+            loc.twins = db::count_twins(&conn, &loc.id).map_err(err)?;
         }
         Ok(locs)
     })
@@ -1214,6 +1215,13 @@ pub fn list_mismatches(state: State<AppState>, location_id: String) -> CmdResult
     crate::db::list_mismatches(&conn, &location_id).map_err(err)
 }
 
+/// Files of a drive whose names differ only in capitals.
+#[tauri::command]
+pub fn list_twins(state: State<AppState>, location_id: String) -> CmdResult<Vec<Twin>> {
+    let conn = state.db.conn().map_err(err)?;
+    crate::db::list_twins(&conn, &location_id).map_err(err)
+}
+
 /// Start the drive's own self-test through smartctl (administrator prompt).
 /// Returns the message to show; the result appears in SMART when read later.
 #[tauri::command]
@@ -1292,10 +1300,11 @@ pub async fn protection(state: State<'_, AppState>) -> CmdResult<Vec<FolderProte
     .map_err(err)?
 }
 
-fn protection_inner(conn: &rusqlite::Connection) -> anyhow::Result<Vec<FolderProtection>> {
+pub(crate) fn protection_inner(conn: &rusqlite::Connection) -> anyhow::Result<Vec<FolderProtection>> {
     use std::collections::{HashMap, HashSet};
     let mut st = conn.prepare(
-        "SELECT l.kind, f.rel_path, f.size, f.hash FROM files f JOIN locations l ON l.id = f.location_id WHERE l.kind IN ('vault','staging','device','cloud')",
+        "SELECT l.kind, f.rel_path, f.size, f.hash FROM (SELECT location_id, rel_path, size, hash FROM files UNION ALL SELECT location_id, rel_path, size, NULL FROM twins) f
+         JOIN locations l ON l.id = f.location_id WHERE l.kind IN ('vault','staging','device','cloud')",
     )?;
     let rows: Vec<(String, String, i64, Option<String>)> = st
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?

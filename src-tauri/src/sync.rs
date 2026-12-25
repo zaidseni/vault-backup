@@ -137,7 +137,7 @@ fn execute(
         if rows.is_empty() {
             return Ok(());
         }
-        conn.execute_batch("BEGIN")?;
+        conn.execute_batch("BEGIN IMMEDIATE")?;
         for (loc_id, rel, size, mtime, hash) in rows.drain(..) {
             db::upsert_file(conn, &loc_id, &rel, size, mtime, hash.as_deref(), &seen)?;
         }
@@ -355,7 +355,7 @@ fn execute(
             errors.push(format!("{dst_skipped} item(s) under the destination could not be read"));
         }
         let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
-        conn.execute_batch("BEGIN")?;
+        conn.execute_batch("BEGIN IMMEDIATE")?;
         for w in extras {
             if cancel.load(Ordering::Relaxed) {
                 break;

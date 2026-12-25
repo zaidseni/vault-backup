@@ -333,8 +333,13 @@ impl Db {
     /// Open a fresh connection. Each long-running operation uses its own so
     /// scans, backup runs and UI queries never block each other.
     pub fn conn(&self) -> Result<Connection> {
-        let conn = Connection::open(&self.path)?;
+        let mut conn = Connection::open(&self.path)?;
         conn.busy_timeout(std::time::Duration::from_secs(30))?;
+        // Writers wait for each other at the start of a transaction. One that
+        // begins by reading and writes later is not made to wait but turned
+        // away ("database is locked") when somebody wrote in between. For the
+        // same reason every BEGIN written out says IMMEDIATE.
+        conn.set_transaction_behavior(rusqlite::TransactionBehavior::Immediate);
         conn.pragma_update(None, "journal_mode", "WAL")?;
         // WAL + NORMAL: a commit no longer waits for the disk, which made
         // every catalog write a 10 ms fsync. The catalog stays consistent
@@ -405,7 +410,7 @@ fn migrate(c: &Connection) -> Result<()> {
         // It reads `files`, which is replaced here; made again further down.
         c.execute_batch("DROP TRIGGER IF EXISTS actions_approved")?;
         c.execute_batch(
-            "BEGIN;
+            "BEGIN IMMEDIATE;
              CREATE TABLE files_nocase (
                  id INTEGER PRIMARY KEY AUTOINCREMENT,
                  location_id TEXT NOT NULL,
@@ -871,6 +876,13 @@ pub fn finish_scan(c: &Connection, id: i64, status: &str, files: i64, bytes: i64
     Ok(())
 }
 
+/// A scan that ended with an error before it could close its row, or was
+/// ended with the app.
+pub fn close_open_scans(c: &Connection, location_id: &str, error: &str) -> Result<()> {
+    c.execute("UPDATE scans SET finished_at=?2, status='failed', error=?3 WHERE location_id=?1 AND status='running'", params![location_id, now(), error])?;
+    Ok(())
+}
+
 /// What a verify scan read back and how many files differed.
 pub fn set_scan_verified(c: &Connection, id: i64, verified: i64, mismatches: i64) -> Result<()> {
     c.execute("UPDATE scans SET verified=?1, mismatches=?2 WHERE id=?3", params![verified, mismatches, id])?;
@@ -1178,7 +1190,7 @@ fn row_action(r: &Row) -> rusqlite::Result<Action> {
 pub fn replace_pending_actions(c: &Connection, desired: &[NewAction]) -> Result<usize> {
     let stamp = uuid::Uuid::new_v4().to_string();
     let ts = now();
-    c.execute_batch("BEGIN")?;
+    c.execute_batch("BEGIN IMMEDIATE")?;
     let result = (|| -> Result<()> {
         let mut st = c.prepare(
             "INSERT INTO actions(kind, target_location_id, target_rel, source_location_id, source_rel, size, reason, status, created_at, updated_at, seen_stamp, routine_id, due_at, proof)
@@ -1337,7 +1349,7 @@ pub fn get_action(c: &Connection, id: i64) -> Result<Option<Action>> {
 
 /// One decision for many changes: all of them or none.
 pub fn set_actions_status(c: &Connection, ids: &[i64], status: &str) -> Result<usize> {
-    c.execute_batch("BEGIN")?;
+    c.execute_batch("BEGIN IMMEDIATE")?;
     match mark_actions(c, ids, status) {
         Ok(n) => {
             c.execute_batch("COMMIT")?;

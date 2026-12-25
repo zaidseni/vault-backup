@@ -144,7 +144,7 @@ pub fn release(conn: &Connection, r: &Routine, bytes: i64, pick: impl Fn(&Waitin
         .collect::<rusqlite::Result<_>>()?;
     let mut approve = conn.prepare("UPDATE actions SET status = 'approved', updated_at = ?2 WHERE id = ?1 AND status = 'scheduled'")?;
     let (mut n, mut released) = (0usize, 0i64);
-    conn.execute_batch("BEGIN")?;
+    conn.execute_batch("BEGIN IMMEDIATE")?;
     let result = (|| -> Result<()> {
         for (id, _, size) in rows.iter().filter(|(_, w, _)| pick(w)) {
             if n >= files_left || released >= bytes {

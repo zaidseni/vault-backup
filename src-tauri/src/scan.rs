@@ -724,6 +724,9 @@ pub fn scan_tidying(
     prog.done = true;
     prog.current.clear();
     if let Err(e) = result {
+        if let Ok(c) = db.conn() {
+            let _ = db::close_open_scans(&c, &loc.id, &e.to_string());
+        }
         prog.error = Some(if e.is::<Cancelled>() {
             "Scan cancelled".to_string()
         } else {
@@ -819,7 +822,7 @@ fn scan_inner(
     // New and changed files go into the record; their old checksums go.
     let write = |changed: &[Walked], complete: bool| -> Result<()> {
         db::record_twins(&conn, &loc.id, &twins, complete)?;
-        conn.execute_batch("BEGIN")?;
+        conn.execute_batch("BEGIN IMMEDIATE")?;
         for (i, w) in changed.iter().enumerate() {
             if !db::untouched(&conn, &loc.id, &w.rel, index.get(&w.rel.to_lowercase()).map(|f| &*f.seen))? {
                 continue;
@@ -828,7 +831,7 @@ fn scan_inner(
             // A rewritten file is whatever it is now, no longer a mismatch.
             db::clear_mismatch(&conn, &loc.id, &w.rel)?;
             if (i + 1) % 5000 == 0 {
-                conn.execute_batch("COMMIT; BEGIN")?;
+                conn.execute_batch("COMMIT; BEGIN IMMEDIATE")?;
             }
         }
         conn.execute_batch("COMMIT")?;
@@ -875,14 +878,14 @@ fn scan_inner(
     app.scan(prog);
     write(&changed, skipped == 0)?;
     if skipped == 0 {
-        conn.execute_batch("BEGIN")?;
+        conn.execute_batch("BEGIN IMMEDIATE")?;
         let mut gone = 0usize;
         for (key, f) in &index {
             if !seen.contains_key(key) && db::untouched(&conn, &loc.id, &f.rel, Some(&f.seen))? {
                 db::delete_file(&conn, &loc.id, &f.rel)?;
                 gone += 1;
                 if gone % 5000 == 0 {
-                    conn.execute_batch("COMMIT; BEGIN")?;
+                    conn.execute_batch("COMMIT; BEGIN IMMEDIATE")?;
                 }
             }
         }
@@ -1560,6 +1563,54 @@ mod safety_tests {
         std::fs::File::options().write(true).open(&f).unwrap().set_modified(mtime + Duration::from_secs(90)).unwrap();
         scan_location_mode(&db, &NoSink, "scan:v", &loc, ScanMode::Quick, go());
         assert_eq!(db::count_mismatches(&c, "v").unwrap(), 0);
+        drop(c);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Several drives come at once, and each scan writes its list while the
+    /// others write theirs: they wait for each other, none is turned away.
+    #[test]
+    fn a_scan_is_not_cut_off_by_another_writer() {
+        let dir = std::env::temp_dir().join(format!("vault-backup-writers-{}", uuid::Uuid::new_v4()));
+        let db = Db::open(&dir.join("data")).unwrap();
+        let c = db.conn().unwrap();
+        let locs: Vec<Location> = (0..4)
+            .map(|k| {
+                let root = dir.join(format!("drive{k}"));
+                std::fs::create_dir_all(&root).unwrap();
+                for i in 0..600 {
+                    std::fs::write(root.join(format!("f{i}.txt")), b"x").unwrap();
+                }
+                let loc = Location { id: format!("v{k}"), name: format!("V{k}"), kind: "vault".into(), root_path: root.to_string_lossy().into(), created_at: db::now(), online: true, ..Default::default() };
+                db::insert_location(&c, &loc).unwrap();
+                loc
+            })
+            .collect();
+        let over = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            // The plan, the notices and the other lists.
+            s.spawn(|| {
+                let c = db.conn().unwrap();
+                while !over.load(Ordering::Relaxed) {
+                    c.execute("INSERT INTO settings(key, value) VALUES('test', '1') ON CONFLICT(key) DO UPDATE SET value = value + 1", []).unwrap();
+                }
+            });
+            let scans: Vec<_> = locs.iter().map(|l| s.spawn(|| scan_location(&db, &NoSink, &l.id, l, false, Arc::new(AtomicBool::new(false))))).collect();
+            for t in scans {
+                t.join().unwrap();
+            }
+            over.store(true, Ordering::Relaxed);
+        });
+        let ended: Vec<(String, String, i64)> = c
+            .prepare("SELECT s.location_id, s.status, (SELECT COUNT(*) FROM files f WHERE f.location_id = s.location_id) FROM scans s ORDER BY 1")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let want: Vec<(String, String, i64)> = locs.iter().map(|l| (l.id.clone(), "done".to_string(), 600)).collect();
+        assert_eq!(ended, want);
         drop(c);
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

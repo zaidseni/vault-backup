@@ -114,7 +114,7 @@ pub fn migrate(c: &Connection) -> Result<()> {
     let has: Vec<String> = c.prepare("PRAGMA table_info(actions)")?.query_map([], |r| r.get::<_, String>(1))?.collect::<rusqlite::Result<_>>()?;
     if !has.iter().any(|h| h == "proof") {
         c.execute_batch(
-            "BEGIN;
+            "BEGIN IMMEDIATE;
              ALTER TABLE actions ADD COLUMN proof TEXT NOT NULL DEFAULT '';
              ALTER TABLE actions ADD COLUMN fault TEXT;
              ALTER TABLE actions ADD COLUMN ok_src_size INTEGER;

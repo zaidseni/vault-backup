@@ -775,30 +775,39 @@ pub fn set_actions_status(app: AppHandle, state: State<AppState>, ids: Vec<i64>,
     Ok(n)
 }
 
-/// The changes of one drive as folders, for the review.
+/// The changes on all drives as folders, for the review.
 #[tauri::command]
-pub async fn review_folders(state: State<'_, AppState>, location_id: String, status: Option<String>) -> CmdResult<Vec<ReviewFolder>> {
+pub async fn review_folders(state: State<'_, AppState>, status: Option<String>) -> CmdResult<ReviewList> {
     let db = state.db.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let conn = db.conn().map_err(err)?;
-        crate::review::folders(&conn, &location_id, status.as_deref().filter(|s| !s.is_empty())).map_err(err)
+        let locs = resolved_locations(&conn).map_err(err)?;
+        let folders = crate::review::folders(&conn, status.as_deref().filter(|s| !s.is_empty())).map_err(err)?;
+        Ok(ReviewList { folders, rooms: crate::keep_on::rooms(&conn, &locs).map_err(err)? })
     })
     .await
     .map_err(err)?
 }
 
-/// Keep the copies these erases would remove and erase the other ones.
+/// Choose which drive keeps the files behind these changes: one that has
+/// them (in this folder, when it has them twice), one that gets a copy
+/// first, or (no drive) what the app recommends.
 #[tauri::command]
-pub fn swap_actions(app: AppHandle, state: State<AppState>, ids: Vec<i64>) -> CmdResult<usize> {
-    let conn = state.db.conn().map_err(err)?;
-    let locs = resolved_locations(&conn).map_err(err)?;
-    let n = crate::review::swap(&conn, &ids, &locs).map_err(err)?;
-    drop(conn);
-    if let Some(summary) = ops::current_plan(&app) {
-        use tauri::Emitter;
-        let _ = app.emit("plan-updated", &summary);
-    }
-    Ok(n)
+pub async fn keep_on(app: AppHandle, state: State<'_, AppState>, ids: Vec<i64>, location_id: Option<String>, folder: Option<String>) -> CmdResult<KeptOn> {
+    let _busy = crate::finish::Busy::hold();
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = db.conn().map_err(err)?;
+        let locs = resolved_locations(&conn).map_err(err)?;
+        let groups = crate::keep_on::groups_of(&conn, &ids).map_err(err)?;
+        let to = location_id.as_deref().map_or(crate::keep_on::To::Recommended, |id| crate::keep_on::To::Drive(id, folder.as_deref()));
+        let done = crate::keep_on::keep_on(&conn, &locs, &groups, to).map_err(err)?;
+        drop(conn);
+        ops::rebuild_plan(&app);
+        Ok(done)
+    })
+    .await
+    .map_err(err)?
 }
 
 /// Approve or reject every pending change of one vault in one go.
@@ -1152,23 +1161,30 @@ pub async fn set_keep_rule(app: AppHandle, state: State<'_, AppState>, rule: Kee
     Ok(())
 }
 
-/// For two folders with the same files: keep those on this side, or (with
-/// `forget`) follow the general rule again.
+/// Choose where the picked duplicates are kept: "other", "recommended" or the
+/// id of a drive, which gets a copy first when it has none.
 #[tauri::command]
-pub async fn keep_folders(app: AppHandle, state: State<'_, AppState>, pairs: Vec<KeepPair>, forget: bool) -> CmdResult<()> {
+pub async fn dedup_keep(app: AppHandle, state: State<'_, AppState>, opts: DedupOptions, picks: Vec<DupPick>, to: String) -> CmdResult<KeptOn> {
+    let _busy = crate::finish::Busy::hold();
     let db = state.db.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let conn = db.conn().map_err(err)?;
-        let set = pairs.iter().try_for_each(|p| {
-            let (k, o) = ((p.keep_id.as_str(), p.keep_folder.as_str()), (p.other_id.as_str(), p.other_folder.as_str()));
-            if forget { crate::keep::forget_pair(&conn, k, o) } else { crate::keep::set_pair(&conn, k, o) }
-        });
+        let locs = resolved_locations(&conn).map_err(err)?;
+        let done = crate::library::dedup_keep(&conn, &opts, &locs, &picks, &to).map_err(err);
         drop(conn);
-        ops::rebuild_plan(&app); // also after one that failed: those before it hold
-        set.map_err(err)
+        ops::rebuild_plan(&app);
+        done
     })
     .await
     .map_err(err)?
+}
+
+/// The room on each vault, with what is on its way there.
+#[tauri::command]
+pub fn drive_rooms(state: State<AppState>) -> CmdResult<Vec<DriveRoom>> {
+    let conn = state.db.conn().map_err(err)?;
+    let locs = resolved_locations(&conn).map_err(err)?;
+    crate::keep_on::rooms(&conn, &locs).map_err(err)
 }
 
 /// Take approvals that no longer hold off the list.

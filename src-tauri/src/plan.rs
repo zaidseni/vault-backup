@@ -172,6 +172,8 @@ pub fn rebuild_with(db: &Db, locs: Vec<Location>) -> Result<usize> {
     let conn = db.conn()?;
     // First what the scans mean for the approvals already given.
     crate::approvals::recheck(&conn)?;
+    crate::keep_on::arrived(&conn)?;
+    crate::keep_on::tidy(&conn)?;
     let vaults: Vec<&Location> = locs.iter().filter(|l| l.kind == roles::VAULT).collect();
     let staging = locs
         .iter()
@@ -193,6 +195,7 @@ pub fn rebuild_with(db: &Db, locs: Vec<Location>) -> Result<usize> {
         staging_to_vault(&conn, &ctx, &mut out)?;
         release_staged(&conn, &ctx, &mut out)?;
         vault_duplicates(&conn, &ctx, &mut out)?;
+        out.extend(crate::keep_on::to_fetch(&conn, &ctx.keep, |id| ctx.name(id).to_string())?);
     }
     routine_cloud(&conn, &ctx, &mut out)?;
     routine_erases(&conn, &ctx, &mut out)?;
@@ -612,7 +615,10 @@ fn vault_duplicates(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) -> R
     let mut going: HashSet<(String, String)> = HashSet::new();
     let mut kept: HashSet<(String, String)> = HashSet::new();
     let key = |c: &Copy| (c.location_id.clone(), c.rel.to_lowercase());
-    let mut settle = |copies: &[Copy], proof: Proof, out: &mut Vec<NewAction>| {
+    let mut settle = |mut copies: Vec<Copy>, proof: Proof, out: &mut Vec<NewAction>| {
+        // Those that wait for a copy on another drive stay until it is there.
+        copies.retain(|c| ctx.keep.held(c).is_none());
+        let copies = &copies[..];
         let Some(keep) = ctx.keep.choose(copies).map(|i| &copies[i]) else { return };
         if going.contains(&key(keep)) {
             return;
@@ -647,9 +653,9 @@ fn vault_duplicates(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) -> R
             "SELECT f.hash FROM files f JOIN locations l ON l.id = f.location_id
              WHERE l.kind = 'vault' AND f.hash IS NOT NULL AND f.size > 0
              GROUP BY f.hash HAVING COUNT(DISTINCT f.location_id) > 1
-               AND NOT EXISTS (
-                SELECT 1 FROM actions r JOIN files rf ON rf.location_id = r.target_location_id AND rf.rel_path = r.target_rel
-                WHERE r.status = 'rejected' AND r.kind = 'delete' AND rf.hash = f.hash)
+               AND f.hash NOT IN (
+                SELECT rf.hash FROM actions r JOIN files rf ON rf.location_id = r.target_location_id AND rf.rel_path = r.target_rel
+                WHERE r.status = 'rejected' AND r.kind = 'delete' AND rf.hash IS NOT NULL)
              LIMIT ?1",
         )?
         .query_map(params![MAX_ACTIONS as i64], |r| r.get(0))?
@@ -657,14 +663,14 @@ fn vault_duplicates(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) -> R
     let mut rows = conn.prepare(&format!("SELECT {COLS} FROM files f JOIN locations l ON l.id = f.location_id WHERE l.kind = 'vault' AND f.hash = ?1 AND NOT EXISTS (SELECT 1 FROM mismatches m WHERE m.location_id = f.location_id AND m.rel_path = f.rel_path)"))?;
     for hash in hashes {
         let copies: Vec<Copy> = rows.query_map(params![hash], row)?.collect::<rusqlite::Result<_>>()?;
-        settle(&copies, Proof::Same, out);
+        settle(copies, Proof::Same, out);
     }
 
     let paths: Vec<String> = conn
         .prepare(
             "SELECT f.rel_path FROM files f JOIN locations l ON l.id = f.location_id
              WHERE l.kind = 'vault' GROUP BY f.rel_path HAVING COUNT(DISTINCT f.location_id) > 1 AND SUM(f.hash IS NULL) > 0
-               AND NOT EXISTS (SELECT 1 FROM actions r WHERE r.status = 'rejected' AND r.kind = 'delete' AND r.target_rel = f.rel_path)
+               AND f.rel_path NOT IN (SELECT r.target_rel FROM actions r WHERE r.status = 'rejected' AND r.kind = 'delete')
              LIMIT ?1",
         )?
         .query_map(params![MAX_ACTIONS as i64], |r| r.get(0))?
@@ -673,7 +679,7 @@ fn vault_duplicates(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) -> R
     for rel in paths {
         let copies: Vec<Copy> = rows.query_map(params![rel], row)?.collect::<rusqlite::Result<_>>()?;
         for group in alike(copies) {
-            settle(&group, Proof::Likely, out);
+            settle(group, Proof::Likely, out);
         }
     }
     Ok(())

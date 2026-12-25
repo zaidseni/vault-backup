@@ -526,13 +526,28 @@ pub struct DupPick {
     pub files: Option<Vec<String>>,
 }
 
-/// Two folders with the same files, and which of them keeps its copies.
+/// What a "keep on" choice did.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct KeepPair {
-    pub keep_id: String,
-    pub keep_folder: String,
-    pub other_id: String,
-    pub other_folder: String,
+pub struct KeptOn {
+    /// Files that stay on a drive that has them.
+    pub files: i64,
+    /// Files that are copied to the chosen drive first.
+    pub copies: i64,
+    pub bytes: i64,
+    /// Left as they were: another file has their place on that drive.
+    pub blocked: i64,
+}
+
+/// Space on one vault, as last seen.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DriveRoom {
+    pub location_id: String,
+    pub name: String,
+    pub online: bool,
+    pub total_bytes: Option<i64>,
+    pub free_bytes: Option<i64>,
+    /// Planned copies on their way there.
+    pub incoming: i64,
 }
 
 /// Duplicates of one file type.
@@ -610,6 +625,8 @@ pub struct DupPair {
     pub likely: i64,
     /// The owner chose this side for these two folders.
     pub chosen: bool,
+    /// The drive these files are copied to first; none of the two stays.
+    pub going_to: Option<String>,
     /// Of those, erases already waiting or approved in Pending.
     pub proposed: i64,
     pub proposed_bytes: i64,
@@ -915,26 +932,33 @@ pub struct PlanSummary {
     pub void: i64,
 }
 
-/// One row of the review: the changes between two folders (docs/DESIGN-v5-draft.md, M21).
+/// The review: what is asked, and the room on the vaults for another answer.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ReviewList {
+    pub folders: Vec<ReviewFolder>,
+    pub rooms: Vec<DriveRoom>,
+}
+
+/// One row of the review: the changes of one folder, with every place it is
+/// in (docs/PROJECT.md, section 7).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ReviewFolder {
     pub key: String,
+    /// The kind of the change; "duplicate" for true copies of which one stays.
     pub kind: String,
     /// Takes its own click: never part of a bulk approval.
     pub careful: bool,
     /// As in `Action`; "likely" when one of the files is only that.
     pub proof: String,
     pub routine_id: Option<String>,
-    /// On the reviewed drive; empty for files at its top.
-    pub folder: String,
-    /// For erases, how many files that folder holds in all (else 0).
-    pub folder_files: i64,
-    pub other_location_id: String,
-    pub other_name: String,
-    pub other_folder: String,
-    /// Every file of the folder goes.
+    /// Of duplicates every place; else the target, then the other side.
+    pub places: Vec<ReviewPlace>,
+    /// The place in `places` that keeps the files; -1 when they differ.
+    pub stays: i64,
+    pub recommended: i64,
+    /// One of the places holds nothing but these files.
     pub whole: bool,
-    /// Both folders hold exactly the same files under the same names.
+    /// All places hold exactly the same files under the same names.
     pub same: bool,
     /// Why, when it is the same for every file.
     pub reason: String,
@@ -943,12 +967,26 @@ pub struct ReviewFolder {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ReviewPlace {
+    pub location_id: String,
+    pub name: String,
+    /// Empty for files at the top of the drive.
+    pub folder: String,
+    /// For erases, how many files that folder holds in all (else 0).
+    pub files: i64,
+    /// Nothing there yet: the files are copied to it first.
+    pub coming: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ReviewFile {
     pub id: i64,
-    /// Path below the row's folder.
+    /// The other changes this decision is made of.
+    pub more: Vec<i64>,
+    /// Path below the row's folder in the first place.
     pub name: String,
-    /// Its path below the other folder, when that differs.
-    pub other: Option<String>,
+    /// The same in every place, when they differ.
+    pub names: Vec<String>,
     pub size: i64,
     pub family: String,
     pub status: String,
@@ -957,6 +995,7 @@ pub struct ReviewFile {
     pub fault: Option<String>,
     pub reason: Option<String>,
     pub updated_at: String,
+    pub stays: i64,
 }
 
 /// Which vault a standard folder's files go to (None: suggested by free space).

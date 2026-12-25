@@ -1,9 +1,10 @@
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
-import { api, errorText, type DedupOptions, type DedupScope, type DupPair, type DupPick, type DupReport, type DupSample, type KeepRule, type Location, type VersionPair } from "../api";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
+import { api, errorText, type DedupOptions, type DedupScope, type DupPair, type DupPick, type DupReport, type DriveRoom, type DupSample, type KeepRule, type Location, type VersionPair } from "../api";
 import { formatBytes, formatCount, formatMtime, scanPhaseText } from "../format";
 import { locationById, type Store } from "../store";
 import { Empty, Help } from "../components/ui";
 import FindBar, { activeCount, NO_FILTERS, searchFilter, type Filters } from "../components/FindBar";
+import KeepSelect, { driveChoice, keptText, shortName, type Choice } from "../components/KeepOn";
 import { onControl, pickRows, sortBy, Th, useContextMenu, useSort } from "../components/desk";
 
 /* Find → Duplicates: one short line per pair of folders. A click brings the
@@ -42,14 +43,6 @@ const plural = (n: number, one: string, many: string) => `${formatCount(n)} ${n 
 
 const day = (t: number) => formatMtime(t).split(",")[0];
 
-/** The last folder of a path and, where the other path ends in the same one, the first folder up from there that tells them apart. */
-function shortName(path: string, other: string): { name: string; hint: string } {
-  const x = path.split("/").reverse(), y = other.split("/").reverse();
-  let i = 0;
-  while (i < x.length && i < y.length && x[i].toLowerCase() === y[i].toLowerCase()) i++;
-  return { name: x[0] || "(root)", hint: i > 0 ? x[i] ?? "" : "" };
-}
-
 /** A name cut in the middle when there is no room: its end tells copies apart. */
 function Cut({ text }: { text: string }) {
   return text.length > 24 ? <span className="dup-cut"><span>{text.slice(0, -14)}</span><span>{text.slice(-14)}</span></span> : <>{text}</>;
@@ -65,6 +58,7 @@ export default function Duplicates({ store }: { store: Store }) {
   const [report, setReport] = useState<DupReport | null>(null);
   const [versions, setVersions] = useState<VersionPair[] | null>(null);
   const [rule, setRule] = useState<KeepRule | null>(null);
+  const [rooms, setRooms] = useState<DriveRoom[]>([]);
   const [busy, setBusy] = useState(false);
   const [open, setOpen] = useState<string | null>(null);
   const [files, setFiles] = useState<{ key: string; list: DupSample[] } | null>(null);
@@ -93,11 +87,12 @@ export default function Duplicates({ store }: { store: Store }) {
     const mine = ++turn.current;
     setBusy(true);
     try {
-      const [r, v, k] = await Promise.all([api.dedupPairs(opts, ROWS), api.versionPairs(opts), api.keepRule()]);
+      const [r, v, k, d] = await Promise.all([api.dedupPairs(opts, ROWS), api.versionPairs(opts), api.keepRule(), api.driveRooms()]);
       if (mine !== turn.current) return; // the filters changed meanwhile
       setReport(r);
       setVersions(v);
       setRule(k);
+      setRooms(d);
       const here = new Set(r.pairs.map((p) => p.key));
       setPicked((s) => new Map([...s].filter(([key]) => here.has(key))));
     } catch (e) {
@@ -182,12 +177,37 @@ export default function Duplicates({ store }: { store: Store }) {
     setPicked(new Map());
     store.toast(n > 0 ? `${plural(n, "erase", "erases")} added to Back up. Approve there; the files go to the drive's trash.` : "Nothing new: already waiting under Back up.", n > 0 ? "success" : "info");
   });
-  const swap = (list: DupPair[]) => run(async () => {
-    await api.keepFolders(list.filter((p) => !oneFolder(p)).map((p) => ({ keep_id: p.other_location_id, keep_folder: p.other_folder, other_id: p.keep_location_id, other_folder: p.keep_folder })));
+  /** `to`: "other", "recommended" or a drive. */
+  const keep = (list: DupPair[], from: Picked, to: string) => run(async () => {
+    const picks: DupPick[] = list.map((p) => { const f = from.get(p.key); return { key: p.key, files: f ? [...f.keys()] : null }; });
+    const name = to === "other" ? "The other side" : to === "recommended" ? "The recommended side" : rooms.find((r) => r.location_id === to)?.name ?? "The drive";
+    const t = keptText(await api.dedupKeep(opts, picks, to), name, "Nothing is erased until you approve it under Back up.");
     setPicked(new Map());
     setOpen(null);
+    store.toast(t.text, t.kind);
   });
-  const unchoose = (p: DupPair) => run(() => api.keepFolders([{ keep_id: p.keep_location_id, keep_folder: p.keep_folder, other_id: p.other_location_id, other_folder: p.other_folder }], true));
+  /** Bytes a vault still has to get to keep all of these. */
+  const need = (list: DupPair[], from: Picked, drive: string) => list.filter((p) => p.keep_location_id !== drive && p.other_location_id !== drive)
+    .reduce((a, p) => { const f = from.get(p.key); return a + (f ? [...f.values()].reduce((x, y) => x + y, 0) : p.bytes); }, 0);
+  /** The choices for one row: the two sides, then the other vaults. */
+  const choices = (p: DupPair): Choice[] => {
+    const goes = shortName(p.other_folder, p.keep_folder), stays = shortName(p.keep_folder, p.other_folder);
+    const same = p.keep_location_id === p.other_location_id;
+    const side = (drive: string, s: { name: string; hint: string }) => (same ? `${s.name}${s.hint ? ` · ${s.hint}` : ""}` : `${drive} · ${s.name}`);
+    const from = picked.get(p.key) ? picked : new Map([[p.key, null]]);
+    const others = rooms.filter((r) => r.location_id !== p.keep_location_id && r.location_id !== p.other_location_id && r.name !== p.going_to).map((r) => driveChoice(r, need([p], from, r.location_id)));
+    if (p.going_to) return [
+      { value: "now", label: `${p.going_to} (copied first)` },
+      ...(same ? [] : [{ value: p.keep_location_id, label: side(p.keep_name, stays) }, { value: p.other_location_id, label: side(p.other_name, goes) }]),
+      { value: "recommended", label: "The recommended side" }, ...others];
+    return [
+      { value: "now", label: oneFolder(p) ? "the same folder" : side(p.keep_name, stays) },
+      { value: "other", label: oneFolder(p) ? "the other name in it" : side(p.other_name, goes) },
+      ...others,
+      ...(p.chosen ? [{ value: "recommended", label: "Follow the rule again" }] : [])];
+  };
+  /** For many rows at once. */
+  const many: Choice[] = [{ value: "recommended", label: "The recommended side" }, { value: "other", label: "The other side" }, ...rooms.map((r) => driveChoice(r, need(rows, picked, r.location_id)))];
   const saveRule = (r: KeepRule) => { setRule(r); void run(() => api.setKeepRule(r)); };
   const decide = (v: VersionPair, keep: "newer" | "a" | "b" | "both") => run(async () => {
     const n = await api.decideVersions(opts, v.key, keep);
@@ -202,7 +222,7 @@ export default function Duplicates({ store }: { store: Store }) {
     const n = inSel ? nFiles : openFiles(p);
     ctx.open(e, [
       { label: `Erase ${plural(n, "extra copy", "extra copies")}`, primary: true, disabled: busy || n === 0, onClick: () => void erase(list, from) },
-      { label: "Keep the other side", disabled: busy || list.every(oneFolder), onClick: () => void swap(list) },
+      { label: "Keep the other side", disabled: busy, onClick: () => void keep(list, from, "other") },
       "-",
       { label: "Open the extra copy's folder", disabled: !locationById(store, p.other_location_id)?.online, onClick: () => void reveal(p.other_location_id, p.other_folder) },
       { label: "Open the kept folder", disabled: !locationById(store, p.keep_location_id)?.online, onClick: () => void reveal(p.keep_location_id, p.keep_folder) },
@@ -235,7 +255,7 @@ export default function Duplicates({ store }: { store: Store }) {
             <span className="small">{nFiles > 0 ? `${plural(nFiles, "extra copy", "extra copies")} · ${formatBytes(nBytes)}` : "Already in Back up"}</span>
             <span className="rv-bulk">
               <button className="btn btn-sm btn-primary" disabled={busy || nFiles === 0} title="Adds the erases to Back up, where you approve them. The files go to the drive's trash" onClick={() => void erase(rows, picked)}>Erase {formatCount(nFiles)}</button>
-              <button className="btn btn-sm" disabled={busy || rows.every(oneFolder)} title="Keep the copies that would go, and let the others go: for every file these folders share" onClick={() => void swap(rows)}>Keep the other side</button>
+              <KeepSelect value="" placeholder="Keep on…" choices={many} disabled={busy} title="Where the ticked files are kept. Nothing is erased here" onPick={(v) => void keep(rows, picked, v)} />
               <button className="btn btn-sm btn-ghost" onClick={() => setPicked(new Map())}>Clear</button>
             </span>
           </>
@@ -270,7 +290,7 @@ export default function Duplicates({ store }: { store: Store }) {
             <tr>
               <th className="sel-col"><input type="checkbox" checked={all} ref={(el) => { if (el) el.indeterminate = !all && rows.length > 0; }} title="Select everything shown" onChange={() => setPicked(all ? new Map() : new Map(pairs.map((p) => [p.key, null])))} /></th>
               <Th col="goes" s={sorter} title="The extra copy, which an erase would take">Extra copy</Th>
-              <Th col="stays" s={sorter} title="The copy that stays">Kept in</Th>
+              <Th col="stays" s={sorter} title="The copy that stays; pick another one, or another drive">Keep on</Th>
               <th />
               <Th col="files" s={sorter} className="right">Files</Th>
               <Th col="size" s={sorter} className="right">Size</Th>
@@ -282,11 +302,11 @@ export default function Duplicates({ store }: { store: Store }) {
               const isOpen = open === p.key;
               return (
                 <Fragment key={p.key}>
-                  <PairRow p={p} open={isOpen} on={on} drives={drives} onClick={(e) => onRow(e, p.key)} onMenu={(e) => menu(e, p)} tick={(range) => tick(p.key, range)} />
+                  <PairRow p={p} open={isOpen} on={on} drives={drives} onClick={(e) => onRow(e, p.key)} onMenu={(e) => menu(e, p)} tick={(range) => tick(p.key, range)} keeper={<KeepSelect value="now" placeholder="" choices={choices(p)} disabled={busy || p.files === 0} title={`${p.going_to ? `${p.going_to}: copied there and read back first` : `${p.keep_name}: ${p.keep_folder || "(root)"}`}${p.chosen ? "\nYour choice" : ""}`} onPick={(v) => { const f: Picked = picked.get(p.key) ? picked : new Map([[p.key, null]]); void keep([p], f, v); }} />} />
                   {isOpen && (
                     <tr className="dup-more">
                       <td colSpan={6}>
-                        <Details p={p} store={store} busy={busy} files={files?.key === p.key ? files.list : null} on={on} tickFile={(f) => tickFile(p, f)} reveal={reveal} swap={() => void swap([p])} unchoose={() => void unchoose(p)} />
+                        <Details p={p} store={store} busy={busy} files={files?.key === p.key ? files.list : null} on={on} tickFile={(f) => tickFile(p, f)} reveal={reveal} swap={() => void keep([p], new Map([[p.key, null]]), "other")} unchoose={() => void keep([p], new Map([[p.key, null]]), "recommended")} />
                       </td>
                     </tr>
                   )}
@@ -300,8 +320,8 @@ export default function Duplicates({ store }: { store: Store }) {
   );
 }
 
-function PairRow({ p, open, on, drives, onClick, onMenu, tick }: { p: DupPair; open: boolean; on: Map<string, number> | null | undefined; drives: boolean; onClick: (e: ReactMouseEvent) => void; onMenu: (e: ReactMouseEvent) => void; tick: (range: boolean) => void }) {
-  const goes = shortName(p.other_folder, p.keep_folder), stays = shortName(p.keep_folder, p.other_folder);
+function PairRow({ p, open, on, drives, onClick, onMenu, tick, keeper }: { p: DupPair; open: boolean; on: Map<string, number> | null | undefined; drives: boolean; onClick: (e: ReactMouseEvent) => void; onMenu: (e: ReactMouseEvent) => void; tick: (range: boolean) => void; keeper: ReactNode }) {
+  const goes = shortName(p.other_folder, p.keep_folder);
   const same = p.keep_location_id === p.other_location_id;
   const file = count(p) === 1 && p.sample[0] ? leaf(p.sample[0].other_rel) : null;
   const status = p.files === 0 ? "kept by you" : p.proposed >= p.files ? "in Back up" : p.proposed > 0 ? `${formatCount(p.proposed)} in Back up` : p.likely > 0 ? "likely" : "";
@@ -312,9 +332,7 @@ function PairRow({ p, open, on, drives, onClick, onMenu, tick }: { p: DupPair; o
       <td title={`${p.other_name}: ${file ? p.sample[0].other_rel : p.other_folder || "(root)"}`}>
         <span className="dup-cell"><span className={`chev ${open ? "open" : ""}`}>▶</span><b><Cut text={file ?? goes.name} /></b><span className="muted">{[file ? goes.name : same ? goes.hint : "", !same || drives ? p.other_name : ""].filter(Boolean).join(" · ")}</span></span>
       </td>
-      <td title={`${p.keep_name}: ${p.keep_folder || "(root)"}`}>
-        <span className="dup-cell"><span>{oneFolder(p) ? "the same folder" : <Cut text={stays.name} />}</span><span className="muted">{same ? (oneFolder(p) ? "" : stays.hint) : p.keep_name}</span></span>
-      </td>
+      <td>{keeper}</td>
       <td className="small muted nowrap" title={why}>{status}</td>
       <td className="right nowrap small muted">{formatCount(count(p))}</td>
       <td className="right nowrap">{p.bytes > 0 ? formatBytes(p.bytes) : ""}</td>
@@ -336,13 +354,13 @@ function Details({ p, store, busy, files, on, tickFile, reveal, swap, unchoose }
         <span className="muted">Extra</span>
         <span className="dup-path"><b>{p.other_name}</b> › {single ? single.other_rel : p.other_folder || "(root)"}{single && <span className="muted small"> · {formatMtime(single.other_mtime)}</span>}</span>
         <span className="dup-acts">
-          {!oneFolder(p) && <button className="btn btn-sm btn-ghost" disabled={busy} title="Keep this one and let the other go, for every file these two folders share" onClick={swap}>Keep this</button>}
+          {!p.going_to && p.files > 0 && <button className="btn btn-sm btn-ghost" disabled={busy} title="Keep this one and let the other go" onClick={swap}>Keep this</button>}
           {openBtn(p.other_location_id, p.other_name, single ? single.other_rel : p.other_folder)}
         </span>
-        <span className="muted">Kept</span>
+        <span className="muted">{p.going_to ? "Too" : "Kept"}</span>
         <span className="dup-path"><b>{p.keep_name}</b> › {single ? single.keep_rel : p.keep_folder || "(root)"}{single && <span className="muted small"> · {formatMtime(single.keep_mtime)}</span>}</span>
         <span className="dup-acts">
-          {p.chosen && <button className="btn btn-sm btn-ghost" disabled={busy} title="You chose this side. Click to follow the general rule again" onClick={unchoose}>Your choice ✕</button>}
+          {p.chosen && <button className="btn btn-sm btn-ghost" disabled={busy} title="You chose this side. Click to follow the rule again" onClick={unchoose}>Your choice ✕</button>}
           {openBtn(p.keep_location_id, p.keep_name, single ? single.keep_rel : p.keep_folder)}
         </span>
       </div>
@@ -423,7 +441,9 @@ function Explain({ rule }: { rule: KeepRule | null }) {
       <br /><br />
       <b>Nothing is erased here.</b> Each request waits under Back up for your approval; both copies must then match byte for byte, with both drives connected, and the file goes to the drive's trash. <b>Likely</b>: size, start and end match, the rest is not read yet. <b>Different versions</b> share a name but not their content; you decide per folder. Devices and the staging drive are left out.
       <br /><br />
-      <b>Which copy stays:</b> what you chose for two folders, then the folder's assigned vault, then your <b>Keep on</b> order; else the copy outside Unprocessed, the shortest path, and the {rule?.newest ? "newest" : "oldest"}. Back up follows the same rule.
+      <b>Which copy stays:</b> what you pick under <b>Keep on</b>. Until then the app recommends: the folder's assigned vault, your order of drives, a copy outside Unprocessed, the fuller folder, the fuller vault that still has 15% free, the shortest path, and the {rule?.newest ? "newest" : "oldest"}. Back up follows the same rule.
+      <br /><br />
+      <b>A drive without a copy</b> gets one first. It is read back, and only then do the old copies go to their drive's trash.
     </Help>
   );
 }

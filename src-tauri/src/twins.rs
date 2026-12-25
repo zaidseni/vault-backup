@@ -260,8 +260,8 @@ mod tests {
         let c = b.db.conn().unwrap();
         db::upsert_file(&c, "v", "Pictures/extra.png", 5, 1, None, "s").unwrap();
         db::replace_pending_actions(&c, &[act("delete", "v", "Pictures/extra.png", "w", "Pictures/copy.png", "Same content as W")]).unwrap();
-        let rows = crate::review::folders(&c, "v", Some("pending")).unwrap();
-        assert_eq!((rows[0].whole, rows[0].folder_files), (false, 3));
+        let rows = crate::review::folders(&c, Some("pending")).unwrap();
+        assert_eq!((rows[0].whole, rows[0].places[0].files), (false, 3));
         // Nor is a twin good enough as the copy that stays.
         let done = b.force("w", &[act("delete", "w", "Pictures/copy.png", "v", A, "Same content as V")]);
         assert!(done.iter().all(|a| a.status == "failed"), "{done:?}");

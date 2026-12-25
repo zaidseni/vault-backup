@@ -1,14 +1,16 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent } from "react";
-import { api, errorText, type ActionStatus, type Family, type ReviewFile, type ReviewFolder, type Routine } from "../api";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent } from "react";
+import { api, errorText, type ActionStatus, type Family, type ReviewFile, type DriveRoom, type ReviewFolder, type Routine } from "../api";
 import { actionStatusLabel, formatBytes, formatCount, formatDate } from "../format";
 import { locationById, type Store } from "../store";
 import { onControl, sortBy, Th, useContextMenu, useSort, type MenuItem } from "./desk";
 import { FAMILY_LABEL } from "./FindBar";
+import KeepSelect, { driveChoice, keptText, Rooms, shortName, type Choice } from "./KeepOn";
 import { Empty } from "./ui";
 
-/* The review: one row per folder pair, so a folder that sits on two drives is
-   one decision. Open a row to tick single files; a row's buttons then act on
-   the ticked ones. Small folders share one row. */
+/* The review: one list for all drives, one row per folder with every drive it
+   is on, so a folder that sits on two is one decision. "Keep on" says which
+   drive keeps it. Open a row to tick single files; a row's controls then act
+   on the ticked ones. Small folders share one row. */
 
 const STATUSES: { value: ActionStatus | ""; label: string }[] = [
   { value: "pending", label: "Waiting" },
@@ -27,11 +29,11 @@ const smallLabel = (mb: number) => (mb === 0 ? "Off" : mb >= 1024 ? "Under 1 GB"
 /** Rows drawn at once; more on request. */
 const PAGE = 200;
 
-interface Narrow { changes: string[]; others: string[]; families: Family[] }
-const NOTHING: Narrow = { changes: [], others: [], families: [] };
+interface Narrow { changes: string[]; drives: string[]; families: Family[] }
+const NOTHING: Narrow = { changes: [], drives: [], families: [] };
 
 const change = (g: ReviewFolder) => (g.proof === "in_way" ? "in_way" : g.kind === "delete" && g.proof === "different" ? "version" : g.kind);
-const CHANGE: Record<string, string> = { copy: "Copy", move: "Move", replace: "Replace", delete: "Erase", version: "Not a copy", release: "Release", conflict: "Vault newer", in_way: "In the way" };
+const CHANGE: Record<string, string> = { duplicate: "Duplicate", copy: "Copy", move: "Move", replace: "Replace", delete: "Erase", version: "Not a copy", release: "Release", conflict: "Vault newer", in_way: "In the way" };
 const FAULT: Record<string, string> = { changed: "changed since", in_way: "new file there", gone: "gone", moved: "moved", different: "not a copy", confirm: "confirm again" };
 
 /** A folder with the files the filter leaves. */
@@ -56,11 +58,12 @@ function plural(n: number, one: string): string {
 }
 const undecided = (s: string) => s === "pending" || s === "scheduled";
 const undoable = (s: string) => s === "approved" || s === "rejected" || s === "failed";
+/** Where a change that is not about duplicates leaves the file, and where it is now. */
+const ends = (g: ReviewFolder) => (g.kind === "delete" || g.kind === "release" ? g.places[1] : g.places[0]);
+const now = (g: ReviewFolder) => (g.kind === "copy" && g.proof !== "in_way" || g.kind === "move" ? g.places.slice(1) : g.places);
 
-export default function Review({ store, locationId, name, status, setStatus, routines, busy, act }: {
+export default function Review({ store, status, setStatus, routines, busy, act }: {
   store: Store;
-  locationId: string;
-  name: string;
   status: ActionStatus | "";
   setStatus: (s: ActionStatus | "") => void;
   routines: Routine[];
@@ -68,6 +71,7 @@ export default function Review({ store, locationId, name, status, setStatus, rou
   act: (fn: () => Promise<unknown>) => Promise<void>;
 }) {
   const [folders, setFolders] = useState<ReviewFolder[] | null>(null);
+  const [rooms, setRooms] = useState<DriveRoom[]>([]);
   const [text, setText] = useState("");
   const [narrow, setNarrow] = useState<Narrow>(NOTHING);
   const [small, setSmall] = useState(() => { const v = Number(localStorage.getItem(SMALL_KEY) ?? 1); return SMALL.includes(v) ? v : 1; });
@@ -87,16 +91,23 @@ export default function Review({ store, locationId, name, status, setStatus, rou
   const load = useCallback(async () => {
     const n = ++asked.current;
     try {
-      const f = await api.reviewFolders(locationId, status);
-      if (n === asked.current) setFolders(f);
+      const r = await api.reviewFolders(status);
+      if (n === asked.current) { setFolders(r.folders); setRooms(r.rooms); }
     } catch (e) {
       store.toast(errorText(e), "error");
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [locationId, status]);
+  }, [status]);
   useEffect(() => { void load(); }, [load, store.plan]);
-  useEffect(() => { setTicked(new Set()); setLimits({}); anchor.current = null; }, [locationId, status]);
-  useEffect(() => { setFolders(null); setNarrow(NOTHING); setOpen(new Set()); }, [locationId]);
+  useEffect(() => { setTicked(new Set()); setLimits({}); anchor.current = null; }, [status]);
+  // Asked for from another page: that drive's part of the list.
+  useEffect(() => {
+    if (!store.focusVault) return;
+    setText("");
+    setNarrow({ ...NOTHING, drives: [store.focusVault] });
+    store.setFocusVault(null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [store.focusVault]);
 
   useEffect(() => {
     const onFind = () => { input.current?.focus(); input.current?.select(); };
@@ -118,11 +129,11 @@ export default function Review({ store, locationId, name, status, setStatus, rou
     const out: View[] = [];
     for (const g of folders ?? []) {
       if (narrow.changes.length && !narrow.changes.includes(change(g))) continue;
-      if (narrow.others.length && !narrow.others.includes(g.other_location_id)) continue;
-      const above = `${g.folder}/ ${g.other_folder}/ `.toLowerCase();
+      if (narrow.drives.length && !g.places.some((p) => narrow.drives.includes(p.location_id))) continue;
+      const above = g.places.map((p) => `${p.folder}/ `).join("").toLowerCase();
       const files = words.length === 0 && narrow.families.length === 0 ? g.files : g.files.filter((f) => {
         if (narrow.families.length && !narrow.families.includes(f.family)) return false;
-        const hay = `${above}${f.name} ${f.other ?? ""}`.toLowerCase();
+        const hay = `${above}${f.name} ${f.names.join(" ")}`.toLowerCase();
         return words.every((w) => hay.includes(w));
       });
       if (files.length) out.push({ g, files, ids: files.map((f) => f.id), bytes: files.reduce((s, f) => s + f.size, 0) });
@@ -131,9 +142,9 @@ export default function Review({ store, locationId, name, status, setStatus, rou
   }, [folders, text, narrow]);
 
   const sorted = useMemo(() => sortBy(views, sorter.sort, {
-    change: (v) => CHANGE[change(v.g)] ?? v.g.kind,
-    folder: (v) => v.g.folder,
-    other: (v) => `${v.g.other_name} ${v.g.other_folder}`,
+    folder: (v) => v.g.places[0].folder,
+    on: (v) => now(v.g).map((p) => p.name).join(" "),
+    keep: (v) => (v.g.kind === "duplicate" ? v.g.places[v.g.stays]?.name : ends(v.g)?.name),
     files: (v) => v.files.length,
     size: (v) => v.bytes,
   }), [views, sorter.sort]);
@@ -197,6 +208,8 @@ export default function Review({ store, locationId, name, status, setStatus, rou
     return m;
   }, [views]);
   const all = info.size;
+  /** Every change behind these decisions. */
+  const full = (ids: number[]) => ids.flatMap((id) => [id, ...(info.get(id)?.f.more ?? [])]);
   const chosen = useMemo(() => [...ticked].filter((id) => info.has(id)), [ticked, info]);
   const chosenFolders = useMemo(() => new Set(chosen.map((id) => info.get(id)!.g.key)).size, [chosen, info]);
   const chosenBytes = useMemo(() => chosen.reduce((s, id) => s + info.get(id)!.f.size, 0), [chosen, info]);
@@ -229,20 +242,56 @@ export default function Review({ store, locationId, name, status, setStatus, rou
     const left = fits.length - go.length;
     if (left > 0) store.toast(`${plural(left, "file")} left for you: decide ${left === 1 ? "it on its" : "them on their"} own row.`, "info");
     if (go.length === 0) return;
-    void act(() => api.setActionsStatus(go, to)).then(() => set(go, false));
+    void act(() => api.setActionsStatus(full(go), to)).then(() => set(go, false));
   };
-  const swappable = (ids: number[]) => ids.filter((id) => {
+  /** Duplicates among them that can still be decided. */
+  const movable = (ids: number[]) => ids.filter((id) => {
     const x = info.get(id);
-    return !!x && x.g.kind === "delete" && !x.g.careful && x.f.status !== "done" && x.f.status !== "void";
+    return !!x && x.g.kind === "duplicate" && x.f.status !== "done" && x.f.status !== "void";
   });
-  const swap = (ids: number[]) => {
-    const go = swappable(ids);
-    if (!go.length) return;
-    const others = [...new Set(go.map((id) => info.get(id)!.g.other_name))];
+  const keep = (ids: number[], drive: string | null, folder: string | null, name: string) => {
     void act(async () => {
-      const n = await api.swapActions(go);
-      store.toast(`${name} keeps ${plural(n, "file")}; ${n === 1 ? "the copy" : "the copies"} on ${others.join(" and ")} ${n === 1 ? "is" : "are"} approved to go instead.`, "success");
-    }).then(() => set(go, false));
+      const t = keptText(await api.keepOn(full(ids), drive, folder), name, status === "pending" ? "" : "Approve under Show: Waiting.");
+      store.toast(t.text, t.kind);
+    }).then(() => set(ids, false));
+  };
+  const keepAll = (ids: number[]) => void act(() => api.setActionsStatus(full(ids), "rejected")).then(() => set(ids, false));
+  /** Bytes a vault still has to get to keep all of these. */
+  const need = (ids: number[], drive: string) => ids.reduce((s, id) => { const x = info.get(id)!; return x.g.places.some((p) => p.location_id === drive) ? s : s + x.f.size; }, 0);
+  const pick = (ids: number[], value: string, g: ReviewFolder | null) => {
+    if (value === "all") keepAll(ids);
+    else if (value === "best") keep(ids, null, null, "The recommended drive");
+    else {
+      const p = value.startsWith("#") ? g?.places[Number(value.slice(1))] : undefined;
+      const id = p?.location_id ?? value;
+      const twice = !!p && g!.places.filter((x) => x.location_id === id).length > 1;
+      keep(ids, id, twice ? p!.folder : null, p?.name ?? rooms.find((r) => r.location_id === id)?.name ?? "The drive");
+    }
+  };
+  const EVERY: Choice = { value: "all", label: "All of them, erase nothing" };
+  /** The choices for one row: where the files are, then the other vaults. */
+  const choices = (ids: number[], g: ReviewFolder): Choice[] => [
+    ...g.places.map((p, i) => {
+      const twin = g.places.find((x) => x !== p && x.location_id === p.location_id);
+      const s = twin && shortName(p.folder, twin.folder);
+      return { value: `#${i}`, label: `${p.name}${s ? ` › ${s.name}${s.hint ? ` in ${s.hint}` : ""}` : ""}${p.coming ? " (copied first)" : i === g.recommended ? " (recommended)" : ""}` };
+    }),
+    ...rooms.filter((r) => !g.places.some((p) => p.location_id === r.location_id)).map((r) => driveChoice(r, need(ids, r.location_id))),
+    EVERY,
+  ];
+  /** For many rows at once. */
+  const many = (ids: number[]): Choice[] => [{ value: "best", label: "The recommended drive" }, ...rooms.map((r) => driveChoice(r, need(ids, r.location_id))), EVERY];
+  /** The menu of a row; null where there is nothing to choose. */
+  const keeper = (r: Row, g: ReviewFolder | null) => {
+    const own = movable(r.ids);
+    if (!own.length) return null;
+    const ids = movable(part(r));
+    const files = own.map((id) => info.get(id)!);
+    const same = <T,>(of: (x: (typeof files)[number]) => T): T | null => (files.every((x) => of(x) === of(files[0])) ? of(files[0]) : null);
+    const kept = files.every((x) => x.f.status === "rejected");
+    const value = kept ? "all" : g ? `#${same((x) => x.f.stays) ?? -1}` : same((x) => x.g.places[x.f.stays]?.location_id) ?? "";
+    const coming = !!g && !kept && !!g.places[same((x) => x.f.stays) ?? -1]?.coming;
+    return <KeepSelect value={value} placeholder="Mixed" choices={g ? choices(ids, g) : many(ids)} disabled={busy || !ids.length} title={coming ? "Copied there and read back first; only then the old ones go to the trash" : kept ? "Every copy stays" : "The others go to their drive's trash, once you approve"} onPick={(v) => pick(ids, v, g)} />;
   };
   const reveal = (loc: string, rel: string) => api.revealIn(loc, rel).catch((e) => store.toast(errorText(e), "error"));
   const online = (loc: string) => !!locationById(store, loc)?.online;
@@ -253,28 +302,31 @@ export default function Review({ store, locationId, name, status, setStatus, rou
     return t.length > 0 && t.length < r.ids.length ? t : r.ids;
   };
 
+  /** A row's path in one of its places. */
+  const at = (r: Row, g: ReviewFolder, i: number) => join(g.places[i].folder, r.t === "file" ? r.f.names[i] ?? r.f.name : r.t === "sub" ? r.name : "");
+
   const menuFor = (e: ReactMouseEvent, r: Row) => {
     if (r.t === "more") return;
     // Right-click on a ticked row speaks for everything ticked, else for the row.
-    const many = r.ids.every((id) => ticked.has(id)) && chosen.length > r.ids.length;
-    const ids = many ? chosen : part(r);
+    const wide = r.ids.every((id) => ticked.has(id)) && chosen.length > r.ids.length;
+    const ids = wide ? chosen : part(r);
     const has = (p: (s: string) => boolean) => ids.some((id) => p(info.get(id)?.f.status ?? ""));
     const n = ids.length > 1 ? ` ${formatCount(ids.length)}` : "";
     const g = r.t === "folder" || r.t === "sub" || r.t === "file" ? r.v.g : null;
-    const own = !many && (r.t !== "bundle");
+    const own = !wide && (r.t !== "bundle");
     const items: MenuItem[] = [
       { label: `Approve${n}`, primary: true, disabled: busy || !has(undecided), onClick: () => decide(ids, "approved", own) },
       { label: `Reject${n}`, disabled: busy || !has(undecided), onClick: () => decide(ids, "rejected", own) },
       { label: `Undo${n}`, disabled: busy || !has(undoable), onClick: () => decide(ids, "pending", own) },
     ];
-    if (swappable(ids).length) items.push("-", { label: `Keep ${name}'s, erase the other`, disabled: busy, onClick: () => swap(ids) });
+    const dups = movable(ids);
+    if (dups.length) {
+      const one = wide ? null : g;
+      items.push("-", ...(one ? choices(dups, one) : many(dups)).map((c) => ({ label: `Keep on ${c.label}`.replace("on All of them", "all of them").replace("on The rec", "on the rec"), disabled: busy || c.disabled, onClick: () => pick(dups, c.value, one) })));
+    }
     if (g) {
-      const at = r.t === "file" ? r.f.name : r.t === "sub" ? r.name : "";
-      const there = r.t === "file" ? r.f.other ?? r.f.name : r.t === "sub" ? r.name : "";
-      items.push("-",
-        { label: `Open on ${name}`, disabled: !online(locationId), onClick: () => reveal(locationId, join(g.folder, at)) },
-        { label: `Open on ${g.other_name || "the other drive"}`, disabled: !online(g.other_location_id), onClick: () => reveal(g.other_location_id, join(g.other_folder, there)) },
-        { label: "Copy path", onClick: () => void navigator.clipboard?.writeText(`${locationById(store, locationId)?.root_path.replace(/\\$/, "") ?? ""}\\${join(g.folder, at).replace(/\//g, "\\")}`) });
+      items.push("-", ...g.places.filter((p) => !p.coming).map((p) => ({ label: `Open on ${p.name}`, disabled: !online(p.location_id), onClick: () => reveal(p.location_id, at(r, g, g.places.indexOf(p))) })));
+      items.push({ label: "Copy path", onClick: () => void navigator.clipboard?.writeText(`${locationById(store, g.places[0].location_id)?.root_path.replace(/\\$/, "") ?? ""}\\${at(r, g, 0).replace(/\//g, "\\")}`) });
     }
     ctx.open(e, items);
   };
@@ -302,9 +354,17 @@ export default function Review({ store, locationId, name, status, setStatus, rou
       <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round" strokeLinecap="round" aria-hidden="true"><path d="M6.5 3.5H2.5v9h11v-4" /><path d="M9.5 2.5h4v4M13.2 2.8 8 8" /></svg>
     </button>
   );
-  const path = (rel: string) => {
+  const path = (g: ReviewFolder) => {
+    const rel = g.places[0].folder;
     const cut = rel.lastIndexOf("/");
-    return <span className="rv-path" title={rel || "Top of the drive"}><b>{rel ? rel.slice(cut + 1) : "Top of the drive"}</b>{cut > 0 && <span className="rv-dim"><bdi>{rel.slice(0, cut)}</bdi></span>}</span>;
+    return <span className="rv-path" title={g.places.map((p) => `${p.name}: ${p.folder || "top of the drive"}`).join("\n")}><b>{rel ? rel.slice(cut + 1) : "Top of the drive"}</b>{cut > 0 && <span className="rv-dim"><bdi>{rel.slice(0, cut)}</bdi></span>}</span>;
+  };
+  /** The drives a row's files are on now. */
+  const on = (g: ReviewFolder) => {
+    const names = new Map<string, number>();
+    for (const p of now(g)) if (!p.coming) names.set(p.name, (names.get(p.name) ?? 0) + 1);
+    const text = [...names].map(([n, x]) => (x > 1 ? `${n} ×${x}` : n)).join(", ");
+    return <span className="ellipsis" title={g.places.filter((p) => !p.coming).map((p) => `${p.name}: ${p.folder || "top of the drive"}`).join("\n")}>{text}</span>;
   };
   const chev = (key: string) => <button type="button" className="rv-chev" aria-expanded={open.has(key)} aria-label={open.has(key) ? "Close" : "Open"} onClick={() => toggle(key)}><span className={`chev ${open.has(key) ? "open" : ""}`}>▶</span></button>;
   const buttons = (r: Row, g: ReviewFolder | null) => {
@@ -314,6 +374,7 @@ export default function Review({ store, locationId, name, status, setStatus, rou
     const inWay = g?.proof === "in_way";
     const newer = g?.kind === "conflict" || inWay;
     const version = g?.kind === "delete" && g.proof === "different";
+    const name = g?.places[0].name ?? "the drive";
     const theirs = inWay ? `a different file on ${name}` : "the vault's newer copy";
     if (st.some(undecided)) return (
       <>
@@ -327,9 +388,9 @@ export default function Review({ store, locationId, name, status, setStatus, rou
 
   const draw = (r: Row) => {
     if (r.t === "more") return (
-      <tr key={`m${r.key}`} className="rv-more"><td /><td /><td colSpan={5}><button className="link-btn small" onClick={() => setLimits((l) => ({ ...l, [r.key]: (l[r.key] ?? PAGE) + PAGE * 5 }))}>Show more ({formatCount(r.left)} left)</button></td></tr>
+      <tr key={`m${r.key}`} className="rv-more"><td /><td colSpan={6}><button className="link-btn small" onClick={() => setLimits((l) => ({ ...l, [r.key]: (l[r.key] ?? PAGE) + PAGE * 5 }))}>Show more ({formatCount(r.left)} left)</button></td></tr>
     );
-    const on = r.ids.length > 0 && r.ids.every((id) => ticked.has(id));
+    const sel = r.ids.length > 0 && r.ids.every((id) => ticked.has(id));
     const common = { onClick: (e: ReactMouseEvent) => onRow(e, r), onContextMenu: (e: ReactMouseEvent) => menuFor(e, r) };
     if (r.t === "routine") return (
       <tr key={r.key} className="routine-group" {...common}>
@@ -339,10 +400,10 @@ export default function Review({ store, locationId, name, status, setStatus, rou
       </tr>
     );
     if (r.t === "bundle") return (
-      <tr key={r.key} className={`rv-row ${on ? "sel" : ""}`} {...common}>
+      <tr key={r.key} className={`rv-row ${sel ? "sel" : ""}`} {...common}>
         <td className="sel-col">{box(r, "Tick the small folders")}</td>
-        <td><span className="tag">Small</span></td>
         <td colSpan={2}><div className="rv-cell">{chev(r.key)}<span className="rv-path"><b>{plural(r.views.length, "small folder")}</b><span className="muted">{smallLabel(small).replace("Under", "under")} each</span></span></div></td>
+        <td>{keeper(r, null)}</td>
         <td className="right nowrap">{formatCount(r.ids.length)}</td>
         <td className="right nowrap">{formatBytes(r.bytes)}</td>
         <td className="rv-act">{buttons(r, null)}</td>
@@ -354,11 +415,10 @@ export default function Review({ store, locationId, name, status, setStatus, rou
       const f = r.f;
       const why = f.note ?? f.reason;
       return (
-        <tr key={r.key} className={`rv-file ${on ? "sel" : ""}`} {...common}>
+        <tr key={r.key} className={`rv-file ${sel ? "sel" : ""}`} {...common}>
           <td className="sel-col">{box(r, r.label)}</td>
-          <td />
-          <td><div className="rv-cell" style={pad}><span className="rv-gap" /><span className="ellipsis" title={join(g.folder, f.name)}>{r.label}</span>{openBtn(locationId, join(g.folder, f.name), name)}</div></td>
-          <td><div className="rv-cell"><span className="ellipsis muted" title={why ?? join(g.other_folder, f.other ?? f.name)}>{why ?? f.other ?? ""}</span>{g.other_location_id && openBtn(g.other_location_id, join(g.other_folder, f.other ?? f.name), g.other_name)}</div></td>
+          <td colSpan={2}><div className="rv-cell" style={pad}><span className="rv-gap" /><span className="ellipsis" title={g.places.map((p, i) => `${p.name}: ${at(r, g, i)}`).join("\n")}>{r.label}{why && <span className="muted small"> · {why}</span>}</span>{g.places.map((p, i) => !p.coming && openBtn(p.location_id, at(r, g, i), p.name))}</div></td>
+          <td className={f.stays !== g.stays ? "" : "rv-quiet"}>{keeper(r, g)}</td>
           <td className="right small nowrap">{status === "" && <span className={`status status-${f.status}`}>{f.status === "pending" ? "Waiting" : actionStatusLabel(f.status)}</span>}{f.status === "done" && status !== "" && <span className="muted" title={formatDate(f.updated_at)}>{formatDate(f.updated_at).split(" ")[0]}</span>}</td>
           <td className="right nowrap">{formatBytes(f.size)}</td>
           <td className="rv-act">{buttons(r, g)}</td>
@@ -366,48 +426,71 @@ export default function Review({ store, locationId, name, status, setStatus, rou
       );
     }
     if (r.t === "sub") return (
-      <tr key={r.key} className={`rv-row ${on ? "sel" : ""}`} {...common}>
+      <tr key={r.key} className={`rv-row ${sel ? "sel" : ""}`} {...common}>
         <td className="sel-col">{box(r, r.name)}</td>
-        <td />
-        <td><div className="rv-cell" style={pad}>{chev(r.key)}<span className="ellipsis" title={r.name}>{r.name}</span>{openBtn(locationId, join(g.folder, r.name), name)}</div></td>
-        <td />
+        <td colSpan={2}><div className="rv-cell" style={pad}>{chev(r.key)}<span className="ellipsis" title={r.name}>{r.name}</span></div></td>
+        <td className="rv-quiet">{keeper(r, g)}</td>
         <td className="right nowrap">{formatCount(r.ids.length)}</td>
         <td className="right nowrap">{formatBytes(r.bytes)}</td>
         <td className="rv-act">{buttons(r, g)}</td>
       </tr>
     );
-    const full = r.v.files.length === g.files.length;
-    const turn = swappable(part(r));
+    const every = r.v.files.length === g.files.length;
     const kind = change(g);
     const faults = r.v.files.filter((f) => f.fault);
-    const likely = g.kind === "delete" && g.proof === "likely";
+    const likely = g.kind === "duplicate" && g.proof === "likely";
+    const most = Math.max(0, ...g.places.map((p) => p.files));
+    const goal = ends(g);
     return (
-      <tr key={r.key} className={`rv-row ${on ? "sel" : ""}`} {...common}>
-        <td className="sel-col">{box(r, g.folder || "Top of the drive")}</td>
-        <td><span className={`tag tag-${g.kind}`} title={g.reason || undefined}>{CHANGE[kind] ?? kind}</span></td>
-        <td><div className="rv-cell" style={pad}>{chev(r.key)}{path(g.folder)}{full && g.whole && !(g.same && likely) && <span className={`rv-mark ${g.same ? "same" : ""}`} title={g.same ? "Both folders hold exactly the same files" : "Every file in this folder is also on the other side; the folder there holds more, or other names"}>{g.same ? "identical" : "whole folder"}</span>}{likely && <span className="rv-mark" title="Same size, start and end. Both are read in full before anything is erased.">likely the same</span>}{faults.length > 0 && <span className="rv-mark warn" title={[...new Set(faults.map((f) => f.note ?? ""))].slice(0, 6).join("\n")}>{FAULT[faults[0].fault!] ?? "check again"}</span>}{openBtn(locationId, g.folder, name)}</div></td>
-        <td><div className="rv-cell">{g.other_name && <span className="rv-drive" title={g.kind === "delete" || g.kind === "release" ? "The copy that stays" : "Where it comes from"}>{g.other_name}</span>}{path(g.other_folder)}{turn.length > 0 && <button type="button" className="rv-open" disabled={busy} aria-label="Keep the other one" title={`Keep the one on ${name}, erase this one`} onClick={() => swap(part(r))}><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round" strokeLinecap="round" aria-hidden="true"><path d="M2.5 5.5h10M10 3l2.5 2.5L10 8M13.5 10.5h-10M6 8l-2.5 2.5L6 13" /></svg></button>}{g.other_location_id && openBtn(g.other_location_id, g.other_folder, g.other_name)}</div></td>
-        <td className="right nowrap" title={g.folder_files > 0 ? `${formatCount(r.v.files.length)} of the ${formatCount(g.folder_files)} files in this folder` : undefined}>{formatCount(r.v.files.length)}{g.folder_files > r.v.files.length && <span className="muted"> / {formatCount(g.folder_files)}</span>}</td>
-        <td className="right nowrap">{formatBytes(r.v.bytes)}</td>
-        <td className="rv-act">{buttons(r, g)}</td>
-      </tr>
+      <Fragment key={r.key}>
+        <tr className={`rv-row ${sel ? "sel" : ""}`} {...common}>
+          <td className="sel-col">{box(r, g.places[0].folder || "Top of the drive")}</td>
+          <td><div className="rv-cell" style={pad}>{chev(r.key)}{g.kind !== "duplicate" && <span className={`tag tag-${g.kind}`} title={g.reason || undefined}>{CHANGE[kind] ?? kind}</span>}{path(g)}{every && g.whole && !(g.same && likely) && <span className={`rv-mark ${g.same ? "same" : ""}`} title={g.same ? "These folders hold exactly the same files" : "One of these folders holds nothing else; another holds more, or has other names"}>{g.same ? "identical" : "whole folder"}</span>}{likely && <span className="rv-mark" title="Same size, start and end. Both are read in full before anything is erased.">likely the same</span>}{faults.length > 0 && <span className="rv-mark warn" title={[...new Set(faults.map((f) => f.note ?? ""))].slice(0, 6).join("\n")}>{FAULT[faults[0].fault!] ?? "check again"}</span>}</div></td>
+          <td className="small">{on(g)}</td>
+          <td>{g.kind === "duplicate" ? keeper(r, g) ?? <span className="small muted">{g.places[g.stays]?.name}</span> : goal && <span className="small ellipsis" title={`${goal.name}: ${goal.folder || "top of the drive"}`}>{kind === "version" ? `${goal.name}'s version` : goal.name}</span>}</td>
+          <td className="right nowrap" title={g.places.filter((p) => p.files > 0).map((p) => `${p.name}: ${formatCount(p.files)} files in the folder`).join("\n") || undefined}>{formatCount(r.v.files.length)}{most > r.v.files.length && <span className="muted"> / {formatCount(most)}</span>}</td>
+          <td className="right nowrap">{formatBytes(r.v.bytes)}</td>
+          <td className="rv-act">{buttons(r, g)}</td>
+        </tr>
+        {open.has(r.key) && (
+          <tr className="rv-places">
+            <td />
+            <td colSpan={6}>
+              <div className="dup-paths" style={{ marginLeft: r.depth * 18 + 22 }}>
+                {g.places.map((p, i) => (
+                  <Fragment key={i}>
+                    <span className="muted">{p.name}</span>
+                    <span className="dup-path">{p.folder || "Top of the drive"}{p.coming && <span className="muted small"> · copied there first</span>}</span>
+                    {p.coming ? <span /> : openBtn(p.location_id, p.folder, p.name)}
+                  </Fragment>
+                ))}
+              </div>
+            </td>
+          </tr>
+        )}
+      </Fragment>
     );
   };
 
   // --- filters in use, as tokens
   const kinds = [...new Set((folders ?? []).map(change))];
-  const drives = new Map((folders ?? []).filter((g) => g.other_location_id).map((g) => [g.other_location_id, g.other_name]));
+  const drives = new Map((folders ?? []).flatMap((g) => g.places.map((p) => [p.location_id, p.name] as const)));
   const families = [...new Set((folders ?? []).flatMap((g) => g.files.map((f) => f.family)))];
   const tokens = [
     { key: "c", text: narrow.changes.map((k) => CHANGE[k] ?? k).join(", "), clear: { ...narrow, changes: [] } },
-    { key: "o", text: narrow.others.map((o) => drives.get(o) ?? "?").join(", "), clear: { ...narrow, others: [] } },
+    { key: "o", text: narrow.drives.map((d) => drives.get(d) ?? locationById(store, d)?.name ?? "?").join(", "), clear: { ...narrow, drives: [] } },
     { key: "f", text: narrow.families.map((f) => FAMILY_LABEL[f]).join(", "), clear: { ...narrow, families: [] } },
   ].filter((t) => t.text);
   const opt = (key: string, label: string, on: boolean, click: () => void) => <button key={key} type="button" className={`fopt ${on ? "on" : ""}`} aria-pressed={on} onClick={click}>{label}</button>;
   const some = chosen.length > 0;
+  /** The bar speaks for the ticked files, or for everything shown. */
+  const target = some ? chosen : [...info.keys()];
+  const waiting = target.some((id) => undecided(info.get(id)!.f.status));
+  const dups = some ? movable(chosen) : [];
 
   return (
     <div className="subpanel review" ref={root} tabIndex={-1} onKeyDown={onKey}>
+      <Rooms rooms={rooms} />
       <div className="rv-top">
         <div className="findbar" ref={bar}>
           <div className="findbox">
@@ -422,8 +505,8 @@ export default function Review({ store, locationId, name, status, setStatus, rou
             <div className="fpanel" role="dialog" aria-label="Filters">
               <span className="fpanel-l">Change</span>
               <div>{kinds.map((k) => opt(k, CHANGE[k] ?? k, narrow.changes.includes(k), () => setNarrow({ ...narrow, changes: flip(narrow.changes, k) })))}</div>
-              <span className="fpanel-l">Other drive</span>
-              <div>{[...drives].map(([id, n]) => opt(id, n, narrow.others.includes(id), () => setNarrow({ ...narrow, others: flip(narrow.others, id) })))}</div>
+              <span className="fpanel-l">Drive</span>
+              <div>{[...drives].map(([id, n]) => opt(id, n, narrow.drives.includes(id), () => setNarrow({ ...narrow, drives: flip(narrow.drives, id) })))}</div>
               <span className="fpanel-l">Kind</span>
               <div>{families.map((f) => opt(f, FAMILY_LABEL[f], narrow.families.includes(f), () => setNarrow({ ...narrow, families: flip(narrow.families, f) })))}</div>
             </div>
@@ -442,24 +525,25 @@ export default function Review({ store, locationId, name, status, setStatus, rou
         </span>
         <span className="rv-bulk">
           {some && <button className="btn btn-sm btn-ghost" title="Esc" onClick={() => setTicked(new Set())}>Clear</button>}
-          {status === "void" && all > 0 && <button className="btn btn-sm btn-ghost" disabled={busy} title="Take them off this list; no file is touched" onClick={() => void act(() => api.clearVoid(locationId))}>Clear the list</button>}
+          {status === "void" && all > 0 && <button className="btn btn-sm btn-ghost" disabled={busy} title="Take them off this list; no file is touched" onClick={() => void act(() => api.clearVoid())}>Clear the list</button>}
           {chosen.some((id) => undoable(info.get(id)!.f.status)) && <button className="btn btn-sm btn-ghost" disabled={busy} onClick={() => decide(chosen, "pending", false)}>Undo</button>}
-          <button className="btn btn-sm" disabled={busy || !chosen.some((id) => undecided(info.get(id)!.f.status))} onClick={() => decide(chosen, "rejected", false)}>Reject ticked</button>
-          <button className="btn btn-sm btn-primary" disabled={busy || !chosen.some((id) => undecided(info.get(id)!.f.status))} onClick={() => decide(chosen, "approved", false)}>Approve ticked</button>
+          {dups.length > 0 && <KeepSelect value="" placeholder="Keep on…" choices={many(dups)} disabled={busy} title={`Which drive keeps the ${plural(dups.length, "ticked duplicate")}`} onPick={(v) => pick(dups, v, null)} />}
+          {(some || waiting) && <button className="btn btn-sm" disabled={busy || !waiting} title={some ? undefined : "Everything shown: nothing is copied or erased"} onClick={() => decide(target, "rejected", false)}>Reject {some ? "ticked" : "all"}</button>}
+          {(some || waiting) && <button className="btn btn-sm btn-primary" disabled={busy || !waiting} title={some ? undefined : "Everything shown but the careful ones: a newer copy on the vault, a different file in the way, or the erase of another version"} onClick={() => decide(target, "approved", false)}>Approve {some ? "ticked" : "all"}</button>}
         </span>
       </div>
       {folders === null ? (
         <div className="small muted">Loading…</div>
       ) : rows.length === 0 ? (
-        <Empty title={folders.length > 0 ? "No match" : status === "pending" ? "Nothing waiting for this drive" : "Nothing here"} />
+        <Empty title={folders.length > 0 ? "No match" : status === "pending" ? "Nothing waiting" : "Nothing here"} />
       ) : (
         <table className="table compact review-table">
           <thead>
             <tr>
               <th className="sel-col"><input type="checkbox" aria-label="Tick everything shown" title="Everything shown (Ctrl+A)" checked={all > 0 && chosen.length === all} ref={(el) => { if (el) el.indeterminate = some && chosen.length < all; }} onChange={() => (chosen.length === all ? setTicked(new Set()) : set([...info.keys()], true))} /></th>
-              <Th col="change" s={sorter}>Change</Th>
-              <Th col="folder" s={sorter}>On {name}</Th>
-              <Th col="other" s={sorter}>Stays on / from</Th>
+              <Th col="folder" s={sorter}>Folder</Th>
+              <Th col="on" s={sorter} title="The drives that have it now">On</Th>
+              <Th col="keep" s={sorter} title="The drive that has it afterwards. Of duplicates the other copies go to the trash">Keep on</Th>
               <Th col="files" s={sorter} className="right">Files</Th>
               <Th col="size" s={sorter} className="right">Size</Th>
               <th />

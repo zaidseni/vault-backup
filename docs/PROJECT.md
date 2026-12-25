@@ -144,12 +144,20 @@ Every step except the last works from the record, so it needs no drive: deciding
 
 For two copies of the same file, the first of these that decides (`keep.rs`):
 
-1. what the user chose for those two folders;
-2. the vault the folder is assigned to;
-3. the user's *Keep on* order of vaults;
-4. the copy outside `Unprocessed`, then the shortest path, then the oldest or the newest.
+1. what the user chose under *Keep on* for these files, then for those two folders;
+2. an erase already approved (new counts or free space never turn it around);
+3. the vault the folder is assigned to;
+4. the user's *Keep on* order of vaults;
+5. the copy outside `Unprocessed`;
+6. the fuller folder, so that folders stay together;
+7. the fuller vault that still has 15% free, so that one is filled before the next; when none has, the one with more left;
+8. the shortest path, then the oldest or the newest.
+
+From 3 on it is the app's recommendation, the default of the *Keep on* menu.
 
 Changing a choice withdraws open erases the other way round, so the two sides never erase each other's copy. What is known of two copies is always shown: **identical** (checksums match), **likely the same** (size, start and end match; read in full before an erase) or **different versions** (never proposed, never part of "approve all"). A file that turns up where a planned copy should go takes its own click too.
+
+**Keep on a drive that has no copy yet** (`keep_on.rs`): the files are copied there first, to the same path, if they fit by the space on record less what is already planned to go there. What goes to a trash frees nothing until the trash is emptied, so it does not count. Until the new copy has arrived and was read back, no erase of the old ones exists. Then the approval of the copy covers them: on drives that are here and scanned they go at once, elsewhere they wait, approved. Each is still compared in full first. A place taken by another file is never touched; those files stay as they were. If the file got there some other way, the erases are asked about.
 
 ### A backup session (vault connected)
 
@@ -168,7 +176,7 @@ Changing a choice withdraws open erases the other way round, so the two sides ne
 | `layout` | Standard folders; sweep inside `to Backup`; untouchable system files. |
 | `scan` | Walks a drive, records files, looks for likely duplicates by size and both ends, checksums on deep scans. Never prunes on a suspicious result. |
 | `plan` | The planner above. Pure function of the catalog, fully unit-tested. |
-| `keep`, `library` | Which copy stays; duplicates and versions for Find. |
+| `keep`, `keep_on`, `library` | Which copy stays; the *Keep on* choice, with a copy to another drive first; duplicates and versions for Find. |
 | `planned`, `approvals`, `ready`, `fresh` | Copies planned by hand; what an approval was given for; what can be done now and the notice; which drives were scanned since they were connected. |
 | `apply` | Executes approved changes with temp-file copy, checksum verification and trash moves. |
 | `schedule` (new) | Computes the next recommendation date, builds the recommendation, raises notifications. |
@@ -184,10 +192,10 @@ Why Rust + Tauri: file hashing and walking millions of files need native speed a
 |---|---|
 | **Overview** | Next recommendation date; "what a backup session needs now": which vault, which device or staging drive, how many files and bytes; drives connected; last sessions. |
 | **Drives & vaults** | Every known drive with role, online status, free space, last scan, last session; change role; scan; check folders; safe disconnect. |
-| **Pending changes** | Per vault or staging drive: the proposals with reasons; approve / reject / undo; apply with progress. |
+| **Pending changes** | One list for all drives, one row per folder with every drive it is on. *Keep on* picks the drive that keeps it (the recommended one by default, another vault with what it would leave free, or all of them); approve / reject / undo; apply with progress. |
 | **Sessions** (new) | History of backup sessions and the Sunday recommendations. |
 | **Catalog** | Search across all records, online or not: "where is this file?" |
-| **Duplicates** | Same content across and within drives, one short line per pair of folders; a click brings the whole paths and the files. Filters (kind, type, size, date, drive, folder, match, asked) and ticks on rows or single files say what the bar acts on; an erase asked for there never covers a file the filters hide. |
+| **Duplicates** | Same content across and within drives, one short line per pair of folders; a click brings the whole paths and the files. Filters (kind, type, size, date, drive, folder, match, asked) and ticks on rows or single files say what the bar acts on; an erase asked for there never covers a file the filters hide. The same *Keep on* menu per row and for the ticked ones. |
 | **Settings** (new) | Schedule, start with Windows, trash retention, exclusions. |
 
 Prompts (modal, one at a time): new drive role, scan now, what the connected drives allow, record updated / eject failed, catalog reset.
@@ -199,6 +207,7 @@ Prompts (modal, one at a time): new drive role, scan now, what the connected dri
 - `scans`: location, started, finished, files, bytes, deep, status, error.
 - `actions` (pending changes): kind, target location, target path, source location, source path, reason, status, decided at, result, error, what is known of the two files, and the size, date and checksum of both when it was approved.
 - `keep_pairs`: two folders and the one that keeps its copies.
+- `keep_files`: the same file by file; `fetch` while the copy that stays has yet to be made.
 - `sessions` (new): vault, started, finished, copied, replaced, erased, bytes, failures.
 - `schedule` (new): rule (1st and 3rd Sunday), last recommendation, last dismissed.
 - `folder_vaults` (new): standard folder → assigned vault (the remembered default per folder).

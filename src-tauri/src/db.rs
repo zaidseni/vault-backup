@@ -126,6 +126,15 @@ CREATE TABLE IF NOT EXISTS keep_pairs (
     other_folder TEXT NOT NULL COLLATE NOCASE,
     PRIMARY KEY(keep_location_id, keep_folder, other_location_id, other_folder)
 );
+CREATE TABLE IF NOT EXISTS keep_files (
+    keep_location_id TEXT NOT NULL,
+    keep_rel TEXT NOT NULL COLLATE NOCASE,
+    other_location_id TEXT NOT NULL,
+    other_rel TEXT NOT NULL COLLATE NOCASE,
+    fetch INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(keep_location_id, keep_rel, other_location_id, other_rel)
+);
+CREATE INDEX IF NOT EXISTS idx_keep_files_other ON keep_files(other_location_id, other_rel);
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -653,6 +662,7 @@ pub fn delete_location(c: &Connection, id: &str) -> Result<()> {
     c.execute("DELETE FROM role_history WHERE location_id=?1", params![id])?;
     c.execute("DELETE FROM folder_vaults WHERE location_id=?1", params![id])?;
     c.execute("DELETE FROM keep_pairs WHERE keep_location_id=?1 OR other_location_id=?1", params![id])?;
+    c.execute("DELETE FROM keep_files WHERE keep_location_id=?1 OR other_location_id=?1", params![id])?;
     c.execute("DELETE FROM rules WHERE device_location_id=?1", params![id])?;
     c.execute("UPDATE rules SET vault_location_id=NULL, reason='The vault was removed' WHERE vault_location_id=?1", params![id])?;
     // Work nobody can do any more; what was done stays as history.

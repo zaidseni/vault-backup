@@ -379,10 +379,12 @@ export interface ReadyReport {
 
 export interface ReviewFile {
   id: number;
-  /** Path below the row's folder. */
+  /** The other changes this decision is made of. */
+  more: number[];
+  /** Path below the row's folder in the first place. */
   name: string;
-  /** Its path below the other folder, when that differs. */
-  other: string | null;
+  /** The same in every place, when they differ. */
+  names: string[];
   size: number;
   family: Family;
   status: ActionStatus;
@@ -390,28 +392,61 @@ export interface ReviewFile {
   fault: Fault | null;
   reason: string | null;
   updated_at: string;
+  stays: number;
+}
+
+export interface ReviewPlace {
+  location_id: string;
+  name: string;
+  folder: string;
+  /** For erases, how many files that folder holds in all (else 0). */
+  files: number;
+  /** Nothing there yet: the files are copied to it first. */
+  coming: boolean;
 }
 
 export interface ReviewFolder {
   key: string;
+  /** The change; "duplicate" for true copies of which one stays. */
   kind: string;
   /** Takes its own click: never part of a bulk approval. */
   careful: boolean;
   proof: Proof;
   routine_id: string | null;
-  folder: string;
-  /** For erases, how many files that folder holds in all (else 0). */
-  folder_files: number;
-  other_location_id: string;
-  other_name: string;
-  other_folder: string;
-  /** Every file of the folder goes. */
+  /** Of duplicates every place; else the target, then the other side. */
+  places: ReviewPlace[];
+  /** The place that keeps the files; -1 when they differ. */
+  stays: number;
+  recommended: number;
+  /** One of the places holds nothing but these files. */
   whole: boolean;
-  /** Both folders hold exactly the same files under the same names. */
+  /** All places hold exactly the same files under the same names. */
   same: boolean;
   reason: string;
   bytes: number;
   files: ReviewFile[];
+}
+
+/** Space on one vault as last seen; `incoming` is planned to go there. */
+export interface DriveRoom {
+  location_id: string;
+  name: string;
+  online: boolean;
+  total_bytes: number | null;
+  free_bytes: number | null;
+  incoming: number;
+}
+
+export interface ReviewList { folders: ReviewFolder[]; rooms: DriveRoom[] }
+
+/** What a "keep on" choice did. */
+export interface KeptOn {
+  files: number;
+  /** Copied to the chosen drive first. */
+  copies: number;
+  bytes: number;
+  /** Left as they were: another file has their place there. */
+  blocked: number;
 }
 
 export interface PlanSummary {
@@ -935,13 +970,6 @@ export interface DupPick {
   files?: string[] | null;
 }
 
-export interface KeepPair {
-  keep_id: string;
-  keep_folder: string;
-  other_id: string;
-  other_folder: string;
-}
-
 export interface DupType {
   ext: string;
   files: number;
@@ -997,6 +1025,8 @@ export interface DupPair {
   likely: number;
   /** You chose this side for these two folders. */
   chosen: boolean;
+  /** The drive these are copied to first; then neither side stays. */
+  going_to: string | null;
   proposed: number;
   proposed_bytes: number;
   rejected: number;
@@ -1146,10 +1176,11 @@ export const api = {
   decideVersions: (opts: DedupOptions, key: string, keep: "newer" | "a" | "b" | "both") => invoke<number>("decide_versions", { opts, key, keep }),
   keepRule: () => invoke<KeepRule>("keep_rule"),
   setKeepRule: (rule: KeepRule) => invoke<void>("set_keep_rule", { rule }),
-  /** For each two folders keep this side, or with `forget` follow the general rule again. */
-  keepFolders: (pairs: KeepPair[], forget = false) => invoke<void>("keep_folders", { pairs, forget }),
+  /** Where these are kept: "other" side, "recommended", or a drive's id (copied there first when it has none). */
+  dedupKeep: (opts: DedupOptions, picks: DupPick[], to: string) => invoke<KeptOn>("dedup_keep", { opts, picks, to }),
+  driveRooms: () => invoke<DriveRoom[]>("drive_rooms"),
   /** Take approvals that no longer hold off the list. */
-  clearVoid: (locationId: string) => invoke<number>("clear_void", { locationId }),
+  clearVoid: () => invoke<number>("clear_void", { locationId: null }),
 
 
   listRoutines: () => invoke<Routine[]>("list_routines"),
@@ -1180,10 +1211,10 @@ export const api = {
     invoke<DisconnectStart>("prepare_disconnect", { locationId, refresh, writing }),
   /** End a program the app just named as blocking an eject. */
   endBlocker: (pid: number) => invoke<string>("end_blocker", { pid }),
-  /** One drive's changes as folders. */
-  reviewFolders: (locationId: string, status?: ActionStatus | "") => invoke<ReviewFolder[]>("review_folders", { locationId, status: status || null }),
-  /** Keep the copies these erases would remove; erase the other ones instead. */
-  swapActions: (ids: number[]) => invoke<number>("swap_actions", { ids }),
+  /** The changes on all drives as folders, and the room on the vaults. */
+  reviewFolders: (status?: ActionStatus | "") => invoke<ReviewList>("review_folders", { status: status || null }),
+  /** Which drive keeps these files; none = the recommended one. `folder` when a drive has them twice. */
+  keepOn: (ids: number[], locationId: string | null, folder: string | null = null) => invoke<KeptOn>("keep_on", { ids, locationId, folder }),
   listActions: (status?: ActionStatus | "", locationId?: string | null, limit = 2000) =>
     invoke<Action[]>("list_actions", { status: status || null, locationId: locationId ?? null, limit }),
   setActionsStatus: (ids: number[], status: "pending" | "approved" | "rejected") =>

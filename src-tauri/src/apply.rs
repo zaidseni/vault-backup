@@ -428,7 +428,9 @@ fn apply_inner(
                 on_existing: OnExisting::Trash { root: root.to_path_buf(), stamp: stamp.clone() },
                 tag: Tagged { source_id: src.id.clone(), size: source.size, mtime: source.mtime, source, action: a.clone() },
             };
-            if is_move { &mut moves } else { &mut tasks }.push(task);
+            // Old copies go for the sake of this one: it is read back too.
+            let sure = is_move || crate::keep_on::is_fetch(&conn, &vault.id, &a.target_rel)?;
+            if sure { &mut moves } else { &mut tasks }.push(task);
             Ok(None) // decided when the copy finishes
         })();
         match outcome {
@@ -517,7 +519,7 @@ fn apply_inner(
         }
     };
     engine::run_copies(tasks, opts, cancel, pause, &moved, &mut on_event);
-    // The copy of a move is always read back before its original goes.
+    // Copies that an original goes for are always read back first.
     engine::run_copies(moves, &EngineOptions { verify: true, ..opts.clone() }, cancel, pause, &moved, &mut on_event);
     if !denied.is_empty() {
         app.denied(&DeniedFiles { op_id: format!("apply:{}", vault.id), items: denied, is_move: false, verify: opts.verify, trash_root: vault.root_path.clone() });

@@ -212,11 +212,32 @@ pub fn start_apply_now(app: &AppHandle, vault: Location, only: Option<Vec<i64>>)
     std::thread::spawn(move || {
         let db = app2.state::<AppState>().db.clone();
         let opts = crate::schedule::engine_options_db(&db);
-        apply::apply_only(&db, &app2, &vault, only.as_deref(), flags.cancel, flags.pause, &opts);
+        apply::apply_only(&db, &app2, &vault, only.as_deref(), flags.cancel.clone(), flags.pause, &opts);
+        let _busy = crate::finish::Busy::hold();
+        // Copies made on the drive chosen for them: the old ones follow.
+        let follow = db.conn().and_then(|c| crate::keep_on::arrived(&c)).unwrap_or_default();
         unregister(&app2, &key2);
         rebuild_plan(&app2);
+        if !follow.is_empty() && !flags.cancel.load(Ordering::Relaxed) {
+            erase_old_copies(&app2, &follow);
+        }
     });
     Ok(key)
+}
+
+/// The second half of "keep it on another drive", which the owner started
+/// with the copy. Drives that are not here keep theirs, approved, for later.
+fn erase_old_copies(app: &AppHandle, ids: &[i64]) {
+    let Some(conn) = app.try_state::<AppState>().and_then(|s| s.db.conn().ok()) else { return };
+    let Ok(locs) = crate::rules::resolved_locations(&conn) else { return };
+    for l in locs.iter().filter(|l| l.online && l.checked) {
+        let on: Vec<i64> = ids.iter().copied().filter(|id| matches!(db::get_action(&conn, *id), Ok(Some(a)) if a.target_location_id == l.id && a.status == "approved")).collect();
+        if !on.is_empty() {
+            if let Err(e) = start_apply_now(app, l.clone(), Some(on)) {
+                eprintln!("{}: the old copies stay for now: {e}", l.name);
+            }
+        }
+    }
 }
 
 pub fn start_hash_candidates(app: &AppHandle) -> Result<String, String> {

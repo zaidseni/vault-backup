@@ -11,6 +11,7 @@ mod finish;
 mod fresh;
 mod health;
 mod keep;
+mod keep_on;
 mod layout;
 mod library;
 mod locations;
@@ -152,7 +153,8 @@ pub fn run() {
             commands::decide_versions,
             commands::keep_rule,
             commands::set_keep_rule,
-            commands::keep_folders,
+            commands::dedup_keep,
+            commands::drive_rooms,
             commands::clear_void,
             commands::list_routines,
             commands::save_routine,
@@ -170,7 +172,7 @@ pub fn run() {
             commands::start_hash_candidates,
             commands::list_actions,
             commands::review_folders,
-            commands::swap_actions,
+            commands::keep_on,
             commands::reveal_in,
             commands::set_actions_status,
             commands::decide_all,

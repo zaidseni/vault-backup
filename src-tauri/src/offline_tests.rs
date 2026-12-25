@@ -7,7 +7,7 @@ use crate::engine::EngineOptions;
 use crate::locations::TRASH_DIR;
 use crate::models::*;
 use crate::scan::{scan_location_mode, NoSink, ScanMode};
-use crate::{approvals, fresh, keep, library, plan, planned, ready};
+use crate::{approvals, fresh, keep, keep_on, library, plan, planned, ready};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -660,4 +660,153 @@ fn work_for_a_removed_drive_goes_with_it() {
     assert!(!approvals::has_work(&b.c(), "a").unwrap());
     let out = format!("{}\\..\\elsewhere", b.dir.join("a").display());
     assert!(planned::plan(&b.c(), &b.locs(), &[v("a", "Music/x.mp3")], &out, false).is_err(), "never out of the drive");
+}
+
+/// Kept on a drive that has no copy yet: copied and read back first, and
+/// only then do the old ones go, on the one approval.
+#[test]
+fn keeping_on_a_third_drive_copies_first_and_then_lets_the_old_ones_go() {
+    use keep_on::{arrived, groups_of, keep_on, To};
+    let b = Bench::new("third", &[("a", "vault"), ("b", "vault"), ("c", "vault")]);
+    for n in ["one", "two", "three"] {
+        b.put("a", &format!("Music/Set/{n}.mp3"), n.as_bytes(), T);
+        b.put("b", &format!("Music/Set/{n}.mp3"), n.as_bytes(), T);
+    }
+    b.put("c", "Music/Set/three.mp3", b"another song", T);
+    b.scan_all(ScanMode::Deep);
+    let choose = |ids: &[i64], to: To| {
+        let r = keep_on(&b.c(), &b.locs(), &groups_of(&b.c(), ids).unwrap(), to);
+        plan::rebuild(&b.db).unwrap();
+        r
+    };
+    let ids = |status: &str| db::list_actions(&b.c(), Some(status), None, 100).unwrap().iter().map(|a| a.id).collect::<Vec<_>>();
+    let r = choose(&ids("pending"), To::Drive("c", None)).unwrap();
+    assert_eq!((r.files, r.copies, r.bytes, r.blocked), (0, 2, 6, 1), "another file has the place of the third: {r:?}");
+    let rows = review_rows(&b);
+    let row = rows.iter().find(|r| r.places.len() == 3).unwrap();
+    assert_eq!((row.files.len(), row.places[2].name.as_str(), row.places[2].coming, row.stays), (2, "C", true, 2));
+    assert_eq!(b.actions().iter().filter(|a| a.kind == "delete").count(), 1, "none is proposed for those on their way");
+
+    // Find says the same, and asks for no erase of them.
+    let opts = DedupOptions { scope: "vaults".into(), ..Default::default() };
+    let pair = library::dedup_pairs(&b.c(), &opts, &b.locs(), 10).unwrap().pairs.remove(0);
+    assert_eq!((pair.going_to.as_deref(), pair.files, pair.proposed), (Some("C"), 3, 3));
+    assert_eq!(library::dedup_erase(&b.c(), &opts, &b.locs(), &[DupPick { key: pair.key.clone(), files: None }]).unwrap(), 0);
+    assert_eq!(b.actions().iter().filter(|a| a.kind == "delete").count(), 1);
+
+    // Back to a drive that has them, and to the third again.
+    let copies = || db::list_actions(&b.c(), None, Some("c"), 100).unwrap().iter().map(|a| a.id).collect::<Vec<_>>();
+    b.approve(&b.actions().into_iter().find(|a| a.kind == "copy").unwrap());
+    choose(&copies(), To::Drive("b", None)).unwrap();
+    assert!(copies().is_empty(), "the approved copy went with the choice");
+    assert!(b.actions().iter().filter(|a| a.target_rel != "Music/Set/three.mp3").all(|a| a.kind == "delete" && a.target_location_id == "a" && a.status == "pending"));
+    let two: Vec<i64> = b.actions().iter().filter(|a| a.target_rel != "Music/Set/three.mp3").map(|a| a.id).collect();
+    choose(&two, To::Drive("c", None)).unwrap();
+    db::set_actions_status(&b.c(), &copies(), "approved").unwrap();
+
+    // The copy lands; B is away and keeps its files until it is back.
+    b.away("b");
+    apply(&b.db, &NoSink, &b.loc("c"), Arc::default(), Arc::default(), &EngineOptions { verify: false, ..Default::default() });
+    assert!(b.at("a", "Music/Set/one.mp3").exists(), "the copy alone erases nothing");
+    let follow = arrived(&b.c()).unwrap();
+    assert_eq!(follow.len(), 4, "two files on two drives, approved with the copy");
+    plan::rebuild(&b.db).unwrap();
+    assert!(db::get_file(&b.c(), "c", "Music/Set/one.mp3").unwrap().unwrap().2.is_some(), "read back, whatever the setting");
+    b.go("a");
+    assert!(!b.at("a", "Music/Set/one.mp3").exists() && !b.at("a", "Music/Set/two.mp3").exists());
+    assert_eq!(b.trashed("a").len(), 2);
+    b.back("b");
+    b.go("b");
+    assert!(b.at("b", "Music/Set/one.mp3").exists(), "here, but not scanned");
+    b.scan("b");
+    b.go("b");
+    assert_eq!(b.trashed("b").len(), 2);
+    assert_eq!(fs::read(b.at("c", "Music/Set/one.mp3")).unwrap(), b"one");
+    assert_eq!(fs::read(b.at("c", "Music/Set/three.mp3")).unwrap(), b"another song", "never touched");
+    assert!(b.at("a", "Music/Set/three.mp3").exists() && b.at("b", "Music/Set/three.mp3").exists());
+}
+
+fn review_rows(b: &Bench) -> Vec<ReviewFolder> {
+    crate::review::folders(&b.c(), Some("pending")).unwrap()
+}
+
+/// What can go wrong on the way: no room, a copy that spoils, a file that
+/// came some other way, a different one in its place.
+#[test]
+fn a_third_drive_never_costs_a_file() {
+    use keep_on::{arrived, groups_of, keep_on, To};
+    let b = Bench::new("third2", &[("a", "vault"), ("b", "vault"), ("c", "vault"), ("p", "device")]);
+    for n in ["one", "two", "six"] {
+        b.put("a", &format!("Music/{n}.mp3"), n.as_bytes(), T);
+        b.put("b", &format!("Music/{n}.mp3"), n.as_bytes(), T);
+    }
+    b.scan_all(ScanMode::Deep);
+    let groups = |b: &Bench| groups_of(&b.c(), &b.actions().iter().map(|a| a.id).collect::<Vec<_>>()).unwrap();
+    let mut full = b.locs();
+    full.iter_mut().for_each(|l| l.free_bytes = Some(8));
+    let e = keep_on(&b.c(), &full, &groups(&b), To::Drive("c", None)).unwrap_err().to_string();
+    assert!(e.contains("does not have the room"), "{e}");
+    assert!(keep_on(&b.c(), &b.locs(), &groups(&b), To::Drive("p", None)).unwrap_err().to_string().contains("vaults only"));
+    assert!(b.c().query_row("SELECT COUNT(*) FROM keep_files", [], |r| r.get::<_, i64>(0)).unwrap() == 0, "all or nothing");
+
+    keep_on(&b.c(), &b.locs(), &groups(&b), To::Drive("c", None)).unwrap();
+    plan::rebuild(&b.db).unwrap();
+    // The owner puts one there by hand, and a different file under another name.
+    b.put("c", "Music/one.mp3", b"one", T);
+    b.put("c", "Music/two.mp3", b"TWO", T + 50);
+    b.scan_as("c", ScanMode::Deep);
+    assert!(b.actions().iter().filter(|a| a.kind == "delete").all(|a| a.status == "pending"), "no copy of ours was approved: asked");
+    let erases = |rel: &str| b.actions().into_iter().filter(|a| a.kind == "delete" && a.target_rel == rel).map(|a| (a.target_location_id, a.source_location_id)).collect::<Vec<_>>();
+    let mut one = erases("Music/one.mp3");
+    one.sort();
+    assert_eq!(one, [("a".into(), "c".into()), ("b".into(), "c".into())]);
+    assert!(erases("Music/two.mp3").iter().all(|(_, keeps)| keeps != "c"), "not a copy of these");
+
+    // The copy arrives and is damaged before the old ones go.
+    let six = b.actions().into_iter().find(|a| a.kind == "copy").unwrap();
+    assert_eq!(six.target_rel, "Music/six.mp3");
+    b.approve(&six);
+    apply(&b.db, &NoSink, &b.loc("c"), Arc::default(), Arc::default(), &EngineOptions::default());
+    b.put("c", "Music/six.mp3", b"SIX", T + 7);
+    assert_eq!(arrived(&b.c()).unwrap().len(), 2);
+    b.go("a");
+    b.go("b");
+    assert!(b.at("a", "Music/six.mp3").exists() && b.at("b", "Music/six.mp3").exists());
+    assert!(b.trashed("a").is_empty() && b.trashed("b").is_empty());
+}
+
+/// Find's menu: the same choice, for the rows and files the filters show.
+#[test]
+fn find_chooses_the_drive_too() {
+    let b = Bench::new("find", &[("a", "vault"), ("b", "vault"), ("c", "vault")]);
+    for n in ["x.jpg", "y.jpg", "z.txt"] {
+        b.put("a", &format!("Pictures/{n}"), n.as_bytes(), T);
+        b.put("b", &format!("Pictures/{n}"), n.as_bytes(), T);
+    }
+    b.scan_all(ScanMode::Deep);
+    let opts = DedupOptions { scope: "vaults".into(), ..Default::default() };
+    let jpg = DedupOptions { filter: SearchFilter { extensions: vec!["jpg".into()], ..Default::default() }, ..opts.clone() };
+    let pairs = |o: &DedupOptions| library::dedup_pairs(&b.c(), o, &b.locs(), 10).unwrap().pairs;
+    let keep = |o: &DedupOptions, to: &str| {
+        let picks: Vec<DupPick> = pairs(o).into_iter().map(|p| DupPick { key: p.key, files: None }).collect();
+        let r = library::dedup_keep(&b.c(), o, &b.locs(), &picks, to).unwrap();
+        plan::rebuild(&b.db).unwrap();
+        r
+    };
+    let kept = |rel: &str| pairs(&opts).into_iter().find(|p| p.sample.iter().any(|s| s.other_rel.ends_with(rel))).map(|p| (p.keep_location_id, p.chosen)).unwrap();
+    let first = kept("x.jpg").0;
+    let other = if first == "a" { "b" } else { "a" };
+    keep(&jpg, "other");
+    assert_eq!((kept("x.jpg"), kept("z.txt")), ((other.to_string(), true), (first.clone(), false)), "what the filter hides is left as it was");
+    assert_eq!(keep(&jpg, "c").copies, 2);
+    assert_eq!(b.actions().iter().filter(|a| a.kind == "copy" && a.target_location_id == "c").count(), 2);
+    keep(&opts, "recommended");
+    assert_eq!((kept("x.jpg"), kept("z.txt")), ((first.clone(), false), (first.clone(), false)));
+    // The whole row: the choice holds for a file that comes later.
+    keep(&opts, "other");
+    b.put("a", "Pictures/new.txt", b"later", T);
+    b.put("b", "Pictures/new.txt", b"later", T);
+    b.scan_all(ScanMode::Deep);
+    assert_eq!(kept("new.txt"), (other.to_string(), true));
+    assert_eq!(b.actions().iter().filter(|a| a.source_location_id == other).count(), 4, "and the planner follows");
 }

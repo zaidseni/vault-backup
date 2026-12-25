@@ -418,6 +418,7 @@ tr.muted td { opacity: .6; }
 .dup-cut > :first-child { overflow: hidden; text-overflow: ellipsis; white-space: pre; }
 .dup-cut > :last-child { flex: none; white-space: pre; }
 .dup-table { table-layout: fixed; }
+.dup-table:not(.versions) th:nth-child(3) { width: 36%; }
 .dup-table th:nth-child(4) { width: 104px; }
 .dup-table th:nth-child(5) { width: 64px; }
 .dup-table th:nth-child(6) { width: 84px; }
@@ -859,10 +860,25 @@ th.sortable.on { color: var(--text); }
 .rv-bar.on { border-color: var(--accent-2); background: var(--bg-2); }
 .rv-bulk { display: flex; gap: 6px; }
 .review-table { table-layout: fixed; }
-.review-table th:nth-child(2) { width: 92px; }
-.review-table th:nth-child(5) { width: 78px; }
-.review-table th:nth-child(6) { width: 78px; }
-.review-table th:nth-child(7) { width: 160px; }
+.review-table th:nth-child(3) { width: 112px; }
+.review-table th:nth-child(4) { width: 178px; }
+.review-table th:nth-child(5) { width: 84px; }
+.review-table th:nth-child(6) { width: 74px; }
+.review-table th:nth-child(7) { width: 156px; }
+.review-table .rv-places td { height: auto; padding-top: 2px; padding-bottom: 8px; background: var(--bg); }
+.review-table .ellipsis { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* A choice for part of a row shows when the pointer is there, or when it differs. */
+.rv-quiet .keep-on { visibility: hidden; }
+tr:hover > .rv-quiet .keep-on, tr:focus-within > .rv-quiet .keep-on { visibility: visible; }
+.keep-on { box-sizing: border-box; width: 100%; padding: 2px 6px; font-size: 12.5px; text-overflow: ellipsis; }
+.rv-bulk .keep-on { width: 150px; }
+.rooms { display: flex; flex-wrap: wrap; gap: 6px 22px; font-size: 12px; }
+.room { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; }
+.room b { font-weight: 600; }
+.room-bar { display: flex; width: 76px; height: 6px; border-radius: 999px; overflow: hidden; background: var(--bg-3); }
+.room-bar i { background: var(--accent-2); }
+.room-bar.tight i { background: var(--warn); }
+.room-bar i.in, .room-bar.tight i.in { background: var(--accent); opacity: .6; }
 .review-table .sel-col { width: 32px; padding-right: 0; }
 .review-table td { vertical-align: middle; height: 24px; }
 .review-table input[type="checkbox"] { margin: 0; display: block; }

@@ -28,12 +28,6 @@ function plural(n: number, one: string, many = `${one}s`): string {
   return `${formatCount(n)} ${n === 1 ? one : many}`;
 }
 
-/** What "Approve all" did, and what it left on purpose. */
-function approvedText(n: number, of: number): string {
-  const left = of - n;
-  return left > 0 ? `${plural(n, "change")} approved; ${formatCount(left)} left for you to look at` : `${plural(n, "change")} approved`;
-}
-
 /** "312 files to copy (4.1 GB), 2 to update, 7 to erase": what waits on one drive. */
 export function changesSentence(t: TargetPlan): string {
   const parts: string[] = [];
@@ -109,26 +103,17 @@ export default function Pending({ store }: { store: Store }) {
   }, [step, planAhead]);
   const toggle = (id: StepId) => setOpen((o) => ({ ...o, [id]: !o[id] }));
 
-  // Review table: which drive, which filter. The
-  // list of the first drive with decisions opens by itself; undefined = not
-  // chosen yet, null = hidden.
-  const [chosenVault, setReviewVault] = useState<string | null | undefined>(undefined);
-  const reviewVault = chosenVault === undefined ? decideTargets[0]?.location_id ?? null : chosenVault;
   const [filter, setFilter] = useState<ActionStatus | "">("pending");
+  // Asked for from another page; the list below narrows itself to the drive.
   useEffect(() => {
-    if (store.focusVault) {
-      setReviewVault(store.focusVault);
-      setOpen((o) => ({ ...o, decide: true }));
-      store.setFocusVault(null);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    if (store.focusVault) setOpen((o) => ({ ...o, decide: true }));
   }, [store.focusVault]);
 
-  const act = async (fn: () => Promise<unknown>, after?: string | ((result: unknown) => string)) => {
+  const act = async (fn: () => Promise<unknown>, after?: string) => {
     setBusy(true);
     try {
-      const result = await fn();
-      if (after) store.toast(typeof after === "string" ? after : after(result), "success");
+      await fn();
+      if (after) store.toast(after, "success");
       await store.refreshPlan();
     } catch (e) {
       store.toast(errorText(e), "error");
@@ -162,11 +147,11 @@ export default function Pending({ store }: { store: Store }) {
   const dayLine = rec?.backup_day ? "Today is a backup day." : rec?.next_backup_day ? `Next backup day: ${dayLabel(rec.next_backup_day)}.` : "No backup day chosen (Routines tab).";
 
   // --- one line per step, for the rail and the folded sections
-  const toDecide = decideTargets.reduce((s, t) => s + t.pending, 0);
+  const toDecide = targets.reduce((s, t) => s + t.pending, 0);
   const summary: Record<StepId, string> = {
     connect: targets.length === 0 ? "No vault registered yet" : online.length === 0 ? (nextToConnect.length ? `Connect ${list(nextToConnect.map((t) => t.name))}` : "No vault connected") : `${online.length} of ${targets.length} connected`,
     scan: scanning.length > 0 ? `Scanning ${list(scanning.map(([id]) => (id === "candidates" ? "likely duplicates" : locationById(store, id)?.name ?? id)))}` : online.length === 0 ? "Waits for a drive" : "Nothing scanning",
-    decide: decideTargets.length > 0 ? `${plural(toDecide, "change")} ${toDecide === 1 ? "waits" : "wait"} for you on ${list(decideTargets.map((t) => t.name))}` : waitingOffline.length > 0 && online.length === 0 ? `${plural(waitingOffline.reduce((s, t) => s + t.pending, 0), "change")} to decide ahead` : "Nothing to decide",
+    decide: toDecide > 0 ? `${plural(toDecide, "change")} ${decideTargets.length > 0 ? `${toDecide === 1 ? "waits" : "wait"} for you` : "to decide ahead"}` : "Nothing to decide",
     copy: applying.length > 0 ? `Applying on ${list(applying.map((t) => t.name))}` : ruleRuns.length > 0 ? `${plural(ruleRuns.length, "manual job")} copying` : applyReady.length > 0 ? `${plural(applyReady.reduce((s, t) => s + (t.ready || t.approved), 0), "approved change")} ready` : held.length > 0 ? `${plural(held.reduce((s, t) => s + t.approved, 0), "approved change")} waiting for a drive` : "Nothing to copy",
     eject: online.filter((t) => t.kind !== "cloud").length > 0 ? `${plural(online.filter((t) => t.kind !== "cloud").length, "drive")} connected` : waitingOffline.length > 0 ? "Waits for the next drive" : "Done for today",
   };
@@ -186,8 +171,6 @@ export default function Pending({ store }: { store: Store }) {
       </section>
     );
   };
-
-  const reviewTarget = reviewVault ? targets.find((t) => t.location_id === reviewVault) : undefined;
 
   return (
     <div className="page">
@@ -291,28 +274,12 @@ export default function Pending({ store }: { store: Store }) {
                   <button className="btn btn-sm" onClick={() => store.go("routines")}>Routines</button>
                 </div>
               )}
-              {targets.filter((t) => t.pending + t.approved > 0).map((t) => {
-                const isReview = reviewVault === t.location_id;
-                return (
-                  <div key={t.location_id} className="card">
-                    <div className="card-head">
-                      <OnlineDot online={t.online} />
-                      <span title={t.online ? undefined : "Not connected. What you decide now is kept and checked again when it is"}><b>On {t.name}:</b> {changesSentence(t)}{t.approved > 0 && t.pending > 0 ? ` · ${formatCount(t.approved)} already approved` : t.pending === 0 ? " · all approved" : ""}</span>
-                      <span className="row" style={{ marginLeft: "auto" }}>
-                        <button className="btn btn-sm btn-ghost" disabled={busy} onClick={() => setReviewVault(isReview ? null : t.location_id)}>{isReview ? "Hide list" : "Review"}</button>
-                        {t.pending > 0 && <button className="btn btn-sm btn-ghost" disabled={busy} onClick={() => act(() => api.decideAll(t.location_id, "rejected"), (n) => `${plural(Number(n), "change")} rejected`)}>Reject all</button>}
-                        {t.pending > 0 && <button className="btn btn-sm btn-primary" disabled={busy} title="All but the careful ones: a newer copy on the vault, a different file in the way, or the erase of another version" onClick={() => act(() => api.decideAll(t.location_id, "approved"), (n) => approvedText(Number(n), t.pending))}>Approve all</button>}
-                      </span>
-                    </div>
-                  </div>
-                );
-              })}
               {targets.filter((t) => t.void > 0).map((t) => (
                 <div key={`v:${t.location_id}`} className="target-row">
                   <OnlineDot online={t.online} />
                   <span className="small muted" title="The file is gone, or is not the one you approved. Nothing was done with it">{plural(t.void, "approved change")} on <b>{t.name}</b> no longer {t.void === 1 ? "holds" : "hold"}.</span>
                   <span className="grow" />
-                  <button className="btn btn-sm btn-ghost" onClick={() => { setFilter("void"); setReviewVault(t.location_id); }}>Look</button>
+                  <button className="btn btn-sm btn-ghost" onClick={() => { setFilter("void"); store.setFocusVault(t.location_id); }}>Look</button>
                 </div>
               ))}
               {targets.filter((t) => t.scheduled > 0).map((t) => (
@@ -320,16 +287,10 @@ export default function Pending({ store }: { store: Store }) {
                   <OnlineDot online={t.online} />
                   <span className="small muted" title="From routines that act without asking; each waits for its moment and its drives">{plural(t.scheduled, "change")} on <b>{t.name}</b> {t.scheduled === 1 ? "runs" : "run"} by {t.scheduled === 1 ? "itself" : "themselves"} ({formatBytes(t.scheduled_bytes)}).</span>
                   <span className="grow" />
-                  <button className="btn btn-sm btn-ghost" onClick={() => { setFilter("scheduled"); setReviewVault(t.location_id); }}>Look</button>
+                  <button className="btn btn-sm btn-ghost" onClick={() => { setFilter("scheduled"); store.setFocusVault(t.location_id); }}>Look</button>
                 </div></div>
               ))}
-              {decideTargets.length === 0 && applyReady.length === 0 && waitingOffline.length === 0 && (
-                <div className="small muted">Nothing to decide.</div>
-              )}
-
-              {reviewTarget && (
-                <Review store={store} locationId={reviewTarget.location_id} name={reviewTarget.name} status={filter} setStatus={setFilter} routines={routines} busy={busy} act={act} />
-              )}
+              <Review store={store} status={filter} setStatus={setFilter} routines={routines} busy={busy} act={act} />
             </>
           ))}
 

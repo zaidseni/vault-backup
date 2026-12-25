@@ -98,7 +98,7 @@ fn place<'a>(locs: &'a [Location], path: &str) -> Result<(&'a Location, String)>
     Ok((l, rel))
 }
 
-fn same_or_below(rel: &str, folder: &str) -> bool {
+pub fn same_or_below(rel: &str, folder: &str) -> bool {
     let (rel, folder) = (rel.to_lowercase(), folder.to_lowercase());
     rel == folder || rel.starts_with(&format!("{folder}/"))
 }

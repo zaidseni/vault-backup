@@ -187,7 +187,7 @@ Why Rust + Tauri: file hashing and walking millions of files need native speed a
 | **Pending changes** | Per vault or staging drive: the proposals with reasons; approve / reject / undo; apply with progress. |
 | **Sessions** (new) | History of backup sessions and the Sunday recommendations. |
 | **Catalog** | Search across all records, online or not: "where is this file?" |
-| **Duplicates** | Same content across and within drives. |
+| **Duplicates** | Same content across and within drives, one short line per pair of folders; a click brings the whole paths and the files. Filters (kind, type, size, date, drive, folder, match, asked) and ticks on rows or single files say what the bar acts on; an erase asked for there never covers a file the filters hide. |
 | **Settings** (new) | Schedule, start with Windows, trash retention, exclusions. |
 
 Prompts (modal, one at a time): new drive role, scan now, what the connected drives allow, record updated / eject failed, catalog reset.

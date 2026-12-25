@@ -24,6 +24,11 @@ pub fn family(name: &str) -> &'static str {
     }
 }
 
+/// The file type of a name: what follows its last dot, lower case.
+fn ext(rel: &str) -> String {
+    leaf(rel).rsplit_once('.').filter(|(name, _)| !name.is_empty()).map(|(_, e)| e.to_lowercase()).unwrap_or_default()
+}
+
 fn norm(rel: &str) -> String {
     rel.replace('\\', "/")
 }
@@ -312,6 +317,10 @@ pub fn search(conn: &Connection, query: &str, filter: &SearchFilter, limit: usiz
         sql.push_str(" AND f.mtime >= ?");
         args.push(Box::new(chrono::Utc::now().timestamp() - d * 86_400));
     }
+    if let Some(d) = filter.older_days {
+        sql.push_str(" AND f.mtime < ?");
+        args.push(Box::new(chrono::Utc::now().timestamp() - d * 86_400));
+    }
     if let Some(b) = filter.min_bytes {
         sql.push_str(" AND f.size >= ?");
         args.push(Box::new(b));
@@ -332,6 +341,9 @@ pub fn search(conn: &Connection, query: &str, filter: &SearchFilter, limit: usiz
     while let Some(row) = it.next() {
         let row = row?;
         if !filter.families.is_empty() && !filter.families.iter().any(|f| f == family(leaf(&row.rel))) {
+            continue;
+        }
+        if !filter.extensions.is_empty() && !filter.extensions.contains(&ext(&row.rel)) {
             continue;
         }
         rows.push(row);
@@ -517,12 +529,15 @@ fn rejected_erases(conn: &Connection) -> Result<HashSet<(String, String)>> {
 }
 
 /// Walk every duplicate group on the vaults under `opts`, choose the keeper
-/// with the keep rule and report each (keeper, extra copy) pair.
+/// with the keep rule and report each (keeper, extra copy) pair the filters
+/// let through. The list, the files behind a row and the erase all read this,
+/// so an erase never reaches a file that was filtered out.
 fn dedup_scan(conn: &Connection, opts: &DedupOptions, rule: &Keep, mut visit: impl FnMut(&Copy, &Copy, Proof, bool)) -> Result<i64> {
     let within = opts.scope != "vaults";
     let rejected = rejected_erases(conn)?;
+    let shows = Shows::new(opts);
     let mut n_groups = 0;
-    for copies in groups(conn, opts.min_size, within)? {
+    for copies in groups(conn, opts.filter.min_bytes.unwrap_or(0), within)? {
         let Some(at) = rule.choose(&copies) else { continue };
         let keep = &copies[at];
         n_groups += 1;
@@ -531,7 +546,7 @@ fn dedup_scan(conn: &Connection, opts: &DedupOptions, rule: &Keep, mut visit: im
                 continue; // copies inside the kept vault are a within-drive matter
             }
             let proof = compare(keep, c);
-            if proof != Proof::Different {
+            if proof != Proof::Different && (opts.proof.is_empty() || opts.proof == proof.as_str()) && shows.file(c) && shows.place(&[c], &[c, keep]) {
                 visit(keep, c, proof, rejected.contains(&(c.location_id.clone(), c.rel.to_lowercase())));
             }
         }
@@ -543,38 +558,98 @@ fn pair_key(keep: &Copy, other: &Copy) -> String {
     format!("{}|{}|{}|{}", keep.location_id, parent(&keep.rel).to_lowercase(), other.location_id, parent(&other.rel).to_lowercase())
 }
 
-fn pair_matches(opts: &DedupOptions, keep: &Copy, other: &Copy) -> bool {
-    if let Some(id) = opts.location_id.as_deref().filter(|s| !s.is_empty()) {
-        if keep.location_id != id && other.location_id != id {
-            return false;
+/// The page's filters, ready to test files with.
+struct Shows<'a> {
+    f: &'a SearchFilter,
+    words: Vec<String>,
+    folder: String,
+    newer: i64,
+    older: i64,
+}
+
+impl<'a> Shows<'a> {
+    fn new(opts: &'a DedupOptions) -> Self {
+        let f = &opts.filter;
+        let ago = |d: Option<i64>, none: i64| d.map_or(none, |d| chrono::Utc::now().timestamp() - d * 86_400);
+        Shows {
+            f,
+            words: norm(&opts.words).to_lowercase().split_whitespace().map(String::from).collect(),
+            folder: norm(f.folder.as_deref().unwrap_or("")).trim_matches('/').to_lowercase(),
+            newer: ago(f.modified_days, i64::MIN),
+            older: ago(f.older_days, i64::MAX),
         }
     }
-    if let Some(p) = opts.prefix.as_deref().map(|p| norm(p).trim_matches('/').to_lowercase()).filter(|p| !p.is_empty()) {
-        let under = |rel: &str| {
-            let r = rel.to_lowercase();
-            r == p || r.starts_with(&format!("{p}/"))
-        };
-        if !under(&keep.rel) && !under(&other.rel) {
+
+    /// What the file itself is: size, kind, type and date.
+    fn file(&self, c: &Copy) -> bool {
+        let f = self.f;
+        c.size >= f.min_bytes.unwrap_or(0)
+            && c.size <= f.max_bytes.unwrap_or(i64::MAX)
+            && c.mtime >= self.newer
+            && c.mtime < self.older
+            && (f.families.is_empty() || f.families.iter().any(|x| x == family(leaf(&c.rel))))
+            && (f.extensions.is_empty() || f.extensions.contains(&ext(&c.rel)))
+    }
+
+    /// Where it is: one of `on` on the drives asked for, and one of `paths`
+    /// under the folder, every word in one path or another.
+    fn place(&self, on: &[&Copy], paths: &[&Copy]) -> bool {
+        if !self.f.location_ids.is_empty() && !on.iter().any(|c| self.f.location_ids.contains(&c.location_id)) {
             return false;
         }
+        if self.words.is_empty() && self.folder.is_empty() {
+            return true;
+        }
+        let rels: Vec<String> = paths.iter().map(|c| c.rel.to_lowercase()).collect();
+        let under = |r: &String| r.strip_prefix(&self.folder).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+        (self.folder.is_empty() || rels.iter().any(under)) && self.words.iter().all(|w| rels.iter().any(|r| r.contains(w)))
     }
-    true
+}
+
+/// Erases that wait or are approved, by drive and path.
+fn asked_erases(conn: &Connection) -> Result<HashSet<(String, String)>> {
+    let mut st = conn.prepare("SELECT target_location_id, target_rel FROM actions WHERE kind = 'delete' AND status IN ('pending','scheduled','approved')")?;
+    let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, norm(&r.get::<_, String>(1)?).to_lowercase())))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Whether the wanted state ("new", "asked", "kept"; any when empty) fits.
+fn state_fits(want: &str, asked: bool, rejected: bool) -> bool {
+    match want {
+        "new" => !asked && !rejected,
+        "asked" => asked && !rejected,
+        "kept" => rejected,
+        _ => true,
+    }
+}
+
+fn sample_of(keep: &Copy, other: &Copy, proof: Proof, asked: bool) -> DupSample {
+    DupSample { keep_rel: keep.rel.clone(), other_rel: other.rel.clone(), size: other.size, keep_mtime: keep.mtime, other_mtime: other.mtime, proof: proof.as_str().into(), asked }
 }
 
 /// Duplicate pairs on the vaults, largest first.
 pub fn dedup_pairs(conn: &Connection, opts: &DedupOptions, locs: &[Location], limit: usize) -> Result<DupReport> {
     let name_of = |id: &str| locs.iter().find(|l| l.id == id).map(|l| l.name.clone()).unwrap_or_else(|| id.to_string());
-    let mut proposed: HashSet<(String, String)> = HashSet::new();
-    let mut pst = conn.prepare("SELECT target_location_id, target_rel FROM actions WHERE kind = 'delete' AND status IN ('pending','scheduled','approved')")?;
-    for row in pst.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
-        let (l, rel) = row?;
-        proposed.insert((l, norm(&rel).to_lowercase()));
-    }
+    let proposed = asked_erases(conn)?;
+    let mut types: HashMap<String, DupType> = HashMap::new();
+    let mut all_types = opts.clone();
+    let wanted = std::mem::take(&mut all_types.filter.extensions);
     let mut pairs: HashMap<String, DupPair> = HashMap::new();
-    let mut total_wasted = 0;
+    let (mut total_wasted, mut total_files) = (0, 0);
     let rule = Keep::load(conn)?;
-    let groups = dedup_scan(conn, opts, &rule, |keep, other, proof, is_rejected| {
-        if !pair_matches(opts, keep, other) {
+    let groups = dedup_scan(conn, &all_types, &rule, |keep, other, proof, is_rejected| {
+        let asked = proposed.contains(&(other.location_id.clone(), other.rel.to_lowercase()));
+        if !state_fits(&opts.state, asked, is_rejected) {
+            return;
+        }
+        let e = ext(&other.rel);
+        let listed = wanted.is_empty() || wanted.contains(&e);
+        if !e.is_empty() && (!is_rejected || opts.state == "kept") {
+            let t = types.entry(e.clone()).or_insert_with(|| DupType { ext: e, ..Default::default() });
+            t.files += 1;
+            t.bytes += other.size;
+        }
+        if !listed {
             return;
         }
         let key = pair_key(keep, other);
@@ -597,17 +672,19 @@ pub fn dedup_pairs(conn: &Connection, opts: &DedupOptions, locs: &[Location], li
         p.bytes += other.size;
         p.likely += i64::from(proof == Proof::Likely);
         total_wasted += other.size;
-        if proposed.contains(&(other.location_id.clone(), other.rel.to_lowercase())) {
-            p.proposed += 1;
-        }
+        total_files += 1;
+        p.proposed += i64::from(asked);
+        p.proposed_bytes += if asked { other.size } else { 0 };
         if p.sample.len() < 12 {
-            p.sample.push(DupSample { keep_rel: keep.rel.clone(), other_rel: other.rel.clone(), size: other.size, keep_mtime: keep.mtime, other_mtime: other.mtime, proof: proof.as_str().into() });
+            p.sample.push(sample_of(keep, other, proof, asked));
         }
     })?;
     let mut pairs: Vec<DupPair> = pairs.into_values().filter(|p| p.files > 0 || p.rejected > 0).collect();
     pairs.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| b.files.cmp(&a.files)));
     let truncated = pairs.len() > limit;
     pairs.truncate(limit);
+    let mut types: Vec<DupType> = types.into_values().collect();
+    types.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.ext.cmp(&b.ext)));
     let likely = db::likely_duplicates(conn)?;
     let here = |id: &str| locs.iter().any(|l| l.id == id && l.online);
     let (mut likely_here, mut likely_here_bytes) = (0, 0);
@@ -617,19 +694,43 @@ pub fn dedup_pairs(conn: &Connection, opts: &DedupOptions, locs: &[Location], li
             likely_here_bytes += size;
         }
     }
-    Ok(DupReport { pairs, groups, total_wasted, likely: likely.len() as i64, likely_here, likely_here_bytes, truncated })
+    Ok(DupReport { pairs, groups, total_files, types, total_wasted, likely: likely.len() as i64, likely_here, likely_here_bytes, truncated })
 }
 
-/// Ask for the extra copies of one pair to be erased: pending changes with
-/// the keeper recorded, which the Pending page approves and applies, and
-/// which land in the drive's trash like every other erase.
-pub fn dedup_erase(conn: &Connection, opts: &DedupOptions, locs: &[Location], key: &str) -> Result<usize> {
+/// The files behind one pair, largest first.
+pub fn dedup_files(conn: &Connection, opts: &DedupOptions, key: &str, limit: usize) -> Result<Vec<DupSample>> {
+    let asked = asked_erases(conn)?;
+    let mut out = Vec::new();
+    dedup_scan(conn, opts, &Keep::load(conn)?, |keep, other, proof, is_rejected| {
+        let asked = asked.contains(&(other.location_id.clone(), other.rel.to_lowercase()));
+        if pair_key(keep, other) == key && state_fits(&opts.state, asked, is_rejected) && (!is_rejected || opts.state == "kept") {
+            out.push(sample_of(keep, other, proof, asked));
+        }
+    })?;
+    out.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.other_rel.cmp(&b.other_rel)));
+    out.truncate(limit);
+    Ok(out)
+}
+
+/// Ask for the picked extra copies to be erased: pending changes with the
+/// keeper recorded, which the Pending page approves and applies, and which
+/// land in the drive's trash like every other erase. Only files the filters
+/// show are asked for. Returns how many were not asked for before.
+pub fn dedup_erase(conn: &Connection, opts: &DedupOptions, locs: &[Location], picks: &[DupPick]) -> Result<usize> {
+    let picked: HashMap<&str, Option<HashSet<String>>> =
+        picks.iter().map(|p| (p.key.as_str(), p.files.as_ref().map(|l| l.iter().map(|r| norm(r).to_lowercase()).collect()))).collect();
+    let asked = asked_erases(conn)?;
+    let mut new = 0;
     let name_of = |id: &str| locs.iter().find(|l| l.id == id).map(|l| l.name.clone()).unwrap_or_else(|| id.to_string());
     let mut out: Vec<NewAction> = Vec::new();
     dedup_scan(conn, opts, &Keep::load(conn)?, |keep, other, proof, is_rejected| {
-        if is_rejected || pair_key(keep, other) != key {
+        let rel = other.rel.to_lowercase();
+        let wanted = picked.get(pair_key(keep, other).as_str()).is_some_and(|files| files.as_ref().map_or(true, |f| f.contains(&rel)));
+        let was_asked = asked.contains(&(other.location_id.clone(), rel));
+        if !wanted || is_rejected || !state_fits(&opts.state, was_asked, is_rejected) {
             return;
         }
+        new += usize::from(!was_asked);
         let reason = if proof == Proof::Likely {
             format!("Likely the same as {} on {}; both are read in full before this one is erased", keep.rel, name_of(&keep.location_id))
         } else if keep.location_id == other.location_id {
@@ -652,20 +753,23 @@ pub fn dedup_erase(conn: &Connection, opts: &DedupOptions, locs: &[Location], ke
     if out.is_empty() {
         return Ok(0);
     }
-    db::add_user_actions(conn, &out)
+    db::add_user_actions(conn, &out)?;
+    Ok(new)
 }
 
 // ------------------------------------------------------ different versions
 
 /// Two files at one path that are known to differ, `a` on the drive that
 /// comes first by id.
-fn differing(conn: &Connection, min_size: i64) -> Result<Vec<(Copy, Copy)>> {
+fn differing(conn: &Connection, opts: &DedupOptions) -> Result<Vec<(Copy, Copy)>> {
+    let shows = Shows::new(opts);
     let mut out = Vec::new();
-    for mut list in same_paths(conn, min_size)? {
+    for mut list in same_paths(conn, 0)? {
         list.sort_by(|a, b| a.location_id.cmp(&b.location_id));
         for i in 0..list.len() {
             for j in i + 1..list.len() {
-                if compare(&list[i], &list[j]) == Proof::Different {
+                let two = [&list[i], &list[j]];
+                if compare(two[0], two[1]) == Proof::Different && two.iter().any(|c| shows.file(c)) && shows.place(&two, &two) {
                     out.push((list[i].clone(), list[j].clone()));
                 }
             }
@@ -690,8 +794,8 @@ pub fn versions(conn: &Connection, opts: &DedupOptions, locs: &[Location], limit
     }
     let key = |c: &Copy| (c.location_id.clone(), c.rel.to_lowercase());
     let mut out: HashMap<String, VersionPair> = HashMap::new();
-    for (a, b) in differing(conn, opts.min_size)? {
-        if !pair_matches(opts, &a, &b) || both.contains(&key(&a)) || both.contains(&key(&b)) {
+    for (a, b) in differing(conn, opts)? {
+        if both.contains(&key(&a)) || both.contains(&key(&b)) {
             continue; // both stay: decided
         }
         let p = out.entry(version_key(&a, &b)).or_insert_with(|| VersionPair {
@@ -723,7 +827,7 @@ pub fn versions(conn: &Connection, opts: &DedupOptions, locs: &[Location], limit
 pub fn decide_versions(conn: &Connection, opts: &DedupOptions, locs: &[Location], pair: &str, keep: &str) -> Result<usize> {
     let name_of = |id: &str| locs.iter().find(|l| l.id == id).map(|l| l.name.clone()).unwrap_or_else(|| id.to_string());
     let mut out: Vec<NewAction> = Vec::new();
-    for (a, b) in differing(conn, opts.min_size)?.into_iter().filter(|(a, b)| version_key(a, b) == pair) {
+    for (a, b) in differing(conn, opts)?.into_iter().filter(|(a, b)| version_key(a, b) == pair) {
         let (stays, goes) = match keep {
             "a" | "both" => (a, b),
             "b" => (b, a),
@@ -874,7 +978,8 @@ mod tests {
         assert_eq!(rep.pairs[0].other_location_id, "va");
 
         // Asking for the erase creates pending changes that survive a rebuild.
-        let n = dedup_erase(&c, &within, &locs, &p.key).unwrap();
+        let pick = DupPick { key: p.key.clone(), files: None };
+        let n = dedup_erase(&c, &within, &locs, &[pick]).unwrap();
         assert_eq!(n, 2);
         let acts = db::list_actions(&c, Some("pending"), Some("va"), 100).unwrap();
         assert_eq!(acts.len(), 2);
@@ -890,6 +995,123 @@ mod tests {
         db::delete_file(&c, "va", "Unprocessed/old/b.jpg").unwrap();
         db::replace_pending_actions(&c, &[]).unwrap();
         assert!(db::list_actions(&c, Some("pending"), Some("va"), 100).unwrap().is_empty());
+    }
+
+    /// What is filtered out is neither listed nor reached by an erase.
+    #[test]
+    fn filters_and_picks_limit_what_is_erased() {
+        let dbh = fresh_db("t");
+        let c = dbh.conn().unwrap();
+        let locs = vec![loc("va", "vault"), loc("vb", "vault")];
+        for l in &locs {
+            db::insert_location(&c, l).unwrap();
+        }
+        let now = chrono::Utc::now().timestamp();
+        for (i, (name, size, age)) in [("a.jpg", 10, 1), ("b.PNG", 200, 400), ("c.mp4", 5000, 400), ("d.mp4", 7000, 1)].iter().enumerate() {
+            let h = format!("h{i}");
+            seed(&c, "va", &format!("Keep/{name}"), *size, 1, Some(&h));
+            seed(&c, "va", &format!("Unprocessed/Old/{name}"), *size, now - age * 86_400, Some(&h));
+        }
+        seed(&c, "vb", "x/one.txt", 60, 1, Some("t"));
+        seed(&c, "vb", "x/yy/two.txt", 60, 1, Some("t"));
+        let all = DedupOptions { scope: "within".into(), ..Default::default() };
+        let with = |filter: SearchFilter| DedupOptions { filter, ..all.clone() };
+        let names = |o: &DedupOptions| {
+            let rep = dedup_pairs(&c, o, &locs, 100).unwrap();
+            let mut n: Vec<String> = rep.pairs.iter().flat_map(|p| dedup_files(&c, o, &p.key, 100).unwrap()).map(|f| leaf(&f.other_rel).to_string()).collect();
+            n.sort();
+            assert_eq!(rep.total_files, n.len() as i64, "the row and its files agree");
+            n
+        };
+        assert_eq!(names(&all).len(), 5);
+        let f = SearchFilter::default;
+        assert_eq!(names(&with(SearchFilter { families: vec!["photos".into()], ..f() })), ["a.jpg", "b.PNG"]);
+        assert_eq!(names(&with(SearchFilter { extensions: vec!["png".into()], ..f() })), ["b.PNG"]);
+        assert_eq!(names(&with(SearchFilter { min_bytes: Some(100), max_bytes: Some(5000), ..f() })), ["b.PNG", "c.mp4"]);
+        assert_eq!(names(&with(SearchFilter { modified_days: Some(30), ..f() })), ["a.jpg", "d.mp4"]);
+        assert_eq!(names(&with(SearchFilter { older_days: Some(365), location_ids: vec!["va".into()], ..f() })), ["b.PNG", "c.mp4"]);
+        assert_eq!(names(&with(SearchFilter { folder: Some("unprocessed\\old".into()), ..f() })).len(), 4);
+        assert!(names(&with(SearchFilter { folder: Some("Unproc".into()), ..f() })).is_empty(), "a folder, not the start of its name");
+        assert_eq!(names(&DedupOptions { words: "OLD mp4".into(), ..all.clone() }), ["c.mp4", "d.mp4"]);
+        assert!(names(&DedupOptions { proof: "likely".into(), ..all.clone() }).is_empty());
+
+        // The types stay on offer while one of them is picked.
+        let png = with(SearchFilter { extensions: vec!["png".into()], ..f() });
+        let rep = dedup_pairs(&c, &png, &locs, 100).unwrap();
+        assert_eq!(rep.types.iter().map(|t| (t.ext.as_str(), t.files)).collect::<Vec<_>>(), [("mp4", 2), ("png", 1), ("txt", 1), ("jpg", 1)]);
+
+        let waiting = || {
+            let mut l: Vec<String> = db::list_actions(&c, Some("pending"), None, 100).unwrap().iter().map(|a| leaf(&a.target_rel).to_string()).collect();
+            l.sort();
+            l
+        };
+        // The whole row, but only what the filter shows of it.
+        let row = |files| DupPick { key: rep.pairs[0].key.clone(), files };
+        assert_eq!(dedup_erase(&c, &png, &locs, &[row(None)]).unwrap(), 1);
+        assert_eq!(waiting(), ["b.PNG"]);
+        // One file of that row and another row together; a filtered-out file is not reached by name either.
+        assert_eq!(dedup_erase(&c, &png, &locs, &[row(Some(vec!["Unprocessed/Old/c.mp4".into()]))]).unwrap(), 0);
+        let txt = dedup_pairs(&c, &all, &locs, 100).unwrap().pairs.into_iter().find(|p| p.other_location_id == "vb").unwrap();
+        let both = [row(Some(vec!["Unprocessed/Old/c.mp4".into(), "Keep/d.mp4".into()])), DupPick { key: txt.key, files: None }];
+        assert_eq!(dedup_erase(&c, &all, &locs, &both).unwrap(), 2);
+        assert_eq!(waiting(), ["b.PNG", "c.mp4", "two.txt"]);
+        // Asked for already, still open, refused.
+        assert_eq!(dedup_erase(&c, &all, &locs, &[row(None)]).unwrap(), 2, "only the two that were not waiting yet");
+        c.execute("UPDATE actions SET status = 'rejected' WHERE target_rel LIKE '%a.jpg'", []).unwrap();
+        c.execute("DELETE FROM actions WHERE target_rel LIKE '%d.mp4'", []).unwrap();
+        let state = |s: &str| DedupOptions { state: s.into(), ..all.clone() };
+        assert_eq!(names(&state("new")), ["d.mp4"]);
+        assert_eq!(names(&state("asked")), ["b.PNG", "c.mp4", "two.txt"]);
+        assert_eq!(dedup_erase(&c, &all, &locs, &[row(Some(vec!["Unprocessed/Old/a.jpg".into()]))]).unwrap(), 0, "a refusal stands");
+        let kept = dedup_pairs(&c, &state("kept"), &locs, 100).unwrap().pairs;
+        assert_eq!((kept.len(), kept[0].files, kept[0].rejected), (1, 0, 1));
+        assert_eq!(dedup_files(&c, &state("kept"), &kept[0].key, 100).unwrap().len(), 1);
+    }
+
+    /// Counts and times only, on a copy of a real catalog: VB_CATALOG_DIR=<folder>
+    /// cargo test real_duplicates -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn real_duplicates() {
+        let Ok(dir) = std::env::var("VB_CATALOG_DIR") else { return };
+        let dbh = Db::open(std::path::Path::new(&dir)).unwrap();
+        let c = dbh.conn().unwrap();
+        let locs = db::list_locations(&c).unwrap();
+        for scope in ["within", "vaults"] {
+            for families in [vec![], vec!["photos".to_string()]] {
+                let o = DedupOptions { scope: scope.into(), filter: SearchFilter { families: families.clone(), ..Default::default() }, ..Default::default() };
+                let t = std::time::Instant::now();
+                let rep = dedup_pairs(&c, &o, &locs, 1000).unwrap();
+                let (listed, t2) = (t.elapsed(), std::time::Instant::now());
+                for p in rep.pairs.iter().take(1) {
+                    assert_eq!(dedup_files(&c, &o, &p.key, usize::MAX).unwrap().len() as i64, p.files);
+                }
+                let (one, t3) = (t2.elapsed(), std::time::Instant::now());
+                let v = versions(&c, &o, &locs, 300).unwrap().len();
+                println!("{scope} {families:?}: {} rows, {} files, {} types, {listed:?}; one row {one:?}; {v} folders of versions {:?}", rep.pairs.len(), rep.total_files, rep.types.len(), t3.elapsed());
+            }
+        }
+    }
+
+    /// Versions follow the filters too, and only what is shown is decided.
+    #[test]
+    fn a_decision_on_versions_stays_within_the_filters() {
+        let dbh = fresh_db("t");
+        let c = dbh.conn().unwrap();
+        let locs = vec![loc("va", "vault"), loc("vb", "vault")];
+        for l in &locs {
+            db::insert_location(&c, l).unwrap();
+        }
+        for (rel, h) in [("Docs/a.txt", "1"), ("Docs/b.pdf", "2")] {
+            seed(&c, "va", rel, 10, 1, Some(&format!("{h}a")));
+            seed(&c, "vb", rel, 20, 2, Some(&format!("{h}b")));
+        }
+        let o = DedupOptions { scope: "vaults".into(), filter: SearchFilter { extensions: vec!["pdf".into()], ..Default::default() }, ..Default::default() };
+        let v = versions(&c, &o, &locs, 100).unwrap();
+        assert_eq!((v.len(), v[0].files), (1, 1));
+        assert_eq!(decide_versions(&c, &o, &locs, &v[0].key, "newer").unwrap(), 1);
+        let acts = db::list_actions(&c, None, None, 100).unwrap();
+        assert_eq!(acts.iter().map(|a| a.target_rel.as_str()).collect::<Vec<_>>(), ["Docs/b.pdf"]);
     }
 
     #[test]

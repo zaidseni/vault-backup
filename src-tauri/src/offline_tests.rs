@@ -282,7 +282,7 @@ fn the_planner_and_the_library_keep_the_same_copy() {
     assert_eq!((kept("x.mp3"), kept("y.mp3")), ("b".into(), "b".into()), "the folder's vault comes first");
     // A choice for two folders; erases the other way round are withdrawn.
     let asked = library::dedup_pairs(&b.c(), &opts, &b.locs(), 100).unwrap().pairs.into_iter().find(|p| p.other_folder == "Music").unwrap();
-    library::dedup_erase(&b.c(), &opts, &b.locs(), &asked.key).unwrap();
+    library::dedup_erase(&b.c(), &opts, &b.locs(), &[DupPick { key: asked.key, files: None }]).unwrap();
     b.approve(&b.one("Music/x.mp3"));
     keep::set_pair(&b.c(), ("a", "Music"), ("b", "Music")).unwrap();
     assert_eq!((kept("x.mp3"), kept("y.mp3")), ("a".into(), "b".into()), "only for those two folders");

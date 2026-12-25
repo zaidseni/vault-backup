@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { api, errorText, type DedupOptions, type DedupScope, type DriveSpace, type DupPair, type DupReport, type FolderView, type KeepRule, type LibNode, type LocationKind, type RoutineInput, type SearchFilter, type SpaceReport, type VersionPair } from "../api";
-import { formatBytes, formatCount, formatMtime, scanPhaseText } from "../format";
+import { useCallback, useEffect, useState } from "react";
+import { api, errorText, type DriveSpace, type FolderView, type LibNode, type LocationKind, type RoutineInput, type SpaceReport } from "../api";
+import { formatBytes, formatCount, formatMtime } from "../format";
 import { locationById, type Store } from "../store";
-import { Empty, Help, KindBadge, OnlineDot, PageHead, Stat } from "../components/ui";
+import { Empty, Help, KindBadge, OnlineDot, PageHead } from "../components/ui";
 import Files from "./Files";
-import FindBar, { activeCount, FAMILY_LABEL, NO_FILTERS, STANDARD, type Filters } from "../components/FindBar";
+import Duplicates, { openWith } from "./Duplicates";
+import FindBar, { activeCount, FAMILY_LABEL, NO_FILTERS, searchFilter, STANDARD, type Filters } from "../components/FindBar";
 import { onControl, pickRows, sortBy, Th, useContextMenu, useSort } from "../components/desk";
 import { DRAFT_KEY } from "./Routines";
 
@@ -20,22 +21,16 @@ function sourcePath(store: Store, n: LibNode): string | null {
   return away ? `vault://${away.location_id}/${n.path}` : null;
 }
 
-interface DupFilter {
-  prefix?: string;
-  locationId?: string;
-}
-
 /** Find: a search across every drive first, then the tree, what fills each vault, and duplicates. The copier opens as a sheet. */
 export default function Library({ store }: { store: Store }) {
   const [tab, setTab] = useState<Tab>("search");
   const [path, setPath] = useState("");
-  const [dupFilter, setDupFilter] = useState<DupFilter>({});
   /** The copier sheet: null closed, else the paths it opens with (empty: browse freely). */
   const [copy, setCopy] = useState<string[] | null>(null);
 
-  // Ctrl+F from anywhere: the search box.
+  // Ctrl+F from anywhere: the search box (Duplicates has its own).
   useEffect(() => {
-    const onFind = () => setTab("search");
+    const onFind = () => setTab((t) => (t === "dups" ? t : "search"));
     window.addEventListener("vb:find", onFind);
     return () => window.removeEventListener("vb:find", onFind);
   }, []);
@@ -74,11 +69,11 @@ export default function Library({ store }: { store: Store }) {
       ) : tab === "search" ? (
         <Search store={store} onOpen={(p) => { setPath(p); setTab("browse"); }} onCopy={(paths) => setCopy(paths)} />
       ) : tab === "browse" ? (
-        <Browse store={store} path={path} setPath={setPath} onDups={(prefix) => { setDupFilter({ prefix }); setTab("dups"); }} onCopy={(paths) => setCopy(paths)} />
+        <Browse store={store} path={path} setPath={setPath} onDups={(prefix) => { openWith({ folder: prefix || null }); setTab("dups"); }} onCopy={(paths) => setCopy(paths)} />
       ) : tab === "space" ? (
-        <Space store={store} onDups={(locationId) => { setDupFilter({ locationId }); setTab("dups"); }} onBrowse={(p) => { setPath(p); setTab("browse"); }} />
+        <Space store={store} onDups={(locationId) => { openWith({ drives: [locationId] }, "within"); setTab("dups"); }} onBrowse={(p) => { setPath(p); setTab("browse"); }} />
       ) : (
-        <Dups store={store} filter={dupFilter} setFilter={setDupFilter} />
+        <Duplicates store={store} />
       )}
     </div>
   );
@@ -96,8 +91,8 @@ function Search({ store, onOpen, onCopy }: { store: Store; onOpen: (folder: stri
   const [anchor, setAnchor] = useState<string | null>(null);
   const ctx = useContextMenu();
   const sorter = useSort("find", { col: "name", dir: 1 });
-  const { drives, kinds, days, minBytes, folder } = filters;
-  const filter: SearchFilter = { families: kinds, modified_days: days, min_bytes: minBytes, folder, location_ids: drives };
+  const { drives, kinds, folder } = filters;
+  const filter = searchFilter(filters);
   const filtering = activeCount(filters) > 0;
   const filterKey = JSON.stringify(filter);
   const catalogKey = store.locations.map((l) => `${l.id}:${l.file_count}:${l.last_scan ?? ""}`).join("|");
@@ -132,7 +127,7 @@ function Search({ store, onOpen, onCopy }: { store: Store; onOpen: (folder: stri
     const draft: RoutineInput = {
       name: [folder, kinds.map((k) => FAMILY_LABEL[k]).join("/"), query.trim()].filter(Boolean).join(" ") || "From a search",
       scope: { location_id: oneDrive, location_kind: oneDrive ? null : "device", folder_kind: folder ? "top" : "any", folder: folder ?? "", recursive: true },
-      match: { kinds, newer_than_days: days, min_bytes: minBytes, name_op: query.trim() ? "contains" : null, name: query.trim() || undefined },
+      match: { kinds, extensions: filters.exts, newer_than_days: filters.days, older_than_days: filters.older, min_bytes: filters.minBytes, max_bytes: filters.maxBytes, name_op: query.trim() ? "contains" : null, name: query.trim() || undefined },
       action: { kind: "keep", target: "assigned" },
       trigger: { kind: "connected" },
       ask_first: true,
@@ -560,278 +555,4 @@ function DriveSpaceCard({ d, store, trashBytes, onDups, onBrowse }: { d: DriveSp
 function segIndex(folder: string): number {
   const i = STANDARD.indexOf(folder);
   return i < 0 ? 7 : i;
-}
-
-// -------------------------------------------------------------- duplicates
-
-interface DedupPrefs {
-  /** "versions": different files under one name, never erased as duplicates. */
-  scope: DedupScope | "versions";
-  minSize: number;
-}
-
-const PREFS_KEY = "vb-dedup";
-const MIN_SIZES: { value: number; label: string }[] = [
-  { value: 0, label: "any size" },
-  { value: 1_000_000, label: "over 1 MB" },
-  { value: 10_000_000, label: "over 10 MB" },
-  { value: 100_000_000, label: "over 100 MB" },
-];
-
-function loadPrefs(): DedupPrefs {
-  try {
-    const p = JSON.parse(localStorage.getItem(PREFS_KEY) ?? "{}");
-    return { scope: p.scope === "vaults" || p.scope === "versions" ? p.scope : "within", minSize: Number(p.minSize) || 0 };
-  } catch {
-    return { scope: "within", minSize: 0 };
-  }
-}
-
-function Dups({ store, filter, setFilter }: { store: Store; filter: DupFilter; setFilter: (f: DupFilter) => void }) {
-  const [prefs, setPrefs] = useState<DedupPrefs>(loadPrefs);
-  const [report, setReport] = useState<DupReport | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [openKey, setOpenKey] = useState<string | null>(null);
-  const [rule, setRule] = useState<KeepRule | null>(null);
-  const [versions, setVersions] = useState<VersionPair[] | null>(null);
-  const vaults = store.locations.filter((l) => l.kind === "vault");
-  const apart = prefs.scope === "versions";
-  const hashing = store.scans["candidates"];
-  const hashingLive = hashing && !hashing.done;
-  const opts: DedupOptions = useMemo(() => ({ scope: prefs.scope === "within" ? "within" : "vaults", min_size: prefs.minSize, prefix: filter.prefix ?? null, location_id: filter.locationId ?? null }), [prefs, filter]);
-  const setPref = <K extends keyof DedupPrefs>(k: K, v: DedupPrefs[K]) => {
-    const n = { ...prefs, [k]: v };
-    setPrefs(n);
-    localStorage.setItem(PREFS_KEY, JSON.stringify(n));
-  };
-
-  const load = useCallback(async () => {
-    setBusy(true);
-    try {
-      const [r, v, k] = await Promise.all([api.dedupPairs(opts), api.versionPairs(opts), api.keepRule()]);
-      setReport(r);
-      setVersions(v);
-      setRule(k);
-    } catch (e) {
-      store.toast(errorText(e), "error");
-    } finally {
-      setBusy(false);
-    }
-  }, [opts, store]);
-
-  useEffect(() => {
-    void load();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [opts, hashing?.done, store.plan]);
-
-  /** A choice of what stays, then the lists again: the planner follows it too. */
-  const choose = async (fn: () => Promise<unknown>) => {
-    setBusy(true);
-    try {
-      await fn();
-      await store.refreshPlan();
-    } catch (e) {
-      store.toast(errorText(e), "error");
-    }
-    await load();
-  };
-  const saveRule = (r: KeepRule) => { setRule(r); void choose(() => api.setKeepRule(r)); };
-  const decide = (v: VersionPair, keep: "newer" | "a" | "b" | "both") => choose(async () => {
-    const n = await api.decideVersions(opts, v.key, keep);
-    store.toast(keep === "both" ? "Both stay; not asked again." : n > 0 ? `${formatCount(n)} erase${n === 1 ? "" : "s"} of the other version added to Back up. Each folder there takes its own click.` : "Same date on both: pick a drive.", n > 0 ? "success" : "info");
-  });
-
-  const confirmLikely = () => api.startHashCandidates().catch((e) => store.toast(errorText(e), "error"));
-
-  const erase = async (p: DupPair) => {
-    try {
-      const n = await api.dedupErase(opts, p.key);
-      store.toast(n > 0 ? `${formatCount(n)} erases added to Back up for ${p.other_name}. Approve them there; the files go to the drive's trash.` : "Nothing new to add: these erases are already waiting under Back up.", n > 0 ? "success" : "info");
-      await store.refreshPlan();
-      await load();
-    } catch (e) {
-      store.toast(errorText(e), "error");
-    }
-  };
-
-  const filterLoc = filter.locationId ? locationById(store, filter.locationId) : undefined;
-
-  return (
-    <>
-      <div className="row-between dedup-opts" style={{ flexWrap: "wrap", gap: 10 }}>
-        <div className="row" style={{ flexWrap: "wrap" }}>
-          <div className="segmented">
-            <button className={prefs.scope === "within" ? "active" : ""} onClick={() => setPref("scope", "within")} title="The same content twice inside one vault: wasted space">Inside one vault</button>
-            <button className={prefs.scope === "vaults" ? "active" : ""} onClick={() => setPref("scope", "vaults")} title="The same content on two vaults: a leftover of an old copy">On two vaults</button>
-            <button className={apart ? "active" : ""} onClick={() => setPref("scope", "versions")} title="The same name and folder on two vaults, but not the same file. Never erased as duplicates">Different versions{versions && versions.length > 0 ? ` (${formatCount(versions.reduce((n, v) => n + v.files, 0))})` : ""}</button>
-          </div>
-          <select value={prefs.minSize} onChange={(e) => setPref("minSize", Number(e.target.value))}>
-            {MIN_SIZES.map((m) => <option key={m.value} value={m.value}>{m.label}</option>)}
-          </select>
-          {filter.prefix && <button className="chip chip-active" onClick={() => setFilter({})} title="Remove this filter">under {filter.prefix} ✕</button>}
-          {filterLoc && <button className="chip chip-active" onClick={() => setFilter({})} title="Remove this filter">on {filterLoc.name} ✕</button>}
-        </div>
-        <Help wide>
-          <b>Identical</b>: both were read in full and match. <b>Likely the same</b>: size, start and end match; Confirm reads the rest. Before anything is erased, both copies must match byte for byte, with both drives connected. <b>Different versions</b> share a name but not their content; nothing is proposed for them, you decide per folder. Devices and the staging drive are left out: their copies are the sources of what the vaults hold.
-          <br /><br />
-          <b>Keep rule.</b> What you chose for two folders comes first, then the folder's assigned vault, then your <b>Keep on</b> order; else the copy outside Unprocessed, the shortest path, and the {rule?.newest ? "newest" : "oldest"}. Back up follows the same rule. Identical folders are shown as one row. Nothing is erased here: each request becomes pending changes with the kept copy recorded, which you approve under Back up, and the files land in the drive's trash folder.
-        </Help>
-      </div>
-
-      {report && !apart && (
-        <div className="stats">
-          <Stat label="Folder pairs" value={formatCount(report.pairs.length)} sub={`${formatCount(report.groups)} duplicate groups${report.truncated ? ", largest pairs shown" : ""}`} />
-          <Stat label="Space you could free" value={formatBytes(report.total_wasted)} sub="keeping one copy of each" />
-          <Stat
-            label="Likely duplicates"
-            value={formatCount(report.likely)}
-            sub={
-              hashingLive ? (
-                <span className="accent">{scanPhaseText(hashing, true)} <button className="btn btn-sm btn-ghost" onClick={() => api.cancelOp("hash-candidates")}>Stop</button></span>
-              ) : report.likely_here > 0 ? (
-                <button className="btn btn-sm" title={`Reads ${formatCount(report.likely_here)} files in full (${formatBytes(report.likely_here_bytes)}). Stop and go on any time.`} onClick={confirmLikely}>Confirm {formatBytes(report.likely_here_bytes)}</button>
-              ) : report.likely > 0 ? (
-                "connect their vaults to confirm"
-              ) : (
-                "none left to confirm"
-              )
-            }
-          />
-        </div>
-      )}
-
-      {rule && !apart && (
-        <div className="row small muted dedup-tie">
-          {prefs.scope === "vaults" && vaults.length > 1 && (
-            <>
-              <span title="Which vault keeps its copy. A folder assigned to a vault stays on that one">Keep on:</span>
-              {[...rule.order.map((id) => vaults.find((v) => v.id === id)), ...vaults.filter((v) => !rule.order.includes(v.id))].map((v) => {
-                if (!v) return null;
-                const at = rule.order.indexOf(v.id);
-                return <button key={v.id} className={`chip ${at >= 0 ? "chip-active" : ""}`} disabled={busy} title={at === 0 ? "Comes first. Click to take it off" : "Click to put it first"} onClick={() => saveRule({ ...rule, order: at === 0 ? rule.order.slice(1) : [v.id, ...rule.order.filter((x) => x !== v.id)] })}>{at >= 0 ? `${at + 1}. ` : ""}{v.name}</button>;
-              })}
-            </>
-          )}
-          <label className="row" style={{ gap: 6 }}><span>{prefs.scope === "vaults" && vaults.length > 1 ? "if tied" : "Keep"}</span>
-            <select value={rule.newest ? "newest" : "oldest"} disabled={busy} onChange={(e) => saveRule({ ...rule, newest: e.target.value === "newest" })}>
-              <option value="oldest">the oldest</option>
-              <option value="newest">the newest</option>
-            </select>
-          </label>
-        </div>
-      )}
-
-      {busy && !report ? (
-        <div className="muted">Loading…</div>
-      ) : apart ? (
-        versions?.length ? (
-          <div className="list">
-            {versions.map((v) => <VersionCard key={v.key} v={v} busy={busy} open={openKey === v.key} toggle={() => setOpenKey(openKey === v.key ? null : v.key)} decide={(k) => void decide(v, k)} />)}
-          </div>
-        ) : <Empty title="No different versions">Every file that shares its name and folder on two vaults is the same file.</Empty>
-      ) : report && report.pairs.length === 0 ? (
-        <Empty title="No duplicates found">
-          {report.likely > 0
-            ? `${formatCount(report.likely)} likely duplicates are waiting to be confirmed.`
-            : prefs.scope === "within" ? "No vault holds the same content twice." : "No file sits on two vaults."}
-        </Empty>
-      ) : (
-        report && (
-          <div className="list">
-            {report.pairs.map((p) => (
-              <PairCard key={p.key} p={p} open={openKey === p.key} toggle={() => setOpenKey(openKey === p.key ? null : p.key)} erase={() => void erase(p)} busy={busy}
-                keep={(side) => void choose(() => side === "other" ? api.keepFolder(p.other_location_id, p.other_folder, p.keep_location_id, p.keep_folder) : api.keepFolder(p.keep_location_id, p.keep_folder, p.other_location_id, p.other_folder, true))} />
-            ))}
-          </div>
-        )
-      )}
-    </>
-  );
-}
-
-/** Same name and folder, not the same file: the owner decides, folder by folder. */
-function VersionCard({ v, open, toggle, busy, decide }: { v: VersionPair; open: boolean; toggle: () => void; busy: boolean; decide: (keep: "newer" | "a" | "b" | "both") => void }) {
-  const newer = v.a_newer > 0 && v.b_newer > 0 ? "newer on both sides" : v.a_newer + v.b_newer === 0 ? "same date" : `newer on ${v.a_newer > 0 ? v.a_name : v.b_name}`;
-  const cell = (size: number, mtime: number, other: number) => <td className={`nowrap small ${mtime > other ? "" : "muted"}`} title={mtime > other ? "The newer one" : undefined}>{mtime > other ? <b>{formatMtime(mtime)}</b> : formatMtime(mtime)} · {formatBytes(size)}</td>;
-  return (
-    <div className="card pair">
-      <div className="card-head">
-        <button className="group-head" style={{ width: "auto", padding: 0 }} onClick={toggle} aria-expanded={open}><span className={`chev ${open ? "open" : ""}`}>▶</span></button>
-        <div className="pair-text" onClick={toggle} role="button" style={{ cursor: "pointer" }}>
-          <span className="path-cell">{v.folder || "(root)"}</span> <span className="muted">on</span> <b>{v.a_name}</b> <span className="muted">and</span> <b>{v.b_name}</b>
-        </div>
-        <span className="small muted nowrap">{formatCount(v.files)} {v.files === 1 ? "file" : "files"} · {newer}</span>
-        <span style={{ marginLeft: "auto" }} className="row">
-          {v.asked > 0 && <span className="badge">{v.asked >= v.files ? "under Back up" : `${formatCount(v.asked)} under Back up`}</span>}
-          <select value="" disabled={busy} title="The others become erases under Back up; nothing is erased here" onChange={(e) => decide(e.target.value as "newer" | "a" | "b" | "both")}>
-            <option value="" disabled>Keep…</option>
-            {v.a_newer + v.b_newer > 0 && <option value="newer">the newer ones</option>}
-            <option value="a">those on {v.a_name}</option>
-            <option value="b">those on {v.b_name}</option>
-            <option value="both">both</option>
-          </select>
-        </span>
-      </div>
-      {open && (
-        <table className="table compact">
-          <thead><tr><th>File</th><th>{v.a_name}</th><th>{v.b_name}</th></tr></thead>
-          <tbody>
-            {v.sample.map((f) => <tr key={f.rel}><td className="path-cell">{f.rel}</td>{cell(f.a_size, f.a_mtime, f.b_mtime)}{cell(f.b_size, f.b_mtime, f.a_mtime)}</tr>)}
-            {v.files > v.sample.length && <tr><td colSpan={3} className="small muted">and {formatCount(v.files - v.sample.length)} more</td></tr>}
-          </tbody>
-        </table>
-      )}
-    </div>
-  );
-}
-
-function PairCard({ p, open, toggle, erase, busy, keep }: { p: DupPair; open: boolean; toggle: () => void; erase: () => void; busy: boolean; keep: (side: "other" | "rule") => void }) {
-  const same = p.keep_location_id === p.other_location_id;
-  const oneFolder = same && p.keep_folder.toLowerCase() === p.other_folder.toLowerCase();
-  const allProposed = p.files > 0 && p.proposed >= p.files;
-  return (
-    <div className="card pair">
-      <div className="card-head">
-        <button className="group-head" style={{ width: "auto", padding: 0 }} onClick={toggle} aria-expanded={open}><span className={`chev ${open ? "open" : ""}`}>▶</span></button>
-        <div className="pair-text" onClick={toggle} role="button" style={{ cursor: "pointer" }}>
-          <span className="muted">Keep </span><span className="path-cell">{p.keep_folder || "(root)"}</span> <span className="muted">on</span> <b>{p.keep_name}</b>
-          {oneFolder ? (
-            <span className="muted"> · the same content twice in this folder</span>
-          ) : (
-            <><span className="muted"> · erase </span><span className="path-cell">{p.other_folder || "(root)"}</span>{!same && <> <span className="muted">on</span> <b>{p.other_name}</b></>}</>
-          )}
-        </div>
-        <span className={`small nowrap ${p.likely > 0 ? "muted" : "ok"}`} title={p.likely > 0 ? "Same size, start and end. Both are read in full before anything is erased" : "Both were read in full and match"}>{p.likely === 0 ? "Identical" : p.likely >= p.files ? "Likely the same" : `${formatCount(p.likely)} only likely`}</span>
-        <span className="badge badge-warn">{formatBytes(p.bytes)}</span>
-        <span className="small muted nowrap">{formatCount(p.files)} {p.files === 1 ? "file" : "files"}</span>
-        <span style={{ marginLeft: "auto" }} className="row">
-          {!oneFolder && <button className="btn btn-sm btn-ghost" disabled={busy} title={`Keep ${p.other_folder || "(root)"} on ${p.other_name} instead`} onClick={() => keep("other")}>Swap</button>}
-          {p.chosen && <button className="btn btn-sm btn-ghost" disabled={busy} title="You chose this side for these two folders. Click to follow the general rule again" onClick={() => keep("rule")}>Your choice ✕</button>}
-          {p.rejected > 0 && <span className="small muted" title="You chose to keep these earlier; they are left alone.">{formatCount(p.rejected)} kept by you</span>}
-          {allProposed ? (
-            <span className="badge">under Back up</span>
-          ) : p.files > 0 ? (
-            <button className="btn btn-sm" onClick={erase}>{p.proposed > 0 ? `Erase the other ${formatCount(p.files - p.proposed)}` : `Erase ${formatCount(p.files)} extra ${p.files === 1 ? "copy" : "copies"}`}</button>
-          ) : null}
-        </span>
-      </div>
-      {open && (
-        <table className="table compact">
-          <thead><tr><th>Kept</th><th>Modified</th><th>Erased</th><th>Modified</th><th className="right">Size</th></tr></thead>
-          <tbody>
-            {p.sample.map((s, i) => (
-              <tr key={i}>
-                <td className="path-cell">{s.keep_rel}</td>
-                <td className="nowrap small muted">{formatMtime(s.keep_mtime)}</td>
-                <td className="path-cell">{s.other_rel}{s.proof === "likely" && p.likely < p.files && <span className="small muted"> · likely</span>}</td>
-                <td className="nowrap small muted">{formatMtime(s.other_mtime)}</td>
-                <td className="right nowrap">{formatBytes(s.size)}</td>
-              </tr>
-            ))}
-            {p.files > p.sample.length && <tr><td colSpan={5} className="small muted">and {formatCount(p.files - p.sample.length)} more</td></tr>}
-          </tbody>
-        </table>
-      )}
-    </div>
-  );
 }

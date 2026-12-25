@@ -852,9 +852,13 @@ export interface RoutineStats {
 /** Find → Search narrowing; every field optional. */
 export interface SearchFilter {
   families?: Family[];
+  /** File types without the dot. */
+  extensions?: string[];
   folder?: string | null;
   location_ids?: string[];
   modified_days?: number | null;
+  /** Not changed for this many days. */
+  older_days?: number | null;
   min_bytes?: number | null;
   max_bytes?: number | null;
 }
@@ -918,9 +922,30 @@ export type DedupScope = "within" | "vaults";
 
 export interface DedupOptions {
   scope: DedupScope;
-  min_size: number;
-  prefix?: string | null;
-  location_id?: string | null;
+  words?: string;
+  filter?: SearchFilter;
+  proof?: "" | "same" | "likely";
+  /** No erase asked for yet, one is waiting, or you kept the copy earlier. */
+  state?: "" | "new" | "asked" | "kept";
+}
+
+/** A row of duplicates, or some of its files (paths of the copies that go). */
+export interface DupPick {
+  key: string;
+  files?: string[] | null;
+}
+
+export interface KeepPair {
+  keep_id: string;
+  keep_folder: string;
+  other_id: string;
+  other_folder: string;
+}
+
+export interface DupType {
+  ext: string;
+  files: number;
+  bytes: number;
 }
 
 export interface DupSample {
@@ -930,6 +955,8 @@ export interface DupSample {
   keep_mtime: number;
   other_mtime: number;
   proof: Proof;
+  /** An erase is waiting under Back up. */
+  asked: boolean;
 }
 
 /** Which copy stays, after folders' own vaults and choices for two folders. */
@@ -971,6 +998,7 @@ export interface DupPair {
   /** You chose this side for these two folders. */
   chosen: boolean;
   proposed: number;
+  proposed_bytes: number;
   rejected: number;
   sample: DupSample[];
 }
@@ -978,6 +1006,8 @@ export interface DupPair {
 export interface DupReport {
   pairs: DupPair[];
   groups: number;
+  total_files: number;
+  types: DupType[];
   total_wasted: number;
   /** Files whose size, start and end match another vault file, not read in full yet: all, and those on vaults connected now. */
   likely: number;
@@ -1110,14 +1140,14 @@ export const api = {
   librarySearch: (query: string, filter: SearchFilter = {}, limit = 500) => invoke<LibNode[]>("library_search", { query, filter, limit }),
   spaceReport: () => invoke<SpaceReport>("space_report"),
   dedupPairs: (opts: DedupOptions, limit = 300) => invoke<DupReport>("dedup_pairs", { opts, limit }),
-  dedupErase: (opts: DedupOptions, key: string) => invoke<number>("dedup_erase", { opts, key }),
+  dedupFiles: (opts: DedupOptions, key: string, limit = 100_000) => invoke<DupSample[]>("dedup_files", { opts, key, limit }),
+  dedupErase: (opts: DedupOptions, picks: DupPick[]) => invoke<number>("dedup_erase", { opts, picks }),
   versionPairs: (opts: DedupOptions) => invoke<VersionPair[]>("version_pairs", { opts }),
   decideVersions: (opts: DedupOptions, key: string, keep: "newer" | "a" | "b" | "both") => invoke<number>("decide_versions", { opts, key, keep }),
   keepRule: () => invoke<KeepRule>("keep_rule"),
   setKeepRule: (rule: KeepRule) => invoke<void>("set_keep_rule", { rule }),
-  /** For these two folders keep this side, or with `forget` follow the general rule again. */
-  keepFolder: (keepId: string, keepFolder: string, otherId: string, otherFolder: string, forget = false) =>
-    invoke<void>("keep_folder", { keepId, keepFolder, otherId, otherFolder, forget }),
+  /** For each two folders keep this side, or with `forget` follow the general rule again. */
+  keepFolders: (pairs: KeepPair[], forget = false) => invoke<void>("keep_folders", { pairs, forget }),
   /** Take approvals that no longer hold off the list. */
   clearVoid: (locationId: string) => invoke<number>("clear_void", { locationId }),
 

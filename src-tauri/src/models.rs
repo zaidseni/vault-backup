@@ -502,15 +502,46 @@ pub struct DedupOptions {
     /// "within": extra copies inside one vault; "vaults": the same file on two vaults.
     #[serde(default)]
     pub scope: String,
-    /// Ignore files smaller than this (bytes).
+    /// Words that must all be in the path of one copy or the other.
     #[serde(default)]
-    pub min_size: i64,
-    /// Only pairs with a side under this folder.
+    pub words: String,
+    /// Of duplicates: the kind, type and date of the copy that would go and
+    /// the drive it is on; the folder may be either copy's.
     #[serde(default)]
-    pub prefix: Option<String>,
-    /// Only pairs with a side on this drive.
+    pub filter: SearchFilter,
+    /// "same" | "likely"; empty for both.
     #[serde(default)]
-    pub location_id: Option<String>,
+    pub proof: String,
+    /// "new" (no erase asked for) | "asked" | "kept" (refused earlier).
+    #[serde(default)]
+    pub state: String,
+}
+
+/// Duplicates to erase: a folder pair, or some of its files.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DupPick {
+    pub key: String,
+    /// Paths of the copies that go; all that the filters show when missing.
+    #[serde(default)]
+    pub files: Option<Vec<String>>,
+}
+
+/// Two folders with the same files, and which of them keeps its copies.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct KeepPair {
+    pub keep_id: String,
+    pub keep_folder: String,
+    pub other_id: String,
+    pub other_folder: String,
+}
+
+/// Duplicates of one file type.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DupType {
+    /// Without the dot, lower case.
+    pub ext: String,
+    pub files: i64,
+    pub bytes: i64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -522,6 +553,8 @@ pub struct DupSample {
     pub other_mtime: i64,
     /// "same" (checksums match) | "likely" (not both read in full yet)
     pub proof: String,
+    /// An erase is waiting or approved.
+    pub asked: bool,
 }
 
 /// Which copy of a duplicate stays, after the choices made for two folders
@@ -579,6 +612,7 @@ pub struct DupPair {
     pub chosen: bool,
     /// Of those, erases already waiting or approved in Pending.
     pub proposed: i64,
+    pub proposed_bytes: i64,
     /// Copies the owner refused to erase earlier (left alone).
     pub rejected: i64,
     pub sample: Vec<DupSample>,
@@ -649,6 +683,11 @@ pub struct DupReport {
     pub pairs: Vec<DupPair>,
     /// Duplicate groups behind the pairs.
     pub groups: i64,
+    /// Extra copies in all pairs, listed or not.
+    pub total_files: i64,
+    /// The file types among them, most space first (the type filter itself
+    /// left out, so that another type can be added to it).
+    pub types: Vec<DupType>,
     pub total_wasted: i64,
     /// Files whose size, start and end match another vault file, not read in
     /// full yet: all of them, and those on vaults connected now.
@@ -1357,7 +1396,10 @@ pub struct SearchFilter {
     /// photos | video | audio | documents | archives | other
     #[serde(default)]
     pub families: Vec<String>,
-    /// A standard top-level folder (Pictures, Documents…).
+    /// File types without the dot, lower case; any of them.
+    #[serde(default)]
+    pub extensions: Vec<String>,
+    /// A standard top-level folder (Pictures, Documents…), or any other.
     #[serde(default)]
     pub folder: Option<String>,
     #[serde(default)]
@@ -1365,6 +1407,9 @@ pub struct SearchFilter {
     /// Changed within this many days.
     #[serde(default)]
     pub modified_days: Option<i64>,
+    /// Not changed for this many days.
+    #[serde(default)]
+    pub older_days: Option<i64>,
     #[serde(default)]
     pub min_bytes: Option<i64>,
     #[serde(default)]
@@ -1373,7 +1418,7 @@ pub struct SearchFilter {
 
 impl SearchFilter {
     pub fn is_empty(&self) -> bool {
-        self.families.is_empty() && self.folder.as_deref().map_or(true, str::is_empty) && self.location_ids.is_empty() && self.modified_days.is_none() && self.min_bytes.is_none() && self.max_bytes.is_none()
+        self.families.is_empty() && self.extensions.is_empty() && self.older_days.is_none() && self.folder.as_deref().map_or(true, str::is_empty) && self.location_ids.is_empty() && self.modified_days.is_none() && self.min_bytes.is_none() && self.max_bytes.is_none()
     }
 }
 

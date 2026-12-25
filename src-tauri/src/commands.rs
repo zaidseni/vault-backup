@@ -1077,16 +1077,28 @@ pub async fn dedup_pairs(state: State<'_, AppState>, opts: DedupOptions, limit: 
     .map_err(err)?
 }
 
-/// Ask for one pair's extra copies to be erased: pending changes for the
+/// The files behind one row of duplicates.
+#[tauri::command]
+pub async fn dedup_files(state: State<'_, AppState>, opts: DedupOptions, key: String, limit: Option<usize>) -> CmdResult<Vec<DupSample>> {
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = db.conn().map_err(err)?;
+        crate::library::dedup_files(&conn, &opts, &key, limit.unwrap_or(1000).clamp(10, 100_000)).map_err(err)
+    })
+    .await
+    .map_err(err)?
+}
+
+/// Ask for the picked extra copies to be erased: pending changes for the
 /// Pending page, never a direct delete.
 #[tauri::command]
-pub async fn dedup_erase(app: AppHandle, state: State<'_, AppState>, opts: DedupOptions, key: String) -> CmdResult<usize> {
+pub async fn dedup_erase(app: AppHandle, state: State<'_, AppState>, opts: DedupOptions, picks: Vec<DupPick>) -> CmdResult<usize> {
     let _busy = crate::finish::Busy::hold();
     let db = state.db.clone();
     let n = tauri::async_runtime::spawn_blocking(move || {
         let conn = db.conn().map_err(err)?;
         let locs = resolved_locations(&conn).map_err(err)?;
-        crate::library::dedup_erase(&conn, &opts, &locs, &key).map_err(err)
+        crate::library::dedup_erase(&conn, &opts, &locs, &picks).map_err(err)
     })
     .await
     .map_err(err)??;
@@ -1143,13 +1155,20 @@ pub async fn set_keep_rule(app: AppHandle, state: State<'_, AppState>, rule: Kee
 /// For two folders with the same files: keep those on this side, or (with
 /// `forget`) follow the general rule again.
 #[tauri::command]
-pub async fn keep_folder(app: AppHandle, state: State<'_, AppState>, keep_id: String, keep_folder: String, other_id: String, other_folder: String, forget: bool) -> CmdResult<()> {
-    let conn = state.db.conn().map_err(err)?;
-    let (k, o) = ((keep_id.as_str(), keep_folder.as_str()), (other_id.as_str(), other_folder.as_str()));
-    if forget { crate::keep::forget_pair(&conn, k, o) } else { crate::keep::set_pair(&conn, k, o) }.map_err(err)?;
-    drop(conn);
-    tauri::async_runtime::spawn_blocking(move || ops::rebuild_plan(&app)).await.map_err(err)?;
-    Ok(())
+pub async fn keep_folders(app: AppHandle, state: State<'_, AppState>, pairs: Vec<KeepPair>, forget: bool) -> CmdResult<()> {
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = db.conn().map_err(err)?;
+        let set = pairs.iter().try_for_each(|p| {
+            let (k, o) = ((p.keep_id.as_str(), p.keep_folder.as_str()), (p.other_id.as_str(), p.other_folder.as_str()));
+            if forget { crate::keep::forget_pair(&conn, k, o) } else { crate::keep::set_pair(&conn, k, o) }
+        });
+        drop(conn);
+        ops::rebuild_plan(&app); // also after one that failed: those before it hold
+        set.map_err(err)
+    })
+    .await
+    .map_err(err)?
 }
 
 /// Take approvals that no longer hold off the list.

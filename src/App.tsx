@@ -11,6 +11,7 @@ import Routines from "./pages/Routines";
 import Library from "./pages/Library";
 import Settings from "./pages/Settings";
 import History from "./pages/History";
+import { Safe } from "./components/ui";
 import { checkForUpdate, useUpdateState } from "./updates";
 
 /// The sidebar follows the three jobs (Home, Back up, Find), then the
@@ -48,7 +49,13 @@ export default function App() {
   }, []);
   const [plan, setPlan] = useState<PlanSummary | null>(null);
   const [opStates, setOpStates] = useState<OpState[]>([]);
-  const refreshOps = useCallback(() => api.opStates().then(setOpStates).catch(() => {}), []);
+  // Timers skip a turn while their last question is unanswered: on a busy
+  // drive they would pile up.
+  const asking = useRef({ all: 0, ops: 0 });
+  const refreshOps = useCallback(() => {
+    asking.current.ops++;
+    return api.opStates().then(setOpStates).catch(() => {}).finally(() => { asking.current.ops--; });
+  }, []);
   const setPaused = useCallback(async (opId: string, paused: boolean) => {
     try {
       await api.pauseOp(opId, paused);
@@ -191,6 +198,7 @@ export default function App() {
   }, [toast]);
 
   const refresh = useCallback(async () => {
+    asking.current.all++;
     try {
       const [locs, jbs, pl] = await Promise.all([api.listLocations(), api.listJobs(), api.planSummary()]);
       setLocations(locs);
@@ -199,20 +207,21 @@ export default function App() {
     } catch (e) {
       toast(errorText(e), "error");
     } finally {
+      asking.current.all--;
       setLoading(false);
     }
   }, [toast]);
 
   useEffect(() => {
     void refresh();
-    const timer = window.setInterval(() => void refresh(), 15000);
+    const timer = window.setInterval(() => { if (!asking.current.all) void refresh(); }, 15000);
     return () => window.clearInterval(timer);
   }, [refresh]);
 
   // Pause and waiting flags for every page's buttons.
   useEffect(() => {
     void refreshOps();
-    const t = window.setInterval(() => void refreshOps(), 2000);
+    const t = window.setInterval(() => { if (!asking.current.ops) void refreshOps(); }, 2000);
     return () => window.clearInterval(t);
   }, [refreshOps]);
 
@@ -440,6 +449,7 @@ export default function App() {
             ))}
           </div>
         )}
+        <Safe key={page}>
         {page === "dashboard" && <Dashboard store={store} />}
         {page === "locations" && <Locations store={store} />}
         {page === "pending" && <Pending store={store} />}
@@ -447,8 +457,9 @@ export default function App() {
         {page === "library" && <Library store={store} />}
         {(page === "activity" || page === "sessions" || page === "changes") && <History store={store} page={page} />}
         {page === "settings" && <Settings store={store} />}
+        </Safe>
       </main>
-      <Prompts prompts={prompts} dismiss={dismiss} store={store} />
+      <Safe><Prompts prompts={prompts} dismiss={dismiss} store={store} /></Safe>
       <FinishCountdown store={store} />
       <div className="toasts">
         {toasts.map((t) => (

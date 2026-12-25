@@ -226,6 +226,7 @@ Prompts (modal, one at a time): new drive role, scan now, what the connected dri
 | Drive letters change | Markers identify drives, not letters. |
 | Long paths, reserved names, case differences | Long-path aware APIs; case-insensitive comparison on Windows; names that cannot exist on the destination are reported, not silently renamed. |
 | Two files in one folder whose names differ only in capitals | Paths compare without case, so one record cannot stand for both. A scan lists them apart; nothing is copied, replaced or erased under either name until one is renamed (`twins.rs`). |
+| A slow, sleeping or busy drive freezes the window | No command runs on the window's own thread (a test holds this); the question which disk is behind which letter, seconds long, is answered from the last answer and renewed in the background; long lists draw only the rows in view; a part that cannot be drawn says so instead of blanking the window. |
 | App not running on Sunday | Starts with Windows, lives in the tray; a missed Sunday is shown at next start. |
 | Unsigned installer | Windows SmartScreen will warn on first run. Code signing is a later decision (costs money). |
 

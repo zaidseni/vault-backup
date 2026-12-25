@@ -50,12 +50,16 @@ fn resolve_pair(conn: &rusqlite::Connection, job: &Job) -> anyhow::Result<(Locat
 
 // ---------------------------------------------------------------- locations
 
-#[tauri::command]
+// Every command runs away from the window's own thread, which a plain
+// `#[tauri::command]` on a plain `fn` does not: there, one slow drive or a
+// busy catalog freezes the whole window. `window_never_waits` holds this.
+
+#[tauri::command(async)]
 pub fn list_disks() -> Vec<DiskInfo> {
     locations::list_disks()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn standard_folders() -> Vec<String> {
     layout::STANDARD_FOLDERS.iter().map(|s| s.to_string()).collect()
 }
@@ -148,7 +152,7 @@ fn add_location_inner(app: &AppHandle, db: &db::Db, name: String, kind: String, 
 
 /// Rename a location and/or change its role. A role change may move the
 /// folder, reset the records or retire a vault (see `roles::change_role`).
-#[tauri::command]
+#[tauri::command(async)]
 pub fn update_location(app: AppHandle, state: State<AppState>, id: String, name: String, kind: String) -> CmdResult<Location> {
     let conn = state.db.conn().map_err(err)?;
     let mut loc = load_location(&conn, &id)?;
@@ -182,7 +186,7 @@ pub fn update_location(app: AppHandle, state: State<AppState>, id: String, name:
     Ok(loc)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn folder_vaults(state: State<AppState>) -> CmdResult<Vec<FolderVault>> {
     let conn = state.db.conn().map_err(err)?;
     let map = db::folder_vaults(&conn).map_err(err)?;
@@ -193,7 +197,7 @@ pub fn folder_vaults(state: State<AppState>) -> CmdResult<Vec<FolderVault>> {
 }
 
 /// Assign (or unassign with None) the vault a standard folder's files go to.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_folder_vault(app: AppHandle, state: State<AppState>, folder: String, location_id: Option<String>) -> CmdResult<()> {
     if !layout::is_standard(&folder) {
         return Err(format!("'{folder}' is not one of the standard folders"));
@@ -212,7 +216,7 @@ pub fn set_folder_vault(app: AppHandle, state: State<AppState>, folder: String, 
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_sessions(state: State<AppState>, limit: Option<i64>) -> CmdResult<Vec<Session>> {
     let conn = state.db.conn().map_err(err)?;
     db::list_sessions(&conn, limit.unwrap_or(20)).map_err(err)
@@ -220,13 +224,13 @@ pub fn list_sessions(state: State<AppState>, limit: Option<i64>) -> CmdResult<Ve
 
 // ------------------------------------------------------------------ settings
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_settings(state: State<AppState>) -> CmdResult<Settings> {
     let conn = state.db.conn().map_err(err)?;
     schedule::settings(&conn).map_err(err)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_settings(app: AppHandle, state: State<AppState>, settings: Settings) -> CmdResult<Settings> {
     let conn = state.db.conn().map_err(err)?;
     schedule::save_settings(&conn, &settings).map_err(err)?;
@@ -239,7 +243,7 @@ pub fn set_settings(app: AppHandle, state: State<AppState>, settings: Settings) 
 
 /// The backup calendar and which drives should meet, from the waiting
 /// changes.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn recommendation(state: State<AppState>) -> CmdResult<Recommendation> {
     let conn = state.db.conn().map_err(err)?;
     let disks = locations::list_disks();
@@ -253,18 +257,18 @@ pub fn recommendation(state: State<AppState>) -> CmdResult<Recommendation> {
 
 // --------------------------------------------------------------------- files
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_dir(state: State<AppState>, path: String) -> CmdResult<DirListing> {
     let conn = state.db.conn().map_err(err)?;
     crate::files::list_dir(&conn, &path).map_err(err)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn make_dir(parent: String, name: String) -> CmdResult<String> {
     crate::files::make_dir(&parent, &name).map_err(err)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn rename_path(path: String, new_name: String) -> CmdResult<String> {
     crate::files::rename(&path, &new_name).map_err(err)
 }
@@ -289,7 +293,7 @@ pub async fn file_checksum(path: String) -> CmdResult<String> {
 }
 
 /// Copy or move a selection into a folder, as a background operation.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn start_transfer(app: AppHandle, state: State<AppState>, sources: Vec<String>, dest_dir: String, is_move: bool, policy: Option<String>) -> CmdResult<String> {
     let policy = match policy {
         Some(p) => crate::engine::Policy::parse(&p),
@@ -318,14 +322,14 @@ pub async fn plan_transfer(app: AppHandle, state: State<'_, AppState>, sources: 
     .map_err(err)?
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn reveal_path(app: AppHandle, path: String) -> CmdResult<()> {
     crate::files::reveal(&app, &path).map_err(err)
 }
 
 /// Show a file or folder of a registered drive in Explorer; one that is not
 /// there yet opens the nearest folder that is.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn reveal_in(app: AppHandle, state: State<AppState>, location_id: String, rel: String) -> CmdResult<()> {
     let conn = state.db.conn().map_err(err)?;
     let loc = load_location(&conn, &location_id)?;
@@ -355,7 +359,7 @@ fn drive_busy(app: &AppHandle, letter: &str) -> Option<String> {
     ops::drive_in_use(app, letter).then(|| "A scan, copy or backup is using this drive right now: wait for it to finish, or stop it from Activity".to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn drive_info(app: AppHandle, state: State<AppState>, drive: String) -> CmdResult<DriveToolsInfo> {
     let conn = state.db.conn().map_err(err)?;
     let mut info = crate::drives::info(Some(&conn), &drive).map_err(err)?;
@@ -436,7 +440,7 @@ pub async fn purge_trash(state: State<'_, AppState>, location_id: String, base: 
     .map_err(err)?
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn role_history(state: State<AppState>, location_id: String) -> CmdResult<Vec<RoleChange>> {
     let conn = state.db.conn().map_err(err)?;
     db::list_role_changes(&conn, &location_id).map_err(err)
@@ -462,7 +466,7 @@ pub async fn remove_location(app: AppHandle, state: State<'_, AppState>, id: Str
     .map_err(err)?
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn check_layout(state: State<AppState>, location_id: String) -> CmdResult<LayoutReport> {
     let conn = state.db.conn().map_err(err)?;
     let loc = load_location(&conn, &location_id)?;
@@ -472,7 +476,7 @@ pub fn check_layout(state: State<AppState>, location_id: String) -> CmdResult<La
     roles::layout_for(&loc.kind, Path::new(&loc.root_path)).map_err(err)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn start_scan(app: AppHandle, state: State<AppState>, location_id: String, deep: bool, verify: Option<bool>) -> CmdResult<String> {
     let conn = state.db.conn().map_err(err)?;
     let loc = load_location(&conn, &location_id)?;
@@ -481,7 +485,7 @@ pub fn start_scan(app: AppHandle, state: State<AppState>, location_id: String, d
     ops::start_scan_mode(&app, loc, mode)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn prepare_disconnect(app: AppHandle, state: State<AppState>, location_id: String, refresh: bool, writing: String) -> CmdResult<DisconnectStart> {
     let conn = state.db.conn().map_err(err)?;
     let loc = load_location(&conn, &location_id)?;
@@ -490,12 +494,12 @@ pub fn prepare_disconnect(app: AppHandle, state: State<AppState>, location_id: S
 }
 
 /// End a program that blocks an eject; only one the app just named.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn end_blocker(pid: u32) -> CmdResult<String> {
     crate::eject::end_program(pid).map_err(err)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn cancel_op(app: AppHandle, op_id: String) -> CmdResult<()> {
     ops::cancel(&app, &op_id);
     crate::finish::stopped(&app);
@@ -503,13 +507,13 @@ pub fn cancel_op(app: AppHandle, op_id: String) -> CmdResult<()> {
 }
 
 /// What the computer does when everything is done.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn finish_state(app: AppHandle) -> CmdResult<FinishState> {
     Ok(crate::finish::state(&app))
 }
 
 /// `action`: "sleep", "hibernate", "shutdown", or "none" to stay on.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_finish(app: AppHandle, action: String, force: bool) -> CmdResult<FinishState> {
     let act = match action.as_str() {
         "none" => None,
@@ -519,36 +523,36 @@ pub fn set_finish(app: AppHandle, action: String, force: bool) -> CmdResult<Fini
 }
 
 /// Do not wait for the rest of the countdown.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn finish_now() -> CmdResult<()> {
     crate::finish::now();
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn take_finish_report(state: State<AppState>) -> CmdResult<Option<FinishReport>> {
     let conn = state.db.conn().map_err(err)?;
     crate::finish::take_report(&conn).map_err(err)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn active_ops(app: AppHandle) -> CmdResult<Vec<String>> {
     Ok(ops::active(&app))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn op_states(app: AppHandle) -> CmdResult<Vec<OpState>> {
     Ok(ops::states(&app))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn pause_op(app: AppHandle, op_id: String, paused: bool) -> CmdResult<()> {
     ops::set_paused(&app, &op_id, paused);
     Ok(())
 }
 
 /// The window's answer to a "file already exists" question.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn answer_conflict(state: State<AppState>, id: String, answer: ConflictAnswer) -> CmdResult<()> {
     let qs = state.questions.lock().map_err(err)?;
     match qs.get(&id) {
@@ -559,7 +563,7 @@ pub fn answer_conflict(state: State<AppState>, id: String, answer: ConflictAnswe
 
 /// Questions still waiting for an answer, for a window that was not
 /// listening when they were asked (opened from the tray, reloaded).
-#[tauri::command]
+#[tauri::command(async)]
 pub fn pending_questions(state: State<AppState>) -> CmdResult<Vec<ConflictQuestion>> {
     let qs = state.questions.lock().map_err(err)?;
     Ok(qs.values().map(|(_, q)| q.clone()).collect())
@@ -567,7 +571,7 @@ pub fn pending_questions(state: State<AppState>) -> CmdResult<Vec<ConflictQuesti
 
 /// Move a damaged catalog aside and start over. Refused while an operation
 /// is writing to it.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn reset_catalog(app: AppHandle, state: State<AppState>) -> CmdResult<String> {
     if !ops::active(&app).is_empty() {
         return Err("Wait for the running operations to finish (or stop them) first".to_string());
@@ -593,7 +597,7 @@ pub async fn catalog_health(state: State<'_, AppState>) -> CmdResult<String> {
 
 // ----------------------------------------------------------- maintenance
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn reset_settings(app: AppHandle, state: State<AppState>) -> CmdResult<Settings> {
     let conn = state.db.conn().map_err(err)?;
     let s = schedule::reset_settings(&conn).map_err(err)?;
@@ -734,7 +738,7 @@ pub async fn backup_catalog(state: State<'_, AppState>, dest_dir: String) -> Cmd
     .map_err(err)?
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn open_data_folder(app: AppHandle) -> CmdResult<()> {
     use tauri_plugin_opener::OpenerExt;
     let dir = app.path().app_data_dir().map_err(err)?;
@@ -743,7 +747,7 @@ pub fn open_data_folder(app: AppHandle) -> CmdResult<()> {
 
 // --------------------------------------------------------------------- plan
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_actions(
     state: State<AppState>,
     status: Option<String>,
@@ -760,7 +764,7 @@ pub fn list_actions(
     .map_err(err)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_actions_status(app: AppHandle, state: State<AppState>, ids: Vec<i64>, status: String) -> CmdResult<usize> {
     if !matches!(status.as_str(), "pending" | "approved" | "rejected") {
         return Err("Status must be pending, approved or rejected".to_string());
@@ -811,7 +815,7 @@ pub async fn keep_on(app: AppHandle, state: State<'_, AppState>, ids: Vec<i64>, 
 }
 
 /// Approve or reject every pending change of one vault in one go.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn decide_all(app: AppHandle, state: State<AppState>, location_id: String, status: String) -> CmdResult<usize> {
     if !matches!(status.as_str(), "approved" | "rejected") {
         return Err("Status must be approved or rejected".to_string());
@@ -826,7 +830,7 @@ pub fn decide_all(app: AppHandle, state: State<AppState>, location_id: String, s
     Ok(n)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn apply_actions(app: AppHandle, state: State<AppState>, location_id: String) -> CmdResult<String> {
     let conn = state.db.conn().map_err(err)?;
     let loc = load_location(&conn, &location_id)?;
@@ -842,20 +846,20 @@ pub async fn rebuild_plan(app: AppHandle) -> CmdResult<PlanSummary> {
         .ok_or_else(|| "Could not rebuild the plan".to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn plan_summary(app: AppHandle) -> CmdResult<PlanSummary> {
     ops::current_plan(&app).ok_or_else(|| "Could not read the plan".to_string())
 }
 
 // --------------------------------------------------------------------- jobs
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_jobs(state: State<AppState>) -> CmdResult<Vec<Job>> {
     let conn = state.db.conn().map_err(err)?;
     db::list_jobs(&conn).map_err(err)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn save_job(state: State<AppState>, job: JobInput) -> CmdResult<Job> {
     if job.name.trim().is_empty() {
         return Err("Give the job a name".to_string());
@@ -872,13 +876,13 @@ pub fn save_job(state: State<AppState>, job: JobInput) -> CmdResult<Job> {
     db::save_job(&conn, &job).map_err(err)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn delete_job(state: State<AppState>, id: String) -> CmdResult<()> {
     let conn = state.db.conn().map_err(err)?;
     db::delete_job(&conn, &id).map_err(err)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn start_job(app: AppHandle, state: State<AppState>, job_id: String) -> CmdResult<StartedRun> {
     let conn = state.db.conn().map_err(err)?;
     let job = db::get_job(&conn, &job_id)
@@ -908,7 +912,7 @@ pub fn start_job(app: AppHandle, state: State<AppState>, job_id: String) -> CmdR
     Ok(StartedRun { run_id, op_id: key })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_runs(state: State<AppState>, job_id: String, limit: Option<i64>) -> CmdResult<Vec<Run>> {
     let conn = state.db.conn().map_err(err)?;
     db::list_runs(&conn, &job_id, limit.unwrap_or(20)).map_err(err)
@@ -930,7 +934,7 @@ pub async fn compare_job(state: State<'_, AppState>, job_id: String) -> CmdResul
 
 // ------------------------------------------------------------------ catalog
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn search_files(
     state: State<AppState>,
     query: String,
@@ -963,7 +967,7 @@ pub async fn routine_stats(state: State<'_, AppState>) -> CmdResult<Vec<RoutineS
 }
 
 /// Leave a suggested folder out of backups (the suggestion becomes a Skip).
-#[tauri::command]
+#[tauri::command(async)]
 pub fn dismiss_suggestion(app: AppHandle, state: State<AppState>, id: String) -> CmdResult<()> {
     let conn = state.db.conn().map_err(err)?;
     crate::routines::dismiss_suggestion(&conn, &id).map_err(err)?;
@@ -974,7 +978,7 @@ pub fn dismiss_suggestion(app: AppHandle, state: State<AppState>, id: String) ->
 
 /// Approve every copy the planner lined up from one device to one target
 /// (the hierarchy prompt's "copy now" / "stage now") and start applying.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn approve_device(app: AppHandle, state: State<AppState>, device_id: String, target_id: String) -> CmdResult<RuleRun> {
     let conn = state.db.conn().map_err(err)?;
     let target = load_location(&conn, &target_id)?;
@@ -1012,7 +1016,7 @@ pub async fn device_report(state: State<'_, AppState>, device_id: String) -> Cmd
     .map_err(err)?
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn drive_history(state: State<AppState>, location_id: String, limit: Option<i64>) -> CmdResult<Vec<DriveEventRow>> {
     let conn = state.db.conn().map_err(err)?;
     db::drive_history(&conn, &location_id, limit.unwrap_or(100).clamp(1, 1000)).map_err(err)
@@ -1149,7 +1153,7 @@ pub async fn decide_versions(app: AppHandle, state: State<'_, AppState>, opts: D
 }
 
 /// Which copy of a duplicate stays: one rule for Find and the planner.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn keep_rule(state: State<AppState>) -> CmdResult<KeepRule> {
     crate::library::keep_rule(&state.db.conn().map_err(err)?).map_err(err)
 }
@@ -1180,7 +1184,7 @@ pub async fn dedup_keep(app: AppHandle, state: State<'_, AppState>, opts: DedupO
 }
 
 /// The room on each vault, with what is on its way there.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn drive_rooms(state: State<AppState>) -> CmdResult<Vec<DriveRoom>> {
     let conn = state.db.conn().map_err(err)?;
     let locs = resolved_locations(&conn).map_err(err)?;
@@ -1188,7 +1192,7 @@ pub fn drive_rooms(state: State<AppState>) -> CmdResult<Vec<DriveRoom>> {
 }
 
 /// Take approvals that no longer hold off the list.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn clear_void(app: AppHandle, state: State<AppState>, location_id: Option<String>) -> CmdResult<usize> {
     let n = crate::approvals::clear_void(&state.db.conn().map_err(err)?, location_id.as_deref()).map_err(err)?;
     if let Some(summary) = ops::current_plan(&app) {
@@ -1198,7 +1202,7 @@ pub fn clear_void(app: AppHandle, state: State<AppState>, location_id: Option<St
     Ok(n)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn start_hash_candidates(app: AppHandle) -> CmdResult<String> {
     ops::start_hash_candidates(&app)
 }
@@ -1218,7 +1222,7 @@ pub async fn drive_health(state: State<'_, AppState>, location_id: String, smart
         let mut loc = load_location(&conn, &id)?;
         let disks = locations::list_disks();
         locations::resolve(&mut loc, &disks);
-        let phys = crate::health::physical_disks(false);
+        let phys = crate::health::physical_disks();
         let mount = locations::disk_for(Path::new(&loc.root_path), &disks).map(|d| d.mount_point.clone()).unwrap_or_default();
         let disk = crate::health::disk_at(&phys, &mount).cloned();
         // Remember what the disk is, for the shelf-time advice while it is away.
@@ -1324,7 +1328,7 @@ pub async fn undo_change(app: AppHandle, state: State<'_, AppState>, change_id: 
 }
 
 /// What undoing a whole session would do (shown before the user confirms).
-#[tauri::command]
+#[tauri::command(async)]
 pub fn undo_session_plan(state: State<AppState>, session_id: i64) -> CmdResult<UndoPlan> {
     let conn = state.db.conn().map_err(err)?;
     let disks = locations::list_disks();
@@ -1361,28 +1365,28 @@ pub async fn undo_session(app: AppHandle, state: State<'_, AppState>, session_id
 }
 
 /// How many changes emptying a trash batch (or the whole trash) would make final.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn changes_in_trash(state: State<AppState>, location_id: String, stamp: Option<String>) -> CmdResult<i64> {
     let conn = state.db.conn().map_err(err)?;
     db::count_changes_in_trash(&conn, &location_id, stamp.as_deref()).map_err(err)
 }
 
 /// SMART reads of a drive, oldest first, for the trend sparkline.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn smart_history(state: State<AppState>, location_id: String, limit: Option<i64>) -> CmdResult<Vec<SmartReading>> {
     let conn = state.db.conn().map_err(err)?;
     crate::db::smart_readings(&conn, &location_id, limit.unwrap_or(120).clamp(2, 2000)).map_err(err)
 }
 
 /// Files of a drive whose content no longer matches the checksum on record.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_mismatches(state: State<AppState>, location_id: String) -> CmdResult<Vec<Mismatch>> {
     let conn = state.db.conn().map_err(err)?;
     crate::db::list_mismatches(&conn, &location_id).map_err(err)
 }
 
 /// Files of a drive whose names differ only in capitals.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_twins(state: State<AppState>, location_id: String) -> CmdResult<Vec<Twin>> {
     let conn = state.db.conn().map_err(err)?;
     crate::db::list_twins(&conn, &location_id).map_err(err)
@@ -1403,7 +1407,7 @@ pub async fn start_self_test(state: State<'_, AppState>, location_id: String, lo
             return Err(format!("'{}' is not connected.", loc.name));
         }
         let mount = locations::disk_for(Path::new(&loc.root_path), &disks).map(|d| d.mount_point.clone()).unwrap_or_default();
-        let phys = crate::health::physical_disks(false);
+        let phys = crate::health::physical_disks();
         let Some(disk) = crate::health::disk_at(&phys, &mount) else {
             return Err("Windows did not say which physical disk this is".into());
         };
@@ -1548,7 +1552,7 @@ pub async fn list_routines(state: State<'_, AppState>) -> CmdResult<Vec<Routine>
 }
 
 /// Create or change a routine; the plan follows it at once.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn save_routine(app: AppHandle, state: State<AppState>, routine: RoutineInput) -> CmdResult<Routine> {
     let conn = state.db.conn().map_err(err)?;
     let locs = resolved_locations(&conn).map_err(err)?;
@@ -1558,7 +1562,7 @@ pub fn save_routine(app: AppHandle, state: State<AppState>, routine: RoutineInpu
     Ok(saved)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn delete_routine(app: AppHandle, state: State<AppState>, id: String) -> CmdResult<()> {
     let conn = state.db.conn().map_err(err)?;
     crate::routines::delete(&conn, &id).map_err(err)?;
@@ -1568,7 +1572,7 @@ pub fn delete_routine(app: AppHandle, state: State<AppState>, id: String) -> Cmd
 }
 
 /// active | paused | dismissed (suggested is set by the app).
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_routine_status(app: AppHandle, state: State<AppState>, id: String, status: String) -> CmdResult<()> {
     let conn = state.db.conn().map_err(err)?;
     crate::routines::set_status(&conn, &id, &status).map_err(err)?;
@@ -1577,7 +1581,7 @@ pub fn set_routine_status(app: AppHandle, state: State<AppState>, id: String, st
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn reorder_routines(app: AppHandle, state: State<AppState>, ids: Vec<String>) -> CmdResult<()> {
     let conn = state.db.conn().map_err(err)?;
     crate::routines::reorder(&conn, &ids).map_err(err)?;
@@ -1600,7 +1604,7 @@ pub async fn preview_routine(state: State<'_, AppState>, routine: RoutineInput, 
 }
 
 /// Starter routines, pre-filled for the drives registered.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn routine_templates(state: State<AppState>) -> CmdResult<Vec<RoutineTemplate>> {
     let conn = state.db.conn().map_err(err)?;
     let locs = resolved_locations(&conn).map_err(err)?;
@@ -1609,7 +1613,7 @@ pub fn routine_templates(state: State<AppState>) -> CmdResult<Vec<RoutineTemplat
 
 /// Run one routine now: approve what the plan holds for it (erasures only
 /// once due) and start applying on every connected drive concerned.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn run_routine(app: AppHandle, state: State<AppState>, id: String) -> CmdResult<RuleRun> {
     let conn = state.db.conn().map_err(err)?;
     let locs = resolved_locations(&conn).map_err(err)?;
@@ -1663,4 +1667,15 @@ pub fn run_routine(app: AppHandle, state: State<AppState>, id: String) -> CmdRes
         let _ = app.emit("plan-updated", &summary);
     }
     Ok(RuleRun { approved: n as i64, target_location_id: None, target_name: None, op_id, message })
+}
+
+#[cfg(test)]
+mod tests {
+    /// A plain command on a plain function runs on the window's thread.
+    #[test]
+    fn window_never_waits() {
+        let lines: Vec<&str> = include_str!("commands.rs").lines().collect();
+        let bad: Vec<&str> = lines.windows(2).filter(|w| w[0].trim() == "#[tauri::command]" && !w[1].contains("async fn")).map(|w| w[1]).collect();
+        assert!(bad.is_empty(), "mark these #[tauri::command(async)]: {bad:?}");
+    }
 }

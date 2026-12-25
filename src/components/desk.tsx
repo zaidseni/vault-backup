@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 
 /* Desktop conventions (Windows UX guide): right-click menus that carry the
    same commands as the buttons, with the default one bold and first; column
@@ -64,6 +64,48 @@ function ContextMenu({ x, y, items, under, close }: { x: number; y: number; item
       )}
     </div>
   );
+}
+
+// ------------------------------------------------------------- long lists
+
+/** Rows drawn beyond each edge of what is visible, so scrolling shows no gaps. */
+const SPARE = 12;
+
+/**
+ * Draws only the rows of a long table that can be seen. A folder of 6,000
+ * files took a second per redraw, more often than which a running copy
+ * reports. Rows must all be equally high and carry `data-row`; `before` and
+ * `after` are the heights to keep free above and below them.
+ */
+export function useWindowed(count: number): { box: (el: HTMLDivElement | null) => void; from: number; to: number; before: number; after: number } {
+  const el = useRef<HTMLDivElement | null>(null);
+  const [view, setView] = useState({ from: 0, to: 60, row: 28 });
+  const look = useCallback(() => {
+    const b = el.current;
+    if (!b) return;
+    setView((v) => {
+      const row = b.querySelector<HTMLElement>("[data-row]")?.getBoundingClientRect().height || v.row;
+      const from = Math.max(0, Math.floor(b.scrollTop / row) - SPARE);
+      const to = Math.ceil((b.scrollTop + b.clientHeight) / row) + SPARE;
+      return v.from === from && v.to === to && v.row === row ? v : { from, to, row };
+    });
+  }, []);
+  const stop = useRef<(() => void) | null>(null);
+  const box = useCallback((b: HTMLDivElement | null) => {
+    stop.current?.();
+    stop.current = null;
+    el.current = b;
+    if (!b) return;
+    b.addEventListener("scroll", look, { passive: true });
+    const size = new ResizeObserver(look);
+    size.observe(b);
+    stop.current = () => { b.removeEventListener("scroll", look); size.disconnect(); };
+  }, [look]);
+  useLayoutEffect(look, [count, look]);
+  // A list that became shorter: never past its end.
+  const to = Math.min(count, view.to);
+  const from = Math.min(view.from, Math.max(0, to - 1));
+  return { box, from, to, before: from * view.row, after: (count - to) * view.row };
 }
 
 // ------------------------------------------------------------------- sort

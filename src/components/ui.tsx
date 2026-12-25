@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { Component, useEffect, useRef, useState, type ReactNode } from "react";
 import type { DriveHealth, Location, LocationKind, ScanProgress } from "../api";
 import { percent, scanPhaseText, scanReads } from "../format";
 
@@ -54,6 +54,24 @@ export function Progress({ value, total, className = "" }: { value: number; tota
       <div className="progress-bar" style={{ width: `${pct}%` }} />
     </div>
   );
+}
+
+/** Keeps a mistake in one part from blanking the whole window. The work itself runs outside the window and is not touched. */
+export class Safe extends Component<{ children: ReactNode; onClose?: () => void }, { why: string | null }> {
+  state = { why: null };
+  static getDerivedStateFromError(e: unknown) {
+    return { why: e instanceof Error ? e.message : String(e) };
+  }
+  render() {
+    if (this.state.why === null) return this.props.children;
+    return (
+      <div className="callout warn safe" role="alert">
+        <span title={this.state.why}>This part could not be shown. Copies and scans carry on.</span>
+        <button className="btn btn-sm" onClick={() => this.setState({ why: null })}>Show again</button>
+        {this.props.onClose && <button className="btn btn-sm btn-ghost" onClick={this.props.onClose}>Close</button>}
+      </div>
+    );
+  }
 }
 
 export function Empty({ title, children }: { title: string; children?: ReactNode }) {

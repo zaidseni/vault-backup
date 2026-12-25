@@ -5,6 +5,7 @@ import { api, errorText, type ConflictPolicy, type DirEntry, type DirListing, CO
 import { formatBytes, formatCount, formatMtime } from "../format";
 import { PauseButton, type Store } from "../store";
 import { Help, Progress } from "../components/ui";
+import { useWindowed } from "../components/desk";
 
 const TRASH_DIR = ".vault-backup-trash";
 
@@ -24,6 +25,34 @@ interface PaneState {
 
 const empty = (path: string): PaneState => ({ path, listing: null, selected: new Set(), anchor: null, showHidden: false, error: null });
 
+/** The rows of one pane; only those in view are drawn. */
+function PaneList({ entries, selected, atRoot, error, onSelect, onOpen, onDragStart }: { entries: DirEntry[]; selected: Set<string>; atRoot: boolean; error: string | null; onSelect: (e: DirEntry, ev: React.MouseEvent) => void; onOpen: (e: DirEntry) => void; onDragStart: (e: DirEntry, ev: DragEvent) => void }) {
+  const w = useWindowed(entries.length);
+  return (
+    <div className="pane-list" ref={w.box}>
+      {error && <div className="callout warn" style={{ margin: 10 }}>{error}</div>}
+      <table>
+        <thead>
+          <tr><th style={{ width: "55%" }}>Name</th><th className="right">Size</th><th>Modified</th></tr>
+        </thead>
+        <tbody>
+          {w.before > 0 && <tr className="gap"><td colSpan={3} style={{ height: w.before }} /></tr>}
+          {entries.slice(w.from, w.to).map((e) => (
+            <tr key={e.path} data-row className={`${selected.has(e.path) ? "sel" : ""} ${e.hidden || e.away ? "hid" : ""}`} draggable={!atRoot}
+              onClick={(ev) => onSelect(e, ev)} onDoubleClick={() => onOpen(e)} onDragStart={(ev) => onDragStart(e, ev)}>
+              <td title={e.away ? (atRoot ? "Not connected: what the last scan found" : undefined) : e.path}>{e.is_dir ? "▸ " : ""}{e.name}</td>
+              <td className="right">{e.is_dir ? (atRoot && e.size ? formatBytes(e.size) + " used" : "") : formatBytes(e.size)}</td>
+              <td className="muted">{e.mtime ? formatMtime(e.mtime) : ""}</td>
+            </tr>
+          ))}
+          {w.after > 0 && <tr className="gap"><td colSpan={3} style={{ height: w.after }} /></tr>}
+          {entries.length === 0 && !error && <tr><td colSpan={3} className="muted">Empty</td></tr>}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
 /**
  * The copier: a two-pane file browser as a sheet over Find or Drives. Copy
  * and move go through the backup engine. `sources` pre-selects files in the
@@ -42,11 +71,17 @@ export default function Files({ store, sources, onClose }: { store: Store; sourc
   policyRef.current = policy;
   const leftPaneRef = useRef<HTMLElement | null>(null);
 
+  // A slow drive may answer after another folder was opened: only the last
+  // question of a pane counts, or a copy could go to the wrong place.
+  const asked = useRef<Record<Side, number>>({ left: 0, right: 0 });
   const load = useCallback(async (side: Side, path: string, keepSelection = false) => {
+    const mine = ++asked.current[side];
     try {
       const listing = await api.listDir(path);
+      if (mine !== asked.current[side]) return;
       setPanes((p) => ({ ...p, [side]: { ...p[side], path: listing.path, listing, selected: keepSelection ? new Set([...p[side].selected].filter((s) => listing.entries.some((e) => e.path === s))) : new Set(), anchor: keepSelection ? p[side].anchor : null, error: null } }));
     } catch (e) {
+      if (mine !== asked.current[side]) return;
       setPanes((p) => ({ ...p, [side]: { ...p[side], error: errorText(e) } }));
     }
   }, []);
@@ -74,7 +109,11 @@ export default function Files({ store, sources, onClose }: { store: Store; sourc
 
   // Refresh both panes when a copy finishes.
   const doneCount = Object.values(store.fileOps).filter((o) => o.done).length;
+  const shown = useRef(doneCount);
   useEffect(() => {
+    // Not on opening: that would put the drives in place of the folder asked for.
+    if (shown.current === doneCount) return;
+    shown.current = doneCount;
     void load("left", panesRef.current.left.path, true);
     void load("right", panesRef.current.right.path, true);
   }, [doneCount, load]);
@@ -299,25 +338,7 @@ export default function Files({ store, sources, onClose }: { store: Store; sourc
                 <span className="grow" />
                 <label className="check small"><input type="checkbox" checked={pane.showHidden} onChange={(e) => setPanes((p) => ({ ...p, [side]: { ...p[side], showHidden: e.target.checked } }))} /><span>hidden</span></label>
               </div>
-              <div className="pane-list">
-                {pane.error && <div className="callout warn" style={{ margin: 10 }}>{pane.error}</div>}
-                <table>
-                  <thead>
-                    <tr><th style={{ width: "55%" }}>Name</th><th className="right">Size</th><th>Modified</th></tr>
-                  </thead>
-                  <tbody>
-                    {entries.map((e) => (
-                      <tr key={e.path} className={`${pane.selected.has(e.path) ? "sel" : ""} ${e.hidden || e.away ? "hid" : ""}`} draggable={!atRoot}
-                        onClick={(ev) => select(side, e, ev)} onDoubleClick={() => open(side, e)} onDragStart={(ev) => onDragStart(side, e, ev)}>
-                        <td title={e.away ? (atRoot ? "Not connected: what the last scan found" : undefined) : e.path}>{e.is_dir ? "▸ " : ""}{e.name}</td>
-                        <td className="right">{e.is_dir ? (atRoot && e.size ? formatBytes(e.size) + " used" : "") : formatBytes(e.size)}</td>
-                        <td className="muted">{e.mtime ? formatMtime(e.mtime) : ""}</td>
-                      </tr>
-                    ))}
-                    {entries.length === 0 && !pane.error && <tr><td colSpan={3} className="muted">Empty</td></tr>}
-                  </tbody>
-                </table>
-              </div>
+              <PaneList key={pane.path} entries={entries} selected={pane.selected} atRoot={atRoot} error={pane.error} onSelect={(e, ev) => select(side, e, ev)} onOpen={(e) => open(side, e)} onDragStart={(e, ev) => onDragStart(side, e, ev)} />
               <div className="pane-foot">
                 <span>{formatCount(entries.length)} item{entries.length === 1 ? "" : "s"}</span>
                 <span>{sel.length > 0 ? `${formatCount(sel.length)} selected · ${formatBytes(selBytes)}` : "Click, Ctrl-click, Shift-click to select · double-click to open"}</span>

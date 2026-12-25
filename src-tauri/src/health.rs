@@ -18,37 +18,94 @@ use serde::{Deserialize, Serialize};
 
 use crate::models::{DriveHealth, PhysicalDisk, SmartInfo};
 
-const CACHE_FOR: Duration = Duration::from_secs(60);
+/// The answer is renewed after this long, in the background.
+const RENEW_AFTER: Duration = Duration::from_secs(60);
+/// Nobody asked for this long: what is known is too old to go by.
+const TOO_OLD: Duration = Duration::from_secs(300);
 
-static CACHE: Mutex<Option<(Instant, Vec<PhysicalDisk>)>> = Mutex::new(None);
-
-/// The physical disks behind every drive letter, from Windows' storage
-/// provider. Cached; `fresh` forces a new query (a drive just appeared).
-pub fn physical_disks(fresh: bool) -> Vec<PhysicalDisk> {
-    if !fresh {
-        if let Ok(g) = CACHE.lock() {
-            if let Some((at, list)) = g.as_ref() {
-                if at.elapsed() < CACHE_FOR {
-                    return list.clone();
-                }
-            }
-        }
-    }
-    let list = query_physical_disks().unwrap_or_else(|e| {
-        eprintln!("physical disks: {e}");
-        Vec::new()
-    });
-    if let Ok(mut g) = CACHE.lock() {
-        *g = Some((Instant::now(), list.clone()));
-    }
-    list
+/// The last answer, and a count of the times it was declared void: an answer
+/// asked for before a drive came must not be kept after it.
+struct Known {
+    at: Option<Instant>,
+    list: Vec<PhysicalDisk>,
+    void: u64,
 }
 
-/// Forget the cache so the next question asks Windows again.
-pub fn invalidate() {
-    if let Ok(mut g) = CACHE.lock() {
-        *g = None;
+static KNOWN: Mutex<Known> = Mutex::new(Known { at: None, list: Vec::new(), void: 0 });
+/// Held while Windows is being asked, which takes seconds: everybody else
+/// waits for that one answer instead of asking again.
+static ASKING: Mutex<()> = Mutex::new(());
+
+fn known() -> std::sync::MutexGuard<'static, Known> {
+    KNOWN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn asking() -> std::sync::MutexGuard<'static, ()> {
+    ASKING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The physical disks behind every drive letter, from Windows' storage
+/// provider. Asking takes seconds, so the last answer is given at once and
+/// renewed in the background; only the first question, or the first after a
+/// drive came or went (`invalidate`), waits.
+pub fn physical_disks() -> Vec<PhysicalDisk> {
+    {
+        let k = known();
+        if let Some(at) = k.at.filter(|at| at.elapsed() < TOO_OLD) {
+            let list = k.list.clone();
+            drop(k);
+            if at.elapsed() >= RENEW_AFTER {
+                std::thread::spawn(|| {
+                    if let Ok(_one) = ASKING.try_lock() {
+                        ask();
+                    }
+                });
+            }
+            return list;
+        }
     }
+    let _one = asking();
+    // Whoever was asking meanwhile may have the answer.
+    {
+        let k = known();
+        if k.at.is_some_and(|at| at.elapsed() < RENEW_AFTER) {
+            return k.list.clone();
+        }
+    }
+    ask()
+}
+
+fn ask() -> Vec<PhysicalDisk> {
+    let void = known().void;
+    let answer = query_physical_disks();
+    known().take(void, answer)
+}
+
+impl Known {
+    /// An answer to a question asked when `void` was the count.
+    fn take(&mut self, void: u64, answer: Result<Vec<PhysicalDisk>>) -> Vec<PhysicalDisk> {
+        let list = answer.unwrap_or_else(|e| {
+            eprintln!("physical disks: {e}");
+            // What was known a moment ago beats nothing.
+            self.list.clone()
+        });
+        if self.void == void {
+            self.at = Some(Instant::now());
+            self.list.clone_from(&list);
+        }
+        list
+    }
+
+    fn forget(&mut self) {
+        self.at = None;
+        self.list.clear();
+        self.void += 1;
+    }
+}
+
+/// Forget the answer so the next question asks Windows again.
+pub fn invalidate() {
+    known().forget();
 }
 
 #[cfg(windows)]
@@ -602,6 +659,24 @@ pub type HealthCache = Mutex<HashMap<String, DriveHealth>>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Letters move when a drive comes or goes: an answer from before that
+    /// would name the wrong disk, so it is used by nobody after it.
+    #[test]
+    fn an_answer_from_before_a_drive_came_is_not_kept() {
+        let disk = |m: &str| PhysicalDisk { mount_point: m.into(), ..Default::default() };
+        let mut k = Known { at: None, list: Vec::new(), void: 0 };
+        k.take(0, Ok(vec![disk("E:\\")]));
+        assert!(k.at.is_some() && k.list.len() == 1);
+        // Asked again, and a drive comes before Windows answers.
+        let asked = k.void;
+        k.forget();
+        k.take(asked, Ok(vec![disk("E:\\")]));
+        assert!(k.at.is_none() && k.list.is_empty(), "the next question asks Windows");
+        // Windows does not answer: what was known stays.
+        k.take(k.void, Ok(vec![disk("F:\\")]));
+        assert_eq!(k.take(k.void, Err(anyhow!("no answer"))).len(), 1);
+    }
 
     #[test]
     fn dirty_bit_of_the_system_drive_is_readable() {

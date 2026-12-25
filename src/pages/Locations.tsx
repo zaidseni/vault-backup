@@ -3,7 +3,7 @@ import { confirm } from "@tauri-apps/plugin-dialog";
 import { api, errorText, type DiskInfo, type DriveEventRow, type DriveHealth, type Location, type LocationKind, type Mismatch, type SmartReading, type TrashBatch, type Twin } from "../api";
 import { formatBytes, formatCount, formatDate, timeAgo } from "../format";
 import { askDisconnect, canEject, type Store } from "../store";
-import { DriveName, Empty, HealthLight, Help, KindBadge, LIGHT_LABEL, OnlineDot, PageHead, Progress, ROLE_LABEL, roleLabel, ScanBar, Sparkline, TWINS_WHY, whereNow } from "../components/ui";
+import { DriveName, Empty, HealthLight, Help, KindBadge, LIGHT_LABEL, OnlineDot, PageHead, Progress, ROLE_LABEL, roleLabel, Safe, ScanBar, Sparkline, TWINS_WHY, whereNow } from "../components/ui";
 import DriveTools from "../components/DriveTools";
 import { sortBy, Th, useContextMenu, useSort, type MenuItem } from "../components/desk";
 import Files from "./Files";
@@ -688,7 +688,7 @@ function DrivePanel({ l, store }: { l: Location; store: Store }) {
           </div>
         )}
       </section>
-      {copier && <Files store={store} sources={[l.root_path]} onClose={() => setCopier(false)} />}
+      {copier && <Safe onClose={() => setCopier(false)}><Files store={store} sources={[l.root_path]} onClose={() => setCopier(false)} /></Safe>}
     </div>
   );
 }

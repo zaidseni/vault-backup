@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { api, errorText, type DriveSpace, type FolderView, type LibNode, type LocationKind, type RoutineInput, type SpaceReport } from "../api";
 import { formatBytes, formatCount, formatMtime } from "../format";
 import { locationById, type Store } from "../store";
-import { Empty, Help, KindBadge, OnlineDot, PageHead } from "../components/ui";
+import { Empty, Help, KindBadge, OnlineDot, PageHead, Safe } from "../components/ui";
 import Files from "./Files";
 import Duplicates, { openWith } from "./Duplicates";
 import FindBar, { activeCount, FAMILY_LABEL, NO_FILTERS, searchFilter, STANDARD, type Filters } from "../components/FindBar";
@@ -62,7 +62,7 @@ export default function Library({ store }: { store: Store }) {
         <button className="btn" title="The two-pane copier, on any folder of any drive" onClick={() => setCopy([])}>Copy files…</button>
       </PageHead>
 
-      {copy !== null && <Files store={store} sources={copy} onClose={() => setCopy(null)} />}
+      {copy !== null && <Safe onClose={() => setCopy(null)}><Files store={store} sources={copy} onClose={() => setCopy(null)} /></Safe>}
 
       {total === 0 ? (
         <Empty title="Nothing on record yet">Run a scan on a drive under <b>Drives</b> and its files will show up here.</Empty>

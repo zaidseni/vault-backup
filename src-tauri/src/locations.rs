@@ -46,7 +46,7 @@ pub fn list_disks() -> Vec<DiskInfo> {
 
 fn read_disks() -> Vec<DiskInfo> {
     let disks = Disks::new_with_refreshed_list();
-    let phys = crate::health::physical_disks(false);
+    let phys = crate::health::physical_disks();
     disks
         .iter()
         .map(|d| {

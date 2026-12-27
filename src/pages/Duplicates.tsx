@@ -259,6 +259,18 @@ export default function Duplicates({ store }: { store: Store }) {
       });
     });
   };
+  const cleanNamed = (p: DupPair, files: string[]) => run(async () => {
+    const last = (await api.listSessions(1))[0]?.id ?? 0;
+    const c = await api.dedupClean(opts, [{ key: p.key, files, stamp: p.stamp }]);
+    for (const id of c.started) if (!cleaning.has(id)) cleaning.set(id, last);
+    setSaid(null);
+    if (c.missing.length) store.toast(`Scheduled: it waits for ${c.missing.join(" and ")}.`, "info");
+  });
+  const leaveNames = (l: DupPair[]) => run(async () => {
+    const picks = l.map((p) => ({ key: p.key, files: null }));
+    await api.dedupBoth(opts, picks);
+    setSaid({ text: `${nFiles(l.reduce((n, p) => n + p.files, 0))} with another name left alone.`, undo: () => void run(async () => { await api.dedupAgain({ ...opts, state: "kept" }, picks); setSaid(null); }) });
+  });
   const again = (p: DupPair) => run(() => api.dedupAgain(opts, [{ key: p.key, files: null }]));
   /** `to`: "other", "recommended" or a drive. */
   const keep = (p: DupPair, to: string) => run(async () => {
@@ -290,7 +302,9 @@ export default function Duplicates({ store }: { store: Store }) {
   };
 
   // ---- what is shown
-  const all = useMemo(() => (report?.pairs ?? []).filter((p) => (kept ? p.rejected > 0 : p.files > 0)).sort((a, b) => b.bytes - a.bytes), [report, kept]);
+  const all = useMemo(() => (report?.pairs ?? []).filter((p) => (kept ? p.rejected > 0 : p.files > 0 && !p.renamed)).sort((a, b) => b.bytes - a.bytes), [report, kept]);
+  // The same content under other names: apart, and only what is ticked goes.
+  const names = useMemo(() => (kept ? [] : (report?.pairs ?? []).filter((p) => p.renamed && p.files > 0)), [report, kept]);
   const can = (p: DupPair) => p.files > 0 && !p.going_to && !(p.approved >= p.files && active(p.other_location_id));
   const tiny = all.filter((p) => p.bytes < SMALL && can(p) && p.approved === 0);
   const bundle = !small && !kept && tiny.length >= SMALL_FROM ? tiny : [];
@@ -340,7 +354,7 @@ export default function Duplicates({ store }: { store: Store }) {
       <span className="dc-gap" />
       <button className="btn btn-sm" disabled={busy} title="Keep the other one instead" onClick={() => void keep(p, "other")}>⇅ Swap</button>
       <button className="btn btn-sm" disabled={busy} title="They are there on purpose; the app does not ask again" onClick={() => void both(p)}>Keep both</button>
-      {waits ? <span className="small muted" title="The app shows it when it is plugged in, and you start it there or under Back up">Waits for {away.join(" and ")}</span>
+      {waits ? <button className="btn btn-sm btn-ghost" title="See it, or take it off" onClick={() => store.go("scheduled")}>Waits for {away.join(" and ")} →</button>
         : <button className="btn btn-sm btn-primary" disabled={busy || some?.length === 0} title={`Both copies are read in full, then the red one goes to the trash${away.length ? `. ${away.join(" and ")} ${away.length === 1 ? "is" : "are"} not connected: it waits until you start it then` : ""}`} onClick={() => void clean([p])}>{some ? `Clean up ${nFiles(some.length)}` : "Clean up"}</button>}
     </>;
   };
@@ -402,14 +416,14 @@ export default function Duplicates({ store }: { store: Store }) {
         versions?.length ? <Versions list={versions} open={open} setOpen={setOpen} busy={busy} decide={(v, k) => void decide(v, k)} />
           : filtering ? <Empty title="Nothing matches">Clear a filter to see more.</Empty>
           : <Empty title="No different versions">Every file that shares its name and folder on two vaults is the same file.</Empty>
-      ) : report && all.length === 0 ? (
+      ) : report && all.length === 0 && names.length + report.renamed_unread === 0 ? (
         filtering ? <Empty title="Nothing matches">Clear a filter to see more.</Empty>
           : <Empty title="No duplicates">{scope === "within" ? "No vault holds the same file twice." : "No file is on two vaults."}</Empty>
       ) : (
         <div className="dc-list">
           {cards.slice(0, shown).map((p) => (
             <article key={p.key} className="card dc" onContextMenu={(e) => menu(e, p)}>
-              <div className="dc-title"><b>{title(p)}</b>{p.bytes > 0 && <span className="muted"> · {formatBytes(p.bytes)}</span>}</div>
+              <div className="dc-title"><b>{title(p)}</b>{p.bytes > 0 && <span className="muted"> · {formatBytes(p.bytes)}</span>}{!kept && p.likely > 0 && <span className="muted small" title="Same name, size, beginning and end. Clean up reads both in full first, and leaves what differs"> · {p.likely >= p.files ? "" : `${formatCount(p.likely)} `}not compared in full yet</span>}</div>
               {p.going_to && <Side kind="stays" drive={p.going_to} path="copied there first" />}
               <Side kind={kept ? "both" : p.going_to ? "goes" : "stays"} drive={drives ? p.keep_name : null} path={oneFile(p)?.keep_rel ?? p.keep_folder} why={p.chosen ? "Your choice" : undefined} />
               {oneFolder(p) && !oneFile(p) ? (kept ? null : <Side kind="goes" drive={null} path="the second name of each, in the same folder" />) : <Side kind={kept ? "both" : "goes"} drive={drives ? p.other_name : null} path={oneFile(p)?.other_rel ?? p.other_folder} />}
@@ -426,6 +440,11 @@ export default function Duplicates({ store }: { store: Store }) {
               <button className="btn btn-sm" disabled={busy} onClick={() => void cleanAll(bundle, `in ${formatCount(bundle.length)} small ones`)}>Clean up all…</button>
             </div>
           )}
+          {!kept && report && names.length + report.renamed_unread > 0 && cards.length <= shown && (
+            <Names pairs={names} unread={report.renamed_unread} reading={!!hashingLive} canRead={report.likely_here > 0} drives={drives} busy={busy} opts={opts}
+              waits={(p) => p.approved >= p.files} go={() => store.go("scheduled")} read={() => void api.startHashCandidates().catch((e) => store.toast(errorText(e), "error"))}
+              clean={cleanNamed} leave={leaveNames} swap={(p) => void keep(p, "other")} reveal={reveal} fail={(e) => store.toast(errorText(e), "error")} />
+          )}
           {report?.truncated && cards.length <= shown && <div className="small muted">The {formatCount(ROWS)} largest are listed. More come up as these are cleaned up.</div>}
         </div>
       )}
@@ -440,7 +459,9 @@ function oneFile(p: DupPair): DupSample | null {
 
 function title(p: DupPair): string {
   const f = oneFile(p), n = count(p);
+  if (f && p.renamed) return `${leaf(f.other_rel)} is also there as ${leaf(f.keep_rel)}`;
   if (f) return `${leaf(f.other_rel)} is there twice`;
+  if (p.renamed) return `${nFiles(n)} ${n === 1 ? "is" : "are"} there under two names`;
   if (oneFolder(p)) return `${nFiles(n)} ${n === 1 ? "is" : "are"} in one folder twice`;
   return `${nFiles(n)} ${n === 1 ? "is" : "are"} ${sameDrive(p) ? "in two folders" : "on two vaults"}`;
 }
@@ -448,6 +469,76 @@ function title(p: DupPair): string {
 const SIDE = { stays: "Stays", goes: "Goes to the trash", both: "Stays" };
 function Side({ kind, drive, path, why }: { kind: "stays" | "goes" | "both"; drive: string | null; path: string; why?: string }) {
   return <div className={`dc-side ${kind === "goes" ? "goes" : "stays"}`}><span className="dc-tag">{SIDE[kind]}</span><span className="dup-path">{drive && <><b>{drive}</b> › </>}{path || "(root)"}{why && <span className="muted small"> · {why}</span>}</span></div>;
+}
+
+/** The same content under different names. The app never suggests one of these:
+    nothing is ticked, and the name goes with the file. */
+function Names({ pairs, unread, reading, canRead, drives, busy, opts, waits, go, read, clean, leave, swap, reveal, fail }: {
+  pairs: DupPair[]; unread: number; reading: boolean; canRead: boolean; drives: boolean; busy: boolean; opts: DedupOptions;
+  waits: (p: DupPair) => boolean; go: () => void; read: () => void; clean: (p: DupPair, files: string[]) => Promise<void>; leave: (l: DupPair[]) => Promise<void>;
+  swap: (p: DupPair) => void; reveal: (id: string, rel: string) => void; fail: (e: unknown) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [shown, setShown] = useState(CARDS);
+  const files = pairs.reduce((n, p) => n + p.files, 0);
+  return (
+    <section className="dc-names">
+      <div className="card dc dc-small">
+        <span title="Every byte is the same, the names are not: a form saved for the next one, a scan that got its title. The app does not clean these up by itself"><b>Same content, other name</b><span className="muted"> · {nFiles(files)}</span></span>
+        <span className="dc-gap" />
+        {pairs.length > 0 && <button className="btn btn-sm" disabled={busy} title="Every file stays; the app does not list them again" onClick={() => void leave(pairs)}>Leave all alone</button>}
+        {pairs.length > 0 && <button className="btn btn-sm btn-ghost" aria-expanded={open} onClick={() => setOpen(!open)}>{open ? "Hide them" : "Look at them"}</button>}
+      </div>
+      {unread > 0 && <div className="small muted">{formatCount(unread)} more {unread === 1 ? "file has another name and only looks" : "files have other names and only look"} alike. Not listed until compared in full.{canRead && !reading && <> <button className="link-btn" onClick={read}>Compare them now</button></>}</div>}
+      {open && pairs.slice(0, shown).map((p) => <NamesCard key={`${p.key}|${p.stamp}`} p={p} drives={drives} busy={busy} opts={opts} waits={waits(p)} go={go} clean={clean} leave={leave} swap={swap} reveal={reveal} fail={fail} />)}
+      {open && pairs.length > shown && <button className="btn btn-ghost" onClick={() => setShown(shown + 100)}>Show more ({formatCount(pairs.length - shown)})</button>}
+    </section>
+  );
+}
+
+function NamesCard({ p, drives, busy, opts, waits, go, clean, leave, swap, reveal, fail }: {
+  p: DupPair; drives: boolean; busy: boolean; opts: DedupOptions; waits: boolean; go: () => void; clean: (p: DupPair, files: string[]) => Promise<void>; leave: (l: DupPair[]) => Promise<void>;
+  swap: (p: DupPair) => void; reveal: (id: string, rel: string) => void; fail: (e: unknown) => void;
+}) {
+  const [list, setList] = useState<DupSample[] | null>(null);
+  const [on, setOn] = useState<Set<string>>(new Set());
+  const [shown, setShown] = useState(FILES);
+  useEffect(() => {
+    let gone = false;
+    api.dedupFiles(opts, p.key).then((l) => { if (!gone) setList(l); }).catch(fail);
+    return () => { gone = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  const flip = (rel: string) => { const n = new Set(on); if (!n.delete(rel)) n.add(rel); setOn(n); };
+  const place = (drive: string, folder: string) => <>{drives && <><b>{drive}</b> › </>}{folder || "(root)"}</>;
+  const name = (id: string, rel: string) => <button className="link-btn" title={`${rel}\nShow it in Explorer`} onClick={() => reveal(id, rel)}>{leaf(rel)}</button>;
+  return (
+    <article className="card dc">
+      <div className="dc-files">
+        <table className="dup-files dc-two">
+          <thead><tr><th /><th title={p.other_folder}>May go: {place(p.other_name, p.other_folder)}</th><th title={p.keep_folder}>Stays: {place(p.keep_name, p.keep_folder)}</th><th /></tr></thead>
+          <tbody>
+            {!list ? <tr><td /><td colSpan={3} className="muted">Loading…</td></tr> : list.slice(0, shown).map((f) => (
+              <tr key={f.other_rel} className="dup-file">
+                <td><input type="checkbox" aria-label={`Clean up ${leaf(f.other_rel)}`} disabled={waits} checked={on.has(f.other_rel)} onChange={() => flip(f.other_rel)} /></td>
+                <td className="dup-path">{name(p.other_location_id, f.other_rel)} <span className="muted small nowrap">{day(f.other_mtime)}</span></td>
+                <td className="dup-path">{name(p.keep_location_id, f.keep_rel)} <span className="muted small nowrap">{day(f.keep_mtime)}</span></td>
+                <td className="right nowrap">{formatBytes(f.size)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+        {list && list.length > shown && <button className="link-btn small" onClick={() => setShown(shown + 1000)}>{formatCount(list.length - shown)} more files</button>}
+      </div>
+      <div className="dc-acts">
+        <span className="dc-gap" />
+        <button className="btn btn-sm" disabled={busy} title="Let the other side go instead" onClick={() => swap(p)}>⇅ Swap</button>
+        <button className="btn btn-sm" disabled={busy} title="All of these stay; the app does not list them again" onClick={() => void leave([p])}>Keep both</button>
+        {waits ? <button className="btn btn-sm btn-ghost" title="See it, or take it off" onClick={go}>Scheduled →</button>
+          : <button className="btn btn-sm btn-primary" disabled={busy || on.size === 0} title={on.size === 0 ? "Tick the files whose name you do not need" : "Both are read in full, then the ticked ones go to the trash with their name"} onClick={() => void clean(p, [...on])}>{on.size ? `Clean up ${nFiles(on.size)}` : "Clean up"}</button>}
+      </div>
+    </article>
+  );
 }
 
 /** The files of a card; what is not ticked is left out of the clean up. */
@@ -513,7 +604,7 @@ function RuleLine({ rule, vaults, busy, save }: { rule: KeepRule; vaults: Locati
 function Explain({ rule }: { rule: KeepRule | null }) {
   return (
     <Help wide>
-      Each card is one set of files that is there twice. <b>Clean up</b> reads both copies in full and moves the red one to the trash of its drive; one that turns out different stays. Until you empty that trash, <b>Undo</b> or the change log brings it back.
+      Each card is one set of files that is there twice: the same name, or a "(1)" or "- Copy" of it, and the same content. Files with the same content but <b>another name</b> are listed apart, at the end; of those only what you tick goes. <b>Clean up</b> reads both copies in full and moves the red one to the trash of its drive; one that turns out different stays. Until you empty that trash, <b>Undo</b> or the change log brings it back.
       <br /><br />
       <b>Swap</b> keeps the other one. <b>Keep both</b> is for copies made on purpose: the app does not ask again. The ⋯ menu does that for a whole folder, or keeps the files on another vault.
       <br /><br />

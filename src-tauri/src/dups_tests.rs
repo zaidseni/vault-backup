@@ -170,9 +170,9 @@ fn keep_both_never_reaches_further_than_what_is_shown() {
     assert_eq!(b.row(&within(), "Second copies/Trip").files, 3);
 
     b.put("a", "Notes/n.txt", b"note", T);
-    b.put("a", "Notes/n copy.txt", b"note", T);
+    b.put("a", "Notes/n - Copy.txt", b"note", T);
     b.put("a", "Notes/m.txt", b"mote", T);
-    b.put("a", "Notes/m copy.txt", b"mote", T);
+    b.put("a", "Notes/m - Copy.txt", b"mote", T);
     b.scan_as("a", ScanMode::Staged);
     let row = b.row(&within(), "Notes");
     let one = [DupPick { key: row.key.clone(), files: Some(vec![row.sample[0].other_rel.clone()]), stamp: None }];

@@ -621,10 +621,11 @@ fn routine_erases(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) -> Res
 }
 
 /// The same file on two or more vaults: one copy stays (see `keep`), the
-/// others are proposed for the trash. Files whose checksums match, whatever
-/// their names; and files at the same path that nothing tells apart yet,
-/// which are read in full before anything is erased. Files known to differ
-/// are versions, not copies: Find lists them, nothing is proposed.
+/// others are proposed for the trash. Files whose names and checksums match
+/// (under different names they are listed in Find, for the owner); and files at
+/// the same path that nothing tells apart yet, which are read in full before
+/// anything is erased. Files known to differ are versions, not copies: Find
+/// lists them, nothing is proposed.
 fn vault_duplicates(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) -> Result<()> {
     let row = |r: &rusqlite::Row| Ok(Copy { location_id: r.get(0)?, rel: r.get(1)?, size: r.get(2)?, mtime: r.get(3)?, hash: r.get(4)?, ends: r.get(5)? });
     const COLS: &str = "f.location_id, f.rel_path, f.size, f.mtime, f.hash, f.fingerprint";
@@ -642,7 +643,7 @@ fn vault_duplicates(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) -> R
             return;
         }
         for c in copies {
-            if c.location_id == keep.location_id || kept.contains(&key(c)) || going.contains(&key(c)) || ctx.keep.both(keep, c) || ctx.keep.stays_beside(c, keep, copies) {
+            if c.location_id == keep.location_id || kept.contains(&key(c)) || going.contains(&key(c)) || !crate::keep::same_name(&keep.rel, &c.rel) || ctx.keep.both(keep, c) || ctx.keep.stays_beside(c, keep, copies) {
                 continue; // copies inside the kept vault are a within-drive matter
             }
             going.insert(key(c));
@@ -681,7 +682,9 @@ fn vault_duplicates(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) -> R
     let mut rows = conn.prepare(&format!("SELECT {COLS} FROM files f JOIN locations l ON l.id = f.location_id WHERE l.kind = 'vault' AND f.hash = ?1 AND NOT EXISTS (SELECT 1 FROM mismatches m WHERE m.location_id = f.location_id AND m.rel_path = f.rel_path)"))?;
     for hash in hashes {
         let copies: Vec<Copy> = rows.query_map(params![hash], row)?.collect::<rusqlite::Result<_>>()?;
-        settle(copies, Proof::Same, out);
+        for copies in crate::keep::by_name(&copies) {
+            settle(copies, Proof::Same, out);
+        }
     }
 
     let paths: Vec<String> = conn
@@ -879,8 +882,10 @@ mod tests {
         // same path, other size: two versions, for the owner alone to decide
         db::upsert_file(&c, "vaulta", "Videos/cut.mp4", 90, t, None, "s").unwrap();
         db::upsert_file(&c, "vaultb", "Videos/cut.mp4", 95, t + 50, None, "s").unwrap();
-        // identical content, different names, one in Unprocessed -> delete the Unprocessed one on b
+        // identical content, one in Unprocessed -> delete the Unprocessed one on b
         db::upsert_file(&c, "vaulta", "Pictures/holiday.jpg", 40, t, Some("HH"), "s").unwrap();
+        db::upsert_file(&c, "vaultb", "Unprocessed/holiday (1).jpg", 40, t + 10, Some("HH"), "s").unwrap();
+        // the same under another name -> left to the owner, under Find
         db::upsert_file(&c, "vaultb", "Unprocessed/IMG_1.jpg", 40, t + 10, Some("HH"), "s").unwrap();
 
         let n = rebuild(&db).unwrap();
@@ -894,7 +899,8 @@ mod tests {
         let clip_delete = find(&actions, "delete", "vaulta", "Videos/clip.mp4").expect("the copy that is not kept");
         assert_eq!(clip_delete.proof, "likely");
         assert_eq!((clip_delete.source_location_id.as_str(), clip_delete.source_rel.as_str()), ("vaultb", "Videos/clip.mp4"), "the keeper is recorded");
-        assert!(find(&actions, "delete", "vaultb", "Unprocessed/IMG_1.jpg").is_some());
+        assert!(find(&actions, "delete", "vaultb", "Unprocessed/holiday (1).jpg").is_some());
+        assert!(find(&actions, "delete", "vaultb", "Unprocessed/IMG_1.jpg").is_none());
         assert!(actions.iter().all(|a| a.status == "pending"));
         // Approve all leaves the conflict to its own click.
         assert_eq!(db::set_actions_status_for_vault(&c, "vaulta", "pending", "approved").unwrap(), 3, "copy, replace and the likely copy");

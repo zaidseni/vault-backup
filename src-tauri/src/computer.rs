@@ -777,9 +777,15 @@ pub fn free(c: &Connection, locs: &[Location], picks: &[ComputerPick]) -> Result
                 out.already += 1; // stays as it is
                 continue;
             }
+            // Under another name there the file would lose the one it has here.
+            if let Some((_, there)) = h.on.first().filter(|_| !h.on.iter().any(|(_, r)| crate::keep::same_name(r, &h.rel))) {
+                out.skipped.push(format!("{}: the copy on the vault has another name ({})", h.rel, there.rsplit('/').next().unwrap_or(there)));
+                continue;
+            }
             let stays = h
                 .on
                 .iter()
+                .filter(|(_, rel)| crate::keep::same_name(rel, &h.rel))
                 .filter(|(id, rel)| !going.contains(&(id.clone(), rel.to_lowercase())) && !is_twin(id, rel))
                 .filter_map(|(id, rel)| locs.iter().find(|v| v.id == *id).map(|v| (v, rel)))
                 .max_by_key(|(v, _)| v.online);

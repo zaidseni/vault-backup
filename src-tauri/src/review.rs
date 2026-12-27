@@ -21,6 +21,9 @@ pub fn careful(kind: &str, proof: &str) -> bool {
     kind == "conflict" || matches!(proof, "different" | "in_way") || (kind == "delete" && !matches!(proof, "same" | "likely"))
 }
 
+/// Duplicates under different names.
+const RENAMED: &str = "duplicate|names";
+
 fn dirs(rel: &str) -> Vec<&str> {
     let mut parts: Vec<&str> = rel.split('/').filter(|p| !p.is_empty()).collect();
     parts.pop();
@@ -91,11 +94,13 @@ impl Item {
     fn duplicate(mut list: Vec<Action>, names: &HashMap<String, String>) -> Item {
         list.sort_by_key(|a| a.id);
         let a = list[0].clone();
+        // With another name it takes its own click.
+        let class = if list.iter().all(|a| crate::keep::same_name(&a.source_rel, &a.target_rel)) { "duplicate" } else { RENAMED }.to_string();
         let keeper = (a.source_location_id.clone(), a.source_rel.replace('\\', "/"));
         let mut paths: Vec<(String, String)> = list.iter().map(|a| (a.target_location_id.clone(), a.target_rel.replace('\\', "/"))).chain([keeper.clone()]).collect();
         order(&mut paths, names);
         let stays = paths.iter().position(|p| *p == keeper);
-        Item { more: list[1..].iter().map(|a| a.id).collect(), a, paths, duplicate: true, stays, recommended: None, coming: None, class: "duplicate".into(), mirrored: 0 }.measured()
+        Item { more: list[1..].iter().map(|a| a.id).collect(), a, paths, duplicate: true, stays, recommended: None, coming: None, class, mirrored: 0 }.measured()
     }
 
     /// Duplicates that wait for a copy on the drive chosen for them.
@@ -272,7 +277,7 @@ pub fn folders(c: &Connection, status: Option<&str>) -> Result<Vec<ReviewFolder>
         out.push(ReviewFolder {
             key,
             kind: if first.duplicate { "duplicate".into() } else { first.a.kind.clone() },
-            careful: careful(&first.a.kind, &first.a.proof) && !first.duplicate,
+            careful: if first.duplicate { first.class == RENAMED } else { careful(&first.a.kind, &first.a.proof) },
             proof: if list.iter().any(|i| i.a.proof == "likely") { "likely".into() } else { first.a.proof.clone() },
             routine_id: first.a.routine_id.clone(),
             whole: is_whole,

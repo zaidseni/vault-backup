@@ -1,7 +1,7 @@
 import { api, errorText, type DriveHealth, type EjectProgress, type FinishAction, type FinishState, type Job, type JobProgress, type Location, type OpState, type PlanSummary, type Reformat, type ScanProgress, type Suggestion } from "./api";
 import type { PromptInput } from "./components/Prompts";
 
-export type Page = "dashboard" | "locations" | "pending" | "routines" | "library" | "computer" | "sessions" | "changes" | "settings" | "activity";
+export type Page = "dashboard" | "locations" | "pending" | "scheduled" | "routines" | "library" | "computer" | "sessions" | "changes" | "settings" | "activity";
 
 export interface Toast {
   id: number;

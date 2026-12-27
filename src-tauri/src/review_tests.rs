@@ -250,6 +250,9 @@ fn no_content_is_lost(seed: u64) {
             }
         }
         b.scan_all(if round % 2 == 0 { ScanMode::Deep } else { ScanMode::Staged });
+        let named = |leaf: &str| ["a", "b", "c"].iter().any(|l| walkdir::WalkDir::new(b.dir.join(l)).into_iter().filter_map(Result::ok).any(|e| e.file_name().to_string_lossy() == leaf && !e.path().to_string_lossy().contains(".vault-backup-trash")));
+        let leaves: Vec<String> = (0..5).flat_map(|f| [format!("f{f}-0.bin"), format!("f{f}-1.bin")]).filter(|n| named(n)).collect();
+        let mut ticked = std::collections::HashSet::new();
         let count = |f: i32| ["a", "b", "c"].iter().flat_map(|l| walkdir::WalkDir::new(b.dir.join(l)).into_iter().filter_map(Result::ok).filter(|e| e.file_type().is_file() && !e.path().to_string_lossy().contains(".vault-backup-trash") && e.file_name().to_string_lossy().starts_with(&format!("f{f}-"))).collect::<Vec<_>>()).count();
         for _ in 0..4 {
             let (w, v) = (within(), vaults());
@@ -257,10 +260,20 @@ fn no_content_is_lost(seed: u64) {
             for o in [&w, &v, &w] {
                 let rows = pairs(&b, o);
                 if rnd(3) == 0 { let _ = keep::set_order(&b.c(), &[["a", "b", "c"][rnd(3) as usize].to_string()], rnd(2) == 0); }
-                for p in rows { if rnd(2) == 0 { todo.extend(clean(&b, o, &p.key)); } }
+                for p in rows {
+                    if rnd(2) == 0 { continue; }
+                    if !p.renamed { todo.extend(clean(&b, o, &p.key)); continue; }
+                    // Under another name only what is ticked goes.
+                    assert!(library::dedup_clean(&b.c(), o, &b.locs(), &pick(&p.key)).map_or(true, |l| l.is_empty()));
+                    if rnd(3) > 0 { continue; }
+                    let files: Vec<String> = library::dedup_files(&b.c(), o, &p.key, 100).unwrap().into_iter().map(|f| f.other_rel).collect();
+                    ticked.extend(files.iter().map(|r| r.rsplit('/').next().unwrap().to_string()));
+                    todo.extend(library::dedup_clean(&b.c(), o, &b.locs(), &[DupPick { key: p.key.clone(), files: Some(files), stamp: None }]).unwrap());
+                }
             }
             for l in ["b", "c", "a"] { if rnd(4) > 0 { let mine: Vec<Action> = todo.iter().filter(|a| a.target_location_id == l).cloned().collect(); run(&b, l, &mine); } }
             for f in 0..5 { assert!(count(f) >= 1, "round {round}: content {f} is gone"); }
+            for n in &leaves { assert!(ticked.contains(n) || named(n), "round {round}: the name {n} is gone, and nobody ticked it"); }
         }
     }
 }

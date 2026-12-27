@@ -926,6 +926,51 @@ pub async fn review_folders(state: State<'_, AppState>, status: Option<String>) 
     .map_err(err)?
 }
 
+/// Everything decided and not done yet, by what it waits for.
+#[tauri::command]
+pub async fn scheduled_view(state: State<'_, AppState>) -> CmdResult<ScheduledView> {
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = db.conn().map_err(err)?;
+        let locs = resolved_locations(&conn).map_err(err)?;
+        crate::scheduled::view(&conn, &locs).map_err(err)
+    })
+    .await
+    .map_err(err)?
+}
+
+fn tell_plan(app: &AppHandle) {
+    if let Some(summary) = ops::current_plan(app) {
+        use tauri::Emitter;
+        let _ = app.emit("plan-updated", &summary);
+    }
+}
+
+/// Take changes off the schedule; no file is touched.
+#[tauri::command(async)]
+pub fn scheduled_cancel(app: AppHandle, state: State<AppState>, ids: Vec<i64>) -> CmdResult<Cancelled> {
+    let out = crate::scheduled::cancel(&state.db.conn().map_err(err)?, &ids).map_err(err)?;
+    tell_plan(&app);
+    Ok(out)
+}
+
+#[tauri::command(async)]
+pub fn scheduled_undo(app: AppHandle, state: State<AppState>, token: i64) -> CmdResult<usize> {
+    let n = crate::scheduled::undo(&state.db.conn().map_err(err)?, token).map_err(err)?;
+    tell_plan(&app);
+    Ok(n)
+}
+
+/// Start these decided changes and no others.
+#[tauri::command(async)]
+pub fn scheduled_start(app: AppHandle, state: State<AppState>, ids: Vec<i64>) -> CmdResult<Cleaning> {
+    let conn = state.db.conn().map_err(err)?;
+    let locs = resolved_locations(&conn).map_err(err)?;
+    let todo = crate::scheduled::ready(&conn, &ids).map_err(err)?;
+    drop(conn);
+    start_these(&app, &locs, &todo)
+}
+
 /// Choose which drive keeps the files behind these changes: one that has
 /// them (in this folder, when it has them twice), one that gets a copy
 /// first, or (no drive) what the app recommends.

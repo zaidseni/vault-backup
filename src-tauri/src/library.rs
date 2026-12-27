@@ -533,38 +533,62 @@ fn rejected_erases(conn: &Connection) -> Result<HashSet<(String, String)>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// Do these two have different names (see `keep::same_name`)?
+fn renamed(a: &Copy, b: &Copy) -> bool {
+    !keep::same_name(&a.rel, &b.rel)
+}
+
 /// Walk every duplicate group on the vaults under `opts`, choose the keeper
 /// with the keep rule and report each (keeper, extra copy) pair the filters
 /// let through. The list, the files behind a row and the erase all read this,
 /// so an erase never reaches a file that was filtered out.
-fn dedup_scan(conn: &Connection, opts: &DedupOptions, rule: &Keep, mut visit: impl FnMut(&Copy, &Copy, Proof, bool)) -> Result<i64> {
+///
+/// Of each name one copy stays. The same content under different names is
+/// reported apart (`renamed`), and only when both were read in full: a
+/// likeness alone says nothing about two files that not even share a name.
+/// Returns the groups, and the pairs left out for that reason.
+fn dedup_scan(conn: &Connection, opts: &DedupOptions, rule: &Keep, mut visit: impl FnMut(&Copy, &Copy, Proof, bool)) -> Result<(i64, i64)> {
     let within = opts.scope != "vaults";
     let rejected = rejected_erases(conn)?;
     let shows = Shows::new(opts);
-    let mut n_groups = 0;
+    let (mut n_groups, mut unread) = (0, 0);
     for mut copies in groups(conn, opts.filter.min_bytes.unwrap_or(0), within)? {
         copies.retain(|c| !rule.left(c));
         if copies.len() < 2 {
             continue;
         }
-        let Some(at) = rule.choose(&copies) else { continue };
-        let keep = &copies[at];
         n_groups += 1;
-        for (i, c) in copies.iter().enumerate() {
-            if i == at || (!within && c.location_id == keep.location_id) {
-                continue; // copies inside the kept vault are a within-drive matter
+        let mut each = |list: &[Copy]| -> Option<Copy> {
+            let at = rule.choose(list)?;
+            let keep = &list[at];
+            for (i, c) in list.iter().enumerate() {
+                if i == at || (!within && c.location_id == keep.location_id) {
+                    continue; // copies inside the kept vault are a within-drive matter
+                }
+                let both = rule.both(keep, c);
+                if !both && rule.stays_beside(c, keep, &copies) {
+                    continue;
+                }
+                let proof = compare(keep, c);
+                let listed = proof != Proof::Different && shows.file(c) && shows.place(&[c], &[c, keep]);
+                if listed && renamed(keep, c) && proof != Proof::Same {
+                    unread += 1;
+                } else if listed && (opts.proof.is_empty() || opts.proof == proof.as_str()) {
+                    visit(keep, c, proof, both || rejected.contains(&(c.location_id.clone(), c.rel.to_lowercase())));
+                }
             }
-            let both = rule.both(keep, c);
-            if !both && rule.stays_beside(c, keep, &copies) {
-                continue;
-            }
-            let proof = compare(keep, c);
-            if proof != Proof::Different && (opts.proof.is_empty() || opts.proof == proof.as_str()) && shows.file(c) && shows.place(&[c], &[c, keep]) {
-                visit(keep, c, proof, both || rejected.contains(&(c.location_id.clone(), c.rel.to_lowercase())));
-            }
+            Some(keep.clone())
+        };
+        let names = keep::by_name(&copies);
+        let firsts: Vec<Copy> = names.iter().filter_map(|l| each(l)).collect();
+        if firsts.len() > 1 {
+            // One not read in full must not stand between two that were.
+            let (read, not): (Vec<Copy>, Vec<Copy>) = firsts.into_iter().partition(|c| c.hash.is_some());
+            each(&read);
+            unread += if read.is_empty() { not.len() as i64 - 1 } else { not.len() as i64 };
         }
     }
-    Ok(n_groups)
+    Ok((n_groups, unread))
 }
 
 /// Every file on record that the filters show.
@@ -582,21 +606,28 @@ pub fn each_file(conn: &Connection, opts: &DedupOptions, mut visit: impl FnMut(&
 
 /// Every duplicate (the copy that stays, the extra one) in these pairs, or in
 /// all when none is named, that the filters show and the owner has not
-/// decided about.
+/// decided about. Files with different names are never among them.
 pub fn each_duplicate(conn: &Connection, opts: &DedupOptions, pairs: &[String], mut visit: impl FnMut(&Copy, &Copy)) -> Result<()> {
     let asked = asked_erases(conn, &opts.state)?;
     let wanted: HashSet<&str> = pairs.iter().map(String::as_str).collect();
     let rule = Keep::load(conn)?;
     dedup_scan(conn, opts, &rule, |keep, other, _, is_rejected| {
         let was_asked = rule.held(other).is_some() || asked.contains(&(other.location_id.clone(), other.rel.to_lowercase()));
-        if state_fits(&opts.state, was_asked, is_rejected) && (wanted.is_empty() || wanted.contains(pair_key(keep, other).as_str())) {
+        if !renamed(keep, other) && state_fits(&opts.state, was_asked, is_rejected) && (wanted.is_empty() || wanted.contains(pair_key(keep, other).as_str())) {
             visit(keep, other);
         }
     })?;
     Ok(())
 }
 
+/// A row: two folders, and apart from the rest those of their files that have
+/// different names.
 fn pair_key(keep: &Copy, other: &Copy) -> String {
+    let folders = folders_key(keep, other);
+    if renamed(keep, other) { format!("{folders}|names") } else { folders }
+}
+
+fn folders_key(keep: &Copy, other: &Copy) -> String {
     format!("{}|{}|{}|{}", keep.location_id, parent(&keep.rel).to_lowercase(), other.location_id, parent(&other.rel).to_lowercase())
 }
 
@@ -690,7 +721,8 @@ pub fn dedup_pairs(conn: &Connection, opts: &DedupOptions, locs: &[Location], li
     let mut stamps: HashMap<String, u64> = HashMap::new();
     let (mut total_wasted, mut total_files) = (0, 0);
     let rule = Keep::load(conn)?;
-    let groups = dedup_scan(conn, &all_types, &rule, |keep, other, proof, is_rejected| {
+    let (mut renamed_files, mut renamed_bytes) = (0, 0);
+    let (groups, renamed_unread) = dedup_scan(conn, &all_types, &rule, |keep, other, proof, is_rejected| {
         let going_to = rule.held(other);
         let asked = going_to.is_some() || proposed.contains(&(other.location_id.clone(), other.rel.to_lowercase()));
         if !state_fits(&opts.state, asked, is_rejected) {
@@ -716,6 +748,7 @@ pub fn dedup_pairs(conn: &Connection, opts: &DedupOptions, locs: &[Location], li
             other_name: name_of(&other.location_id),
             other_folder: parent(&other.rel).to_string(),
             chosen: rule.chosen(keep, other),
+            renamed: renamed(keep, other),
             ..Default::default()
         });
         if is_rejected {
@@ -731,8 +764,13 @@ pub fn dedup_pairs(conn: &Connection, opts: &DedupOptions, locs: &[Location], li
             p.going_to.get_or_insert_with(|| name_of(id));
         }
         p.likely += i64::from(proof == Proof::Likely);
-        total_wasted += other.size;
-        total_files += 1;
+        if p.renamed {
+            renamed_files += 1;
+            renamed_bytes += other.size;
+        } else {
+            total_wasted += other.size;
+            total_files += 1;
+        }
         p.proposed += i64::from(asked);
         p.proposed_bytes += if asked { other.size } else { 0 };
         p.approved += i64::from(going_to.is_none() && approved.contains(&(other.location_id.clone(), other.rel.to_lowercase())));
@@ -758,7 +796,7 @@ pub fn dedup_pairs(conn: &Connection, opts: &DedupOptions, locs: &[Location], li
             likely_here_bytes += size;
         }
     }
-    Ok(DupReport { pairs, groups, total_files, types, total_wasted, likely: likely.len() as i64, likely_here, likely_here_bytes, truncated })
+    Ok(DupReport { pairs, groups, total_files, types, total_wasted, likely: likely.len() as i64, likely_here, likely_here_bytes, truncated, renamed_files, renamed_bytes, renamed_unread })
 }
 
 /// The files behind one pair, largest first.
@@ -837,8 +875,8 @@ pub fn dedup_both(conn: &Connection, opts: &DedupOptions, picks: &[DupPick]) -> 
             "DELETE FROM actions WHERE kind = 'delete' AND routine_id IS NULL AND status IN ('pending', 'scheduled', 'approved', 'failed') AND target_location_id = ?1 AND target_rel = ?2",
             params![other.location_id, other.rel],
         )?;
-        let one_folder = keep.location_id == other.location_id && parent(&keep.rel).eq_ignore_ascii_case(parent(&other.rel));
-        if plain && !one_folder && picked.get(pair_key(keep, other).as_str()).is_some_and(|f| f.is_none()) {
+        let by_file = renamed(keep, other) || keep.location_id == other.location_id && parent(&keep.rel).eq_ignore_ascii_case(parent(&other.rel));
+        if plain && !by_file && picked.get(pair_key(keep, other).as_str()).is_some_and(|f| f.is_none()) {
             keep::set_both(&tx, (&keep.location_id, parent(&keep.rel)), (&other.location_id, parent(&other.rel)), true)?;
             continue;
         }
@@ -854,6 +892,7 @@ pub fn dedup_both(conn: &Connection, opts: &DedupOptions, picks: &[DupPick]) -> 
 /// name.
 pub fn dedup_again(conn: &Connection, opts: &DedupOptions, picks: &[DupPick]) -> Result<usize> {
     let picked = by_key(picks);
+    let folders: HashSet<&str> = picked.keys().map(|k| k.strip_suffix("|names").unwrap_or(k)).collect();
     let whole = unfiltered(&DedupOptions { state: String::new(), ..opts.clone() })?;
     let rule = Keep::load(conn)?;
     let spots = |k: &Copy, o: &Copy| (keep::spot(k), keep::spot(o));
@@ -867,7 +906,7 @@ pub fn dedup_again(conn: &Connection, opts: &DedupOptions, picks: &[DupPick]) ->
     let mut rest: Vec<(Copy, Copy)> = Vec::new();
     let everything = DedupOptions { scope: opts.scope.clone(), ..Default::default() };
     dedup_scan(conn, &everything, &rule, |keep, other, _, _| {
-        if picked.contains_key(pair_key(keep, other).as_str()) && rule.both_folders(keep, other) && !asked.contains(&spots(keep, other)) {
+        if folders.contains(folders_key(keep, other).as_str()) && rule.both_folders(keep, other) && !asked.contains(&spots(keep, other)) {
             rest.push((keep.clone(), other.clone()));
         }
     })?;
@@ -908,13 +947,20 @@ fn erases(conn: &Connection, opts: &DedupOptions, locs: &[Location], picks: &[Du
     let name_of = |id: &str| locs.iter().find(|l| l.id == id).map(|l| l.name.clone()).unwrap_or_else(|| id.to_string());
     let mut out: Vec<NewAction> = Vec::new();
     let rule = Keep::load(conn)?;
+    let mut unnamed = false;
     dedup_scan(conn, opts, &rule, |keep, other, proof, is_rejected| {
         let was_asked = asked.contains(&(other.location_id.clone(), other.rel.to_lowercase()));
         // One that waits for a copy on another drive goes after that.
-        if !is_picked(&picked, keep, other) || rule.held(other).is_some() || rule.held(keep).is_some() || is_rejected || !state_fits(&opts.state, was_asked, is_rejected) {
+        if rule.held(other).is_some() || rule.held(keep).is_some() || is_rejected || !state_fits(&opts.state, was_asked, is_rejected) {
             return;
         }
-        *stamps.entry(pair_key(keep, other)).or_default() ^= stamp_of(keep, other);
+        let key = pair_key(keep, other);
+        let Some(files) = picked.get(key.as_str()) else { return };
+        *stamps.entry(key).or_default() ^= stamp_of(keep, other);
+        unnamed |= files.is_none() && renamed(keep, other);
+        if !is_picked(&picked, keep, other) {
+            return;
+        }
         new += usize::from(!was_asked);
         let reason = if proof == Proof::Likely {
             format!("Likely the same as {} on {}; both are read in full before this one is erased", keep.rel, name_of(&keep.location_id))
@@ -923,6 +969,7 @@ fn erases(conn: &Connection, opts: &DedupOptions, locs: &[Location], picks: &[Du
         } else {
             format!("Same content as {}: {} (asked from the Library)", name_of(&keep.location_id), keep.rel)
         };
+        let reason = if renamed(keep, other) { format!("{reason}; it has another name, you ticked it") } else { reason };
         out.push(NewAction {
             kind: "delete".into(),
             target_location_id: other.location_id.clone(),
@@ -937,7 +984,8 @@ fn erases(conn: &Connection, opts: &DedupOptions, locs: &[Location], picks: &[Du
     })?;
     // A scan or another choice may have changed a row since it was shown:
     // the owner said yes to those files, not to these.
-    for p in picks.iter().filter(|p| p.files.is_none()) {
+    anyhow::ensure!(!unnamed, "These files have different names: tick the ones that may go.");
+    for p in picks {
         if p.stamp.as_deref().is_some_and(|s| s != format!("{:016x}", stamps.get(&p.key).copied().unwrap_or(0))) {
             anyhow::bail!("These files changed since the list was made. Nothing was done; look at it again.");
         }
@@ -970,6 +1018,10 @@ pub fn dedup_keep(conn: &Connection, opts: &DedupOptions, locs: &[Location], pic
     let rule = Keep::load(conn)?;
     dedup_scan(conn, opts, &rule, |keep, other, _, is_rejected| {
         let was_asked = rule.held(other).is_some() || asked.contains(&(other.location_id.clone(), other.rel.to_lowercase()));
+        // A copy on a third drive makes the old ones go by themselves.
+        if renamed(keep, other) && !matches!(to, "other" | "recommended") {
+            return;
+        }
         if !is_picked(&picked, keep, other) || !state_fits(&opts.state, was_asked, is_rejected) || (is_rejected && opts.state != "kept") {
             return;
         }
@@ -980,7 +1032,7 @@ pub fn dedup_keep(conn: &Connection, opts: &DedupOptions, locs: &[Location], pic
         });
         groups[n].copies.push(other.clone());
         let key = pair_key(keep, other);
-        if plain && picked.get(key.as_str()).is_some_and(|f| f.is_none()) && seen.insert(key) {
+        if plain && !renamed(keep, other) && picked.get(key.as_str()).is_some_and(|f| f.is_none()) && seen.insert(key) {
             folders.push((keep.clone(), other.clone()));
         }
     })?;
@@ -1260,7 +1312,7 @@ mod tests {
             seed(&c, "va", &format!("Unprocessed/Old/{name}"), *size, now - age * 86_400, Some(&h));
         }
         seed(&c, "vb", "x/one.txt", 60, 1, Some("t"));
-        seed(&c, "vb", "x/yy/two.txt", 60, 1, Some("t"));
+        seed(&c, "vb", "x/yy/one.txt", 60, 1, Some("t"));
         let all = DedupOptions { scope: "within".into(), ..Default::default() };
         let with = |filter: SearchFilter| DedupOptions { filter, ..all.clone() };
         let names = |o: &DedupOptions| {
@@ -1301,14 +1353,14 @@ mod tests {
         let txt = dedup_pairs(&c, &all, &locs, 100).unwrap().pairs.into_iter().find(|p| p.other_location_id == "vb").unwrap();
         let both = [row(Some(vec!["Unprocessed/Old/c.mp4".into(), "Keep/d.mp4".into()])), DupPick { key: txt.key, files: None, stamp: None }];
         assert_eq!(dedup_erase(&c, &all, &locs, &both).unwrap(), 2);
-        assert_eq!(waiting(), ["b.PNG", "c.mp4", "two.txt"]);
+        assert_eq!(waiting(), ["b.PNG", "c.mp4", "one.txt"]);
         // Asked for already, still open, refused.
         assert_eq!(dedup_erase(&c, &all, &locs, &[row(None)]).unwrap(), 2, "only the two that were not waiting yet");
         c.execute("UPDATE actions SET status = 'rejected' WHERE target_rel LIKE '%a.jpg'", []).unwrap();
         c.execute("DELETE FROM actions WHERE target_rel LIKE '%d.mp4'", []).unwrap();
         let state = |s: &str| DedupOptions { state: s.into(), ..all.clone() };
         assert_eq!(names(&state("new")), ["d.mp4"]);
-        assert_eq!(names(&state("asked")), ["b.PNG", "c.mp4", "two.txt"]);
+        assert_eq!(names(&state("asked")), ["b.PNG", "c.mp4", "one.txt"]);
         assert_eq!(dedup_erase(&c, &all, &locs, &[row(Some(vec!["Unprocessed/Old/a.jpg".into()]))]).unwrap(), 0, "a refusal stands");
         let kept = dedup_pairs(&c, &state("kept"), &locs, 100).unwrap().pairs;
         assert_eq!((kept.len(), kept[0].files, kept[0].rejected), (1, 0, 1));

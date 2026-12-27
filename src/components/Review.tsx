@@ -241,9 +241,16 @@ export default function Review({ store, status, setStatus, routines, busy, act }
     const fits = ids.filter((id) => { const s = info.get(id)?.f.status ?? ""; return to === "pending" ? undoable(s) : undecided(s); });
     const go = to === "approved" && !own ? fits.filter((id) => !info.get(id)!.g.careful) : fits;
     const left = fits.length - go.length;
-    if (left > 0) store.toast(`${plural(left, "file")} left for you: decide ${left === 1 ? "it on its" : "them on their"} own row.`, "info");
+    if (left > 0) store.toast(`${plural(left, "file")} left for you: decide ${left === 1 ? "it on its" : "each on its"} own row.`, "info");
     if (go.length === 0) return;
     void act(() => api.setActionsStatus(full(go), to)).then(() => set(go, false));
+  };
+  /** May this row's button approve a careful change? A copy with another name
+      takes the name with it: that is said file by file, not for a folder. */
+  const mine = (r: Row, ids: number[]) => {
+    if (r.t === "file") return true;
+    if (r.t !== "folder" && r.t !== "sub") return false;
+    return r.v.g.kind !== "duplicate" || ids.length === 1 || (open.has(r.key) && ids.every((id) => ticked.has(id)));
   };
   /** Duplicates among them that can still be decided. */
   const movable = (ids: number[]) => ids.filter((id) => {
@@ -314,7 +321,7 @@ export default function Review({ store, status, setStatus, routines, busy, act }
     const has = (p: (s: string) => boolean) => ids.some((id) => p(info.get(id)?.f.status ?? ""));
     const n = ids.length > 1 ? ` ${formatCount(ids.length)}` : "";
     const g = r.t === "folder" || r.t === "sub" || r.t === "file" ? r.v.g : null;
-    const own = !wide && (r.t !== "bundle");
+    const own = !wide && mine(r, ids);
     const items: MenuItem[] = [
       { label: `Approve${n}`, primary: true, disabled: busy || !has(undecided), onClick: () => decide(ids, "approved", own) },
       { label: `Reject${n}`, disabled: busy || !has(undecided), onClick: () => decide(ids, "rejected", own) },
@@ -380,7 +387,7 @@ export default function Review({ store, status, setStatus, routines, busy, act }
     const theirs = inWay ? `a different file on ${name}` : "the vault's newer copy";
     if (st.some(undecided)) return (
       <>
-        <button className={`btn btn-sm ${newer || version ? "danger" : ""}`} disabled={busy} title={newer ? `Replace ${theirs}; it goes to the trash first` : version ? `Erase the version on ${name}; it goes to the trash` : undefined} onClick={() => decide(ids, "approved", r.t !== "bundle")}>{newer ? "Replace" : version ? "Erase" : "Approve"}{n}</button>
+        <button className={`btn btn-sm ${newer || version ? "danger" : ""}`} disabled={busy} title={newer ? `Replace ${theirs}; it goes to the trash first` : version ? `Erase the version on ${name}; it goes to the trash` : undefined} onClick={() => decide(ids, "approved", mine(r, ids))}>{newer ? "Replace" : version ? "Erase" : "Approve"}{n}</button>
         <button className="btn btn-sm btn-ghost" disabled={busy} title={newer ? `Leave ${theirs} as it is` : undefined} onClick={() => decide(ids, "rejected", true)}>{newer || version ? "Keep" : "Reject"}{n}</button>
       </>
     );

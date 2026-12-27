@@ -1074,3 +1074,19 @@ button.f-twist:hover { color: var(--text); }
 .chip-eject { color: var(--accent); }
 .more-block > summary { cursor: pointer; padding: 6px 2px; font-weight: 600; }
 .more-block > .step-body { border-top: 0; padding: 6px 0 0; }
+
+/* Back up → Scheduled */
+.sch-find { width: 220px; }
+.sch-list { display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg-2); }
+.sch-row { display: flex; align-items: center; gap: 10px; padding: 7px 10px; min-width: 0; }
+.sch-row + .sch-row, .sch-files + .sch-row { border-top: 1px solid var(--line); }
+.sch-what { flex: 1; min-width: 0; display: flex; align-items: baseline; gap: 8px; padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.sch-verb { flex: none; width: 82px; font-size: 12px; font-weight: 600; color: var(--ok); }
+.sch-verb.goes { color: var(--danger); }
+.sch-text { min-width: 0; display: flex; flex-direction: column; }
+.sch-files { max-height: 320px; overflow: auto; padding: 2px 10px 8px 32px; }
+.sch-file { display: flex; align-items: center; gap: 10px; min-height: 24px; }
+.dc-names { display: flex; flex-direction: column; gap: 10px; margin-top: 6px; }
+.dc-two th { overflow-wrap: anywhere; } .dc-two th:nth-child(3), .dc-files .dc-two th:nth-child(3) { width: 45%; } .dc-files .dc-two th:nth-child(4) { width: 76px; }
+.dc-two .link-btn { text-align: left; overflow-wrap: anywhere; }
+@media (max-width: 620px) { .dc-files .dc-two th:nth-child(4), .dc-two td:nth-child(4) { display: none; } .sch-row { flex-wrap: wrap; } .sch-what { flex-basis: 100%; } .sch-verb { width: auto; } }

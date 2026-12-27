@@ -69,10 +69,11 @@ export default function Dashboard({ store }: { store: Store }) {
   }
   // Approved work names a drive only when that drive has to come.
   const ready = store.plan?.targets.filter((t) => t.online && t.ready > 0 && !(store.applies[t.location_id] && !store.applies[t.location_id].done)) ?? [];
-  if (ready.length > 0) notes.push({ key: "ready", text: `${nFiles(ready.reduce((s, t) => s + t.ready, 0))} decided and not started.`, label: "Start", go: () => store.go("pending") });
+  if (ready.length > 0) notes.push({ key: "ready", text: `${nFiles(ready.reduce((s, t) => s + t.ready, 0))} decided and not started.`, label: "Open", go: () => store.go("scheduled") });
   const away = new Set(store.plan?.targets.filter((t) => !t.online && t.approved > 0).map((t) => t.name) ?? []);
   if (rec?.backup_day) rec.targets.filter((t) => !t.online).forEach((t) => away.add(t.name));
-  if (away.size > 0) notes.push({ key: "away", text: `${rec?.backup_day ? "Today is a backup day. " : ""}Connect ${list([...away])}: something waits for ${away.size === 1 ? "it" : "them"}.`, title: rec && !rec.backup_day && rec.next_backup_day ? `Next backup day: ${dayLabel(rec.next_backup_day)}` : undefined, go: () => store.go("pending") });
+  if (away.size > 0) notes.push({ key: "away", text: `${rec?.backup_day ? "Today is a backup day. " : ""}Connect ${list([...away])}: something waits for ${away.size === 1 ? "it" : "them"}.`, title: rec && !rec.backup_day && rec.next_backup_day ? `Next backup day: ${dayLabel(rec.next_backup_day)}` : undefined, go: () => store.go(store.plan?.approved ? "scheduled" : "pending") });
+  if (store.plan?.void) notes.push({ key: "void", text: `${nFiles(store.plan.void)} you decided about changed since: nothing was done with ${store.plan.void === 1 ? "it" : "them"}.`, go: () => store.go("scheduled") });
   if (pc && pc.files > 0) {
     notes.push({ key: "computer", text: `${nFiles(pc.files)} (${formatBytes(pc.bytes)}) on this computer ${pc.files === 1 ? "is" : "are"} not on a vault.`, go: () => store.go("computer") });
   }

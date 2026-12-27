@@ -1239,22 +1239,25 @@ pub fn replace_pending_actions(c: &Connection, desired: &[NewAction]) -> Result<
     let ts = now();
     c.execute_batch("BEGIN IMMEDIATE")?;
     let result = (|| -> Result<()> {
-        let mut st = c.prepare(
+        // An erase was approved for the sake of one copy: it never comes to
+        // stand on another one, or (a routine's) on none.
+        let held = "(actions.kind = 'delete' AND actions.status = 'approved' AND actions.source_rel <> excluded.source_rel COLLATE NOCASE)";
+        let mut st = c.prepare(&format!(
             "INSERT INTO actions(kind, target_location_id, target_rel, source_location_id, source_rel, size, reason, status, created_at, updated_at, seen_stamp, routine_id, due_at, proof)
              VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(kind, target_location_id, target_rel, source_location_id) DO UPDATE SET
-                source_rel = excluded.source_rel,
+                source_rel = CASE WHEN {held} THEN actions.source_rel ELSE excluded.source_rel END,
                 size = excluded.size,
-                reason = excluded.reason,
+                reason = CASE WHEN {held} THEN actions.reason ELSE excluded.reason END,
                 seen_stamp = CASE WHEN actions.seen_stamp = 'user' AND actions.status IN ('approved', 'pending') THEN 'user' ELSE excluded.seen_stamp END,
-                proof = CASE WHEN actions.fault = 'in_way' AND actions.status = 'pending' THEN 'in_way' ELSE excluded.proof END,
+                proof = CASE WHEN {held} THEN actions.proof WHEN actions.fault = 'in_way' AND actions.status = 'pending' THEN 'in_way' ELSE excluded.proof END,
                 fault = CASE WHEN actions.status IN ('approved', 'rejected', 'pending') THEN actions.fault ELSE NULL END,
-                routine_id = excluded.routine_id,
-                due_at = excluded.due_at,
+                routine_id = CASE WHEN {held} THEN actions.routine_id ELSE excluded.routine_id END,
+                due_at = CASE WHEN {held} THEN actions.due_at ELSE excluded.due_at END,
                 status = CASE WHEN actions.status IN ('approved', 'rejected', 'pending') THEN actions.status ELSE 'pending' END,
                 note = CASE WHEN actions.status IN ('approved', 'rejected', 'pending') THEN actions.note ELSE NULL END,
                 updated_at = CASE WHEN actions.status IN ('approved', 'rejected', 'pending') THEN actions.updated_at ELSE excluded.updated_at END",
-        )?;
+        ))?;
         for a in desired {
             st.execute(params![a.kind, a.target_location_id, a.target_rel, a.source_location_id, a.source_rel, a.size, a.reason, ts, stamp, a.routine_id, a.due_at, a.proof])?;
         }
@@ -1357,6 +1360,9 @@ pub fn add_user_actions(c: &Connection, desired: &[NewAction]) -> Result<usize> 
     Ok(n)
 }
 
+/// As a status for `list_actions`: decided once, then taken back or failed.
+pub const TROUBLE: &str = "trouble";
+
 pub fn list_actions(
     c: &Connection,
     status: Option<&str>,
@@ -1365,7 +1371,9 @@ pub fn list_actions(
 ) -> Result<Vec<Action>> {
     let mut sql = format!("SELECT {ACTION_COLS} {ACTION_FROM} WHERE 1=1");
     let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
-    if let Some(s) = status {
+    if status == Some(TROUBLE) {
+        sql.push_str(" AND ((a.status IN ('pending', 'void') AND a.fault IS NOT NULL) OR a.status IN ('void', 'failed'))");
+    } else if let Some(s) = status {
         sql.push_str(" AND a.status = ?");
         args.push(Box::new(s.to_string()));
     }
@@ -1422,13 +1430,22 @@ pub fn mark_actions(c: &Connection, ids: &[i64], status: &str) -> Result<usize> 
 
 /// Bulk decision for one drive. Approving everything never approves a
 /// conflict (the vault's copy is newer), a file in the way of a planned copy,
-/// nor an erase of anything but a copy of the file kept (`review::careful`):
+/// an erase of a file with another name than the one kept, nor of anything but a copy of it (`review::careful`):
 /// those take an explicit choice.
 pub fn set_actions_status_for_vault(c: &Connection, vault_id: &str, from: &str, to: &str) -> Result<usize> {
+    let other_names: Vec<i64> = c
+        .prepare("SELECT id, target_rel, source_rel FROM actions WHERE target_location_id = ?1 AND status = ?2 AND kind = 'delete'")?
+        .query_map(params![vault_id, from], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .into_iter()
+        .filter(|(_, a, b)| to == "approved" && !crate::keep::same_name(a, b))
+        .map(|(id, _, _)| id)
+        .collect();
     Ok(c.execute(
         "UPDATE actions SET status = ?1, updated_at = ?2, note = NULL WHERE target_location_id = ?3 AND status = ?4
+         AND id NOT IN (SELECT value FROM json_each(?5))
          AND NOT (?1 = 'approved' AND (kind = 'conflict' OR proof IN ('different', 'in_way') OR (kind = 'delete' AND proof NOT IN ('same', 'likely'))))",
-        params![to, now(), vault_id, from],
+        params![to, now(), vault_id, from, serde_json::to_string(&other_names)?],
     )?)
 }
 
@@ -1450,6 +1467,22 @@ pub fn file_hash(c: &Connection, location_id: &str, rel: &str, size: i64, mtime:
         )
         .unwrap_or(None);
     Ok(hash)
+}
+
+/// What became of an approved change that was not carried out. One the owner
+/// took off, or decided otherwise about, during the run stays as it is.
+pub fn settle_action(c: &Connection, id: i64, status: &str, fault: Option<&str>, note: &str) -> Result<()> {
+    c.execute(
+        "UPDATE actions SET status = ?1, fault = ?2, note = ?3, updated_at = ?4, proof = CASE WHEN ?2 = 'in_way' THEN 'in_way' ELSE proof END WHERE id = ?5 AND status = 'approved'",
+        params![status, fault, note, now(), id],
+    )?;
+    Ok(())
+}
+
+/// Is an approved change about to put another file in this place?
+pub fn to_be_replaced(c: &Connection, location_id: &str, rel: &str) -> Result<bool> {
+    Ok(c.prepare_cached("SELECT 1 FROM actions WHERE status IN ('approved', 'scheduled') AND kind IN ('copy', 'move', 'replace', 'conflict') AND target_location_id = ?1 AND target_rel = ?2 COLLATE NOCASE")?
+        .exists(params![location_id, rel])?)
 }
 
 pub fn set_action_result(c: &Connection, id: i64, status: &str, note: Option<&str>) -> Result<()> {

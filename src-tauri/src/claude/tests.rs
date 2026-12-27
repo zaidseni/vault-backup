@@ -162,7 +162,7 @@ fn switched_off_it_answers_nothing() {
 fn the_answers_are_the_records_own_numbers() {
     let b = Bench::new("reads", &[("a", "vault"), ("b", "vault"), ("d", "device")]);
     b.put("a", "Movies/Old/film.mkv", &[1; 3000], T);
-    b.put("b", "Movies/film copy.mkv", &[1; 3000], T);
+    b.put("b", "Movies/film - Copy.mkv", &[1; 3000], T);
     b.put("a", "Documents/Work/plan.PDF", b"plan", T + 86_400);
     b.put("a", "Documents/Work/2020/old.docx", b"older", T);
     b.put("d", "Pictures/new.jpg", b"picture", T);
@@ -377,6 +377,7 @@ fn what_does_not_hold_is_left_out() {
     b.put("b", "Movies/other.mkv", b"one two one", T);
     b.put("b", "Movies/empty.txt", b"", T);
     b.put("a", "Movies/empty.txt", b"", T);
+    b.put("b", "Movies/first.mkv", &std::fs::read(b.at("a", "Movies/one.mkv")).unwrap(), T);
     b.scan_all(ScanMode::Deep);
     let left = |files: Vec<Value>, why: &str| {
         let e = erase(&b, files).unwrap_err();
@@ -386,6 +387,7 @@ fn what_does_not_hold_is_left_out() {
     left(vec![pair(("b", "Movies/other.mkv"), ("a", "Movies/one.mkv"))], "not the same file");
     left(vec![pair(("b", "Movies/empty.txt"), ("a", "Movies/empty.txt"))], "not the same file");
     left(vec![pair(("a", "Movies/one.mkv"), ("a", "movies/ONE.mkv"))], "one and the same");
+    left(vec![pair(("b", "Movies/first.mkv"), ("a", "Movies/one.mkv"))], "has another name");
     left(vec![pair(("b", "Movies/none.mkv"), ("a", "Movies/one.mkv"))], "No file fits");
     // Proposed by the app is not decided; refused is.
     let seen = || call(&b, "duplicates", json!({ "between": "vaults" })).unwrap()["all"]["files"].as_i64().unwrap();

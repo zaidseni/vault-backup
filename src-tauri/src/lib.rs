@@ -8,6 +8,10 @@ mod computer;
 mod computer_tests;
 #[cfg(test)]
 mod dups_tests;
+#[cfg(test)]
+mod names_tests;
+#[cfg(test)]
+mod rv3_tests;
 mod db;
 mod drives;
 mod eject;
@@ -42,6 +46,7 @@ mod power;
 mod ready;
 mod reformat;
 mod review;
+mod scheduled;
 mod roles;
 mod routines;
 mod rules;
@@ -230,6 +235,10 @@ pub fn run() {
             commands::start_hash_candidates,
             commands::list_actions,
             commands::review_folders,
+            commands::scheduled_view,
+            commands::scheduled_cancel,
+            commands::scheduled_undo,
+            commands::scheduled_start,
             commands::keep_on,
             commands::reveal_in,
             commands::set_actions_status,

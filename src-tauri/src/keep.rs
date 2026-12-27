@@ -69,6 +69,47 @@ pub fn parent(rel: &str) -> &str {
     rel.rfind('/').map(|i| &rel[..i]).unwrap_or("")
 }
 
+/// The name a copy was made of, for one that Windows made: " (1)", " - Copy",
+/// " - Copy (2)" (also in Portuguese and Spanish). A longer number, or any
+/// other ending, is part of the name.
+fn copy_of(stem: &str) -> Option<&str> {
+    let numbered = stem.strip_suffix(')').and_then(|x| x.rsplit_once(" (")).filter(|(_, n)| n.len() == 1 && matches!(n.as_bytes()[0], b'1'..=b'9')).map(|(a, _)| a);
+    let named = [" - copy", " - copia", " - c\u{f3}pia"].iter().find_map(|m| stem.strip_suffix(m));
+    numbered.or(named).map(str::trim_end).filter(|s| !s.is_empty())
+}
+
+/// The name of a file, lower case, then what it is a copy of, and so on.
+fn names_of(rel: &str) -> Vec<String> {
+    let leaf = rel.rsplit(['/', '\\']).next().unwrap_or(rel).to_lowercase();
+    let (stem, ext) = leaf.rsplit_once('.').filter(|(stem, _)| !stem.is_empty()).map_or((leaf.as_str(), None), |(s, e)| (s, Some(e)));
+    std::iter::successors(Some(stem), |s| copy_of(s)).map(|s| ext.map_or(s.to_string(), |e| format!("{s}.{e}"))).collect()
+}
+
+/// Do these two have one name, but for the mark of a copy? ("x (1)" is a copy
+/// of "x"; "x (1)" and "x (2)" alone may be two numbers.) The same content
+/// under another name may be on purpose (a form saved for the next one, a scan
+/// that was given its title), and with the file the name is lost: such a file
+/// goes only when the owner ticks it, never in bulk, by a plan or a routine.
+pub fn same_name(a: &str, b: &str) -> bool {
+    let (a, b) = (names_of(a), names_of(b));
+    a.contains(&b[0]) || b.contains(&a[0])
+}
+
+/// The copies of one content, by name: each with the one it is a copy of. Two
+/// in a group may still have two names; only one of them has the plain one.
+pub fn by_name(copies: &[Copy]) -> Vec<Vec<Copy>> {
+    let mut list: Vec<(Vec<String>, &Copy)> = copies.iter().map(|c| (names_of(&c.rel), c)).collect();
+    list.sort_by_key(|(n, _)| n.len());
+    let mut out: Vec<(String, Vec<Copy>)> = Vec::new();
+    for (names, c) in list {
+        match out.iter_mut().find(|(n, _)| names.contains(n)) {
+            Some((_, l)) => l.push(c.clone()),
+            None => out.push((names[0].clone(), vec![c.clone()])),
+        }
+    }
+    out.into_iter().map(|(_, l)| l).collect()
+}
+
 /// A file, or a folder, on a drive; the path in lower case.
 pub type Spot = (String, String);
 
@@ -408,6 +449,16 @@ mod tests {
         // File by file beats folder by folder.
         k.pairs.insert(pair(("b", "Pictures"), ("a", "Pictures/Old/Trip")));
         assert_eq!(k.choose(&two), Some(0));
+    }
+
+    #[test]
+    fn a_copy_mark_is_no_other_name() {
+        for (a, b) in [("A/Form.docx", "b/form (1).DOCX"), ("x.pdf", "x - Copy.pdf"), ("x.pdf", "x - Copy (2).pdf"), ("x.pdf", "x - C\u{f3}pia.pdf"), ("x - Copy.pdf", "x - Copy (2).pdf"), ("n (1).txt", "n (1) (2).txt"), ("README", "old/readme"), (".env", "b/.env")] {
+            assert!(same_name(a, b), "{a} and {b}");
+        }
+        for (a, b) in [("draft 2.docx", "draft 3.docx"), ("scan001.pdf", "Contract.pdf"), ("a.jpg", "a.png"), ("Film (2010).mkv", "Film (2012).mkv"), ("Form_1.pdf", "Form_2.pdf"), ("chapter 1.txt", "chapter 2.txt"), ("(1).txt", "(2).txt"), ("copy.txt", "photocopy.txt"), ("Hours (11).txt", "Hours (12).txt"), ("n (1).txt", "n (2).txt"), ("n (12).txt", "n.txt"), ("Sample copy.pdf", "Sample.pdf")] {
+            assert!(!same_name(a, b), "{a} and {b}");
+        }
     }
 
     #[test]

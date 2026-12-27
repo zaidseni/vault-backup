@@ -120,7 +120,7 @@ pub fn is_duplicate(a: &Action) -> bool {
 /// Would the planner itself propose to erase `other` for `keep`? (Compare
 /// `plan::vault_duplicates`.) What it does not see is asked for by name.
 fn planned(keep: &Copy, other: &Copy) -> bool {
-    keep.location_id != other.location_id && (matches!((&keep.hash, &other.hash), (Some(a), Some(b)) if a == b) || keep.rel.to_lowercase() == other.rel.to_lowercase())
+    keep.location_id != other.location_id && keep::same_name(&keep.rel, &other.rel) && (matches!((&keep.hash, &other.hash), (Some(a), Some(b)) if a == b) || keep.rel.to_lowercase() == other.rel.to_lowercase())
 }
 
 fn erase_for(keep: &Copy, other: &Copy, proof: Proof, keep_name: &str) -> NewAction {
@@ -166,7 +166,11 @@ pub fn keep_on(c: &Connection, locs: &[Location], groups: &[Group], to: To) -> R
                 match on.iter().filter(inside).max_by_key(|i| Some(**i) != g.stays).or(on.iter().find(|i| Some(**i) == g.stays)).or(on.first()) {
                     Some(i) => Some(Step::Stay(*i)),
                     None => {
-                        let from = &g.copies[rule.recommend(&g.copies).unwrap_or(0)];
+                        let mut from = &g.copies[rule.recommend(&g.copies).unwrap_or(0)];
+                        // Under several names, the one the owner let stay goes there.
+                        if let Some(i) = g.stays.filter(|_| g.copies.iter().any(|o| !keep::same_name(&o.rel, &from.rel))) {
+                            from = &g.copies[i];
+                        }
                         if rule.held(from) == Some(id) {
                             None // on its way there already
                         } else {
@@ -224,7 +228,8 @@ pub fn keep_on(c: &Connection, locs: &[Location], groups: &[Group], to: To) -> R
                 out.copies += 1;
                 // Whatever was planned for this place before starts over.
                 tx.execute("DELETE FROM actions WHERE kind = 'copy' AND target_location_id = ?1 AND target_rel = ?2 COLLATE NOCASE", params![id, rel])?;
-                for o in &g.copies {
+                // One with another name does not go for the sake of this copy.
+                for o in g.copies.iter().filter(|o| keep::same_name(&o.rel, rel)) {
                     choose(&tx, (id, rel), o, true)?;
                 }
             }
@@ -376,7 +381,7 @@ pub fn arrived(c: &Connection) -> Result<Vec<i64>> {
             }
             choose(&tx, (&loc, &rel), &old, false)?;
             db::add_user_actions(&tx, &[erase_for(&new, &old, proof, &name)])?;
-            if !ours {
+            if !ours || !keep::same_name(&new.rel, &old.rel) {
                 continue;
             }
             let id: i64 = tx

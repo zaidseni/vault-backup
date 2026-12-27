@@ -131,6 +131,7 @@ export default function Pending({ store }: { store: Store }) {
                     <OnlineDot online />
                     <span><b>{t.name}</b>: {t.ready > 0 ? <>{plural(t.ready, "approved change")} ({formatBytes(t.ready_bytes)}) ready.</> : <>{plural(t.approved, "approved change")}, scanned first.</>}{t.ready > 0 && t.waiting_for.length > 0 && <span className="small muted"> {waitsText(t)}.</span>}{unwell ? <span className="warn" title="Windows wants to check this disk first; copies to it wait. Drives → Tools → Scan and repair."> Held by Windows.</span> : ""}</span>
                     <span className="grow" />
+                    <button className="btn btn-sm btn-ghost" title="See what it is, or take some of it off" onClick={() => store.go("scheduled")}>See</button>
                     <button className="btn btn-sm btn-primary" disabled={busy || !!unwell} onClick={() => act(() => api.applyActions(t.location_id), t.ready > 0 ? `Applying changes on ${t.name}…` : undefined)}>Do it now</button>
                   </div>
                 );
@@ -139,6 +140,8 @@ export default function Pending({ store }: { store: Store }) {
                 <div key={t.location_id} className={`target-row ${t.online ? "" : "off"}`}>
                   <OnlineDot online={t.online} />
                   <span className="small muted"><b>{t.name}</b>: {waitsText(t)}.</span>
+                  <span className="grow" />
+                  <button className="btn btn-sm btn-ghost" title="See what waits, or take some of it off" onClick={() => store.go("scheduled")}>See</button>
                 </div>
               ))}
               {(copies.length > 0 || applyReady.length > 0) && settings && !settings.keep_awake && (
@@ -190,7 +193,7 @@ export default function Pending({ store }: { store: Store }) {
                   <OnlineDot online={t.online} />
                   <span className="small muted" title="The file is gone, or is not the one you approved. Nothing was done with it">{plural(t.void, "approved change")} on <b>{t.name}</b> no longer {t.void === 1 ? "holds" : "hold"}.</span>
                   <span className="grow" />
-                  <button className="btn btn-sm btn-ghost" onClick={() => { setFilter("void"); setEvery(true); store.setFocusVault(t.location_id); }}>Look</button>
+                  <button className="btn btn-sm btn-ghost" onClick={() => store.go("scheduled")}>See</button>
                 </div>
               ))}
               {targets.filter((t) => t.scheduled > 0).map((t) => (
@@ -198,7 +201,7 @@ export default function Pending({ store }: { store: Store }) {
                   <OnlineDot online={t.online} />
                   <span className="small muted" title="From routines that act without asking; each waits for its moment and its drives">{plural(t.scheduled, "change")} on <b>{t.name}</b> {t.scheduled === 1 ? "runs" : "run"} by {t.scheduled === 1 ? "itself" : "themselves"} ({formatBytes(t.scheduled_bytes)}).</span>
                   <span className="grow" />
-                  <button className="btn btn-sm btn-ghost" onClick={() => { setFilter("scheduled"); setEvery(true); store.setFocusVault(t.location_id); }}>Look</button>
+                  <button className="btn btn-sm btn-ghost" onClick={() => store.go("scheduled")}>See</button>
                 </div></div>
               ))}
           <details className="more-block" id="every" open={showEvery}>

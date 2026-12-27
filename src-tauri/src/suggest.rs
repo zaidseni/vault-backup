@@ -277,6 +277,9 @@ impl Ground {
         if i.seen.size == 0 || compare(&goes, &stays) == Proof::Different {
             return Ok(Some("the two are not the same file"));
         }
+        if !crate::keep::same_name(&i.at.1, &i.other.1) {
+            return Ok(Some("the copy that stays has another name; the owner decides that under Find, Duplicates"));
+        }
         if self.refused.contains(&at) || self.rule.chosen(&goes, &stays) {
             return Ok(Some("the owner chose to keep it"));
         }

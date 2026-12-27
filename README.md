@@ -57,7 +57,9 @@ where erased and released files wait.
 - **Plan ahead**: decide, erase duplicates, copy or move files between drives
   that are in the drawer. When the right drives are connected the app scans
   them, checks every planned file, and tells you once what can be done now,
-  what waits for which drive, and what no longer holds.
+  what waits for which drive, and what no longer holds. **Back up, Scheduled**
+  lists every decision that is not carried out yet, by what it waits for;
+  take any of it off again, a folder or a single file.
 - **This computer**: see what in Downloads, Desktop, Documents, Pictures and
   OneDrive is not on a vault yet, and pick over time what to back up or leave.
   Nothing there is touched until you pick it. Files that a vault has can be
@@ -65,7 +67,8 @@ where erased and released files wait.
 - **Library**: browse every file the app has ever seen, even on a drive in the
   drawer; see what each vault holds. **Duplicates** shows what stays and what
   goes for each two folders: clean up, swap, or keep both. Different versions
-  of a file are listed apart and never treated as duplicates.
+  of a file are listed apart and never treated as duplicates; so are files
+  with the same content but another name, of which only what you tick goes.
 - **Safety**: the computer is kept awake while a backup runs (the screen may
   still turn off). Nothing is ever deleted outright. Erases go to the drive's trash,
   listed and restorable. Copies are verified with BLAKE3 checksums, and a
@@ -140,6 +143,7 @@ src-tauri/src/
   planned.rs        Copies and moves planned while drives are away
   approvals.rs      What an approval was given for, checked after every scan
   ready.rs          What can be done now, and the notice about it
+  scheduled.rs      Everything decided and not done yet; taking it back
   finish.rs         When everything is done: sleep, hibernate or shut down
   fresh.rs          Which drives were scanned since they were connected
   gone.rs           Most of a record is missing: what is gone, and the owner saying so

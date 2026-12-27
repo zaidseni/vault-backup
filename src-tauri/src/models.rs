@@ -772,6 +772,8 @@ pub struct DupPair {
     pub likely: i64,
     /// The owner chose this side for these two folders.
     pub chosen: bool,
+    /// The same content under different names: goes only file by file.
+    pub renamed: bool,
     /// The drive these files are copied to first; none of the two stays.
     pub going_to: Option<String>,
     /// Of those, erases already waiting or approved in Pending.
@@ -863,6 +865,13 @@ pub struct DupReport {
     pub likely_here: i64,
     pub likely_here_bytes: i64,
     pub truncated: bool,
+    /// Extra copies with another name than the one that stays: in the pairs,
+    /// not in the totals above.
+    pub renamed_files: i64,
+    pub renamed_bytes: i64,
+    /// Files with different names that look alike and were not read in full:
+    /// not listed.
+    pub renamed_unread: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1126,6 +1135,34 @@ pub struct PlanSummary {
 pub struct ReviewList {
     pub folders: Vec<ReviewFolder>,
     pub rooms: Vec<DriveRoom>,
+}
+
+/// What the owner has decided and is not done yet (see `scheduled`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ScheduledView {
+    pub groups: Vec<ScheduledGroup>,
+    /// Decided once; a file changed, moved or went, or it failed.
+    pub trouble: Vec<ReviewFolder>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ScheduledGroup {
+    /// Drives (or scans, or a day), as text; empty when it can start.
+    pub waits_for: String,
+    /// Of a routine that acts without asking.
+    pub by_itself: bool,
+    pub files: i64,
+    pub bytes: i64,
+    pub folders: Vec<ReviewFolder>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Cancelled {
+    pub changes: i64,
+    /// Of those, proposals of the app that are open again under Back up.
+    pub proposed: i64,
+    /// For the undo.
+    pub token: i64,
 }
 
 /// One row of the review: the changes of one folder, with every place it is

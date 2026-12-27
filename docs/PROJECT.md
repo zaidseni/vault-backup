@@ -141,6 +141,7 @@ Every step except the last works from the record, so it needs no drive: deciding
 - **Checked when the drives come.** A drive with approved work is scanned first. Then every approved change is compared with what the scan found (`approvals.rs`): a file that *changed* goes back to waiting for a decision; one that is *gone* or turns out *not to be a copy* becomes "no longer valid"; one that *moved* is followed for a copy planned by hand, and asked about again.
 - **One notice**, after the scan and never before it (`ready.rs`): what can be done now, what waits and for which drive, what no longer holds. *Do it now* / *Review* / *Later*.
 - **Ready means every drive of the change is connected and was scanned since it was connected** (`fresh.rs`). An erase needs the drive of the copy that stays, too. The disk is compared with the approval once more when each file's turn comes, right before anything at the destination is touched; an approval withdrawn meanwhile counts.
+- **One place to reconsider** (`scheduled.rs`, *Back up → Scheduled*): every decided change, by what it waits for, and those a scan took back with the reason. *Take off* touches no file: what the owner asked for is forgotten, what the app had proposed is a proposal again, what a routine would do by itself is not done for these files. It also counts while a run is under way, for the files whose turn has not come. *Undo* restores the decision with the size, date and checksum it was given for, unless the opposite was decided since.
 - **Nothing starts by itself**: an approval, given on whatever day, still waits for *Do it now*. Routines set to act without asking are the only exception.
 
 ### Which copy stays
@@ -157,6 +158,8 @@ For two copies of the same file, the first of these that decides (`keep.rs`):
 8. the shortest path, then the oldest or the newest.
 
 From 3 on it is the app's recommendation, the default of the *Keep on* menu.
+
+**The same content under different names is no duplicate to clean up.** With the file its name would be lost, and the name may be the point (a form saved for the next one, a scan that was given its title). Names count as one when they differ only in capitals, or when one is the other plus the mark of a copy, " (1)" to " (9)" or " - Copy" (`keep::same_name`); "x (1)" and "x (2)" without an "x" are two names. Everything else is listed apart in Find, and only once both were read in full; one that merely looks alike is not listed. Such a file goes only when the owner ticks it: no plan, bulk step, routine, suggestion or *Free* on the computer takes it.
 
 Two copies the owner keeps both of, by folder or by file, stay whichever of them the rule would keep, and neither goes for the sake of a third copy. A folder that is left alone stays out of all of this, of routines too, and a copy on its way that would have led to an erase there is called off.
 
@@ -224,10 +227,11 @@ Why Rust + Tauri: file hashing and walking millions of files need native speed a
 | **Home** | *Your files*: what changed since last time, then the tree of folders with state, where each is kept and one next step; a search box; the drives as chips below. The same menu on every folder on every page. |
 | **Drives & vaults** | Every known drive with role, online status, free space, last scan, last session; change role; scan; check folders; name, check, type and format; safe disconnect. |
 | **Back up** | What Claude suggests, what is ready or running, the folders that need something, where new files go. Folded below, *Every change*: one list for all drives, one row per folder with every drive it is on. *Keep on* picks the drive that keeps it (the recommended one by default, another vault with what it would leave free, or all of them); approve / reject / undo; apply with progress. |
+| **Scheduled** (a tab of Back up) | What was decided and is not done yet, by what it waits for: take off a list, a folder or a file; start what can start; look again at what changed since. |
 | **This computer** | Downloads, Desktop, Documents and the other chosen folders, with what of them is not on a vault; tick, then *Back up*, *Leave it here* or *Free*. |
 | **Sessions** (new) | History of backup sessions and the Sunday recommendations. |
 | **Catalog** | Search across all records, online or not: "where is this file?" |
-| **Duplicates** | Files that are there twice, a card for each two folders: what stays (green), what goes to the trash (red). *Clean up* does it on the spot, *Swap* keeps the other one, *Keep both* is remembered and can be said for a whole folder; *Undo* right after it, and the trash can be emptied there. Small ones are drawn together. Filters, which copy stays, cleaning up everything shown and the folders left alone are behind *More options*; a clean up never covers a file the filters hide. |
+| **Duplicates** | Files that are there twice, a card for each two folders: what stays (green), what goes to the trash (red). *Clean up* does it on the spot, *Swap* keeps the other one, *Keep both* is remembered and can be said for a whole folder; *Undo* right after it, and the trash can be emptied there. Small ones are drawn together. Filters, which copy stays, cleaning up everything shown and the folders left alone are behind *More options*; a clean up never covers a file the filters hide. Files with the same content and another name are in a list of their own at the end, nothing ticked. |
 | **Settings** (new) | Schedule, start with Windows, trash retention, exclusions. |
 
 **What runs** is shown the same way everywhere (`components/Work.tsx`): a strip under every page with speed, time left, the file at hand, pause and stop, and what waits and for which drive. It stays in view under the copier and is left out only on *Running now*, which shows the same cards.

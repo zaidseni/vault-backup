@@ -2,12 +2,14 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { applyAppearance, applySavedAppearance } from "./theme";
 import { api, errorText, type DriveEvent, type DriveHealth, type EjectProgress, type FinishAction, type FinishState, type Job, type JobProgress, type Location, type OpState, type PlanSummary, type Reformat, type ScanProgress, type Suggestion } from "./api";
 import { askDisconnect, type Page, type Store, type Toast } from "./store";
+import { formatCount } from "./format";
 import Prompts, { type Prompt, type PromptInput } from "./components/Prompts";
 import { FinishButton, FinishCountdown } from "./components/Finish";
 import Dashboard from "./pages/Dashboard";
 import Locations from "./pages/Locations";
 import Pending from "./pages/Pending";
 import Routines from "./pages/Routines";
+import Scheduled from "./pages/Scheduled";
 import Library from "./pages/Library";
 import Computer from "./pages/Computer";
 import Settings from "./pages/Settings";
@@ -27,7 +29,7 @@ interface Section {
 }
 const SECTIONS: Section[] = [
   { id: "home", label: "Home", icon: "◫", pages: ["dashboard"] },
-  { id: "backup", label: "Back up", icon: "⇄", pages: ["pending", "routines"], tabs: [{ page: "pending", label: "Changes" }, { page: "routines", label: "Routines" }] },
+  { id: "backup", label: "Back up", icon: "⇄", pages: ["pending", "scheduled", "routines"], tabs: [{ page: "pending", label: "Changes" }, { page: "scheduled", label: "Scheduled" }, { page: "routines", label: "Routines" }] },
   { id: "find", label: "Find", icon: "⌕", pages: ["library"] },
   { id: "drives", label: "Drives", icon: "⛁", pages: ["locations"] },
   { id: "computer", label: "This computer", icon: "▭", pages: ["computer"] },
@@ -441,6 +443,7 @@ export default function App() {
     Object.values(runs).filter((r) => !r.done).length +
     Object.values(applies).filter((r) => !r.done).length +
     Object.values(fileOps).filter((r) => !r.done).length;
+  const decided = plan?.approved ?? 0;
   const waiting = plan ? plan.pending + plan.approved : 0;
 
   return (
@@ -474,7 +477,7 @@ export default function App() {
         {sectionOf(page).tabs && (
           <div className="section-tabs">
             {sectionOf(page).tabs!.map((t) => (
-              <button key={t.page} className={page === t.page ? "active" : ""} onClick={() => setPage(t.page)}>{t.label}</button>
+              <button key={t.page} className={page === t.page ? "active" : ""} onClick={() => setPage(t.page)}>{t.label}{t.page === "scheduled" && decided > 0 ? ` (${formatCount(decided)})` : ""}</button>
             ))}
           </div>
         )}
@@ -482,6 +485,7 @@ export default function App() {
         {page === "dashboard" && <Dashboard store={store} />}
         {page === "locations" && <Locations store={store} />}
         {page === "pending" && <Pending store={store} />}
+        {page === "scheduled" && <Scheduled store={store} />}
         {page === "routines" && <Routines store={store} />}
         {page === "library" && <Library store={store} />}
         {page === "computer" && <Computer store={store} />}

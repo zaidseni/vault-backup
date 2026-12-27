@@ -310,8 +310,8 @@ fn dup_options(a: &Args, locs: &[Location]) -> Result<DedupOptions> {
 fn duplicates(c: &Connection, locs: &[Location], a: &Args) -> Result<Value> {
     let (offset, limit) = a.page()?;
     let r = library::dedup_pairs(c, &dup_options(a, locs)?, locs, usize::MAX)?;
-    let page: Vec<Value> = r
-        .pairs
+    let pairs: Vec<&DupPair> = r.pairs.iter().filter(|p| !p.renamed).collect();
+    let page: Vec<Value> = pairs
         .iter()
         .skip(offset)
         .take(limit)
@@ -322,7 +322,7 @@ fn duplicates(c: &Connection, locs: &[Location], a: &Args) -> Result<Value> {
             })
         })
         .collect();
-    Ok(json!({ "all": Sum(r.total_files, r.total_wasted).json(), "folder_pairs": r.pairs.len(), "next_offset": next(offset, page.len(), r.pairs.len()), "pairs_largest_first": page }))
+    Ok(json!({ "all": Sum(r.total_files, r.total_wasted).json(), "folder_pairs": pairs.len(), "same_content_other_names": r.renamed_files, "next_offset": next(offset, page.len(), pairs.len()), "pairs_largest_first": page }))
 }
 
 fn duplicate_files(c: &Connection, locs: &[Location], a: &Args) -> Result<Value> {

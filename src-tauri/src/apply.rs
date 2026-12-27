@@ -157,7 +157,8 @@ fn unchanged(conn: &rusqlite::Connection, a: &Action, src: &Location, target: &L
     }
 }
 
-/// Record why a change was not carried out.
+/// Record why a change was not carried out; not over what the owner decided
+/// about it meanwhile.
 fn settle(conn: &rusqlite::Connection, prog: &mut JobProgress, id: i64, e: &anyhow::Error) -> Result<()> {
     if e.is::<Withdrawn>() {
         prog.skipped += 1;
@@ -165,20 +166,20 @@ fn settle(conn: &rusqlite::Connection, prog: &mut JobProgress, id: i64, e: &anyh
     }
     if e.is::<Waiting>() {
         prog.skipped += 1;
-        return db::set_action_result(conn, id, "approved", Some(&e.to_string()));
+        return db::settle_action(conn, id, "approved", None, &e.to_string());
     }
     // Pulled during the copy: it goes on when the drive is back.
     if e.is::<engine::DriveGone>() {
         prog.skipped += 1;
-        return db::set_action_result(conn, id, "approved", Some(&Waiting(format!("a drive that went away during the copy ({e})")).to_string()));
+        return db::settle_action(conn, id, "approved", None, &Waiting(format!("a drive that went away during the copy ({e})")).to_string());
     }
     // Not what was approved: the owner decides again.
     if let Some(f) = e.downcast_ref::<Fault>() {
         prog.returned += 1;
-        return db::return_action(conn, id, f.status(), f.kind, &f.why);
+        return db::settle_action(conn, id, f.status(), Some(f.kind), &f.why);
     }
     prog.failed += 1;
-    db::set_action_result(conn, id, "failed", Some(&e.to_string()))
+    db::settle_action(conn, id, "failed", None, &e.to_string())
 }
 
 /// Both drives are still the ones this run started with. A letter that went
@@ -349,7 +350,7 @@ fn apply_inner(
     if flagged(vault) {
         for a in &actions {
             prog.skipped += 1;
-            db::set_action_result(&conn, a.id, "approved", Some(&Waiting(checkup(vault)).to_string()))?;
+            db::settle_action(&conn, a.id, "approved", None, &Waiting(checkup(vault)).to_string())?;
         }
         return Ok(());
     }
@@ -426,6 +427,10 @@ fn apply_inner(
                 // Comparing would fetch it, and it takes no room as it is.
                 if vault.kind == crate::roles::COMPUTER && in_cloud(&root.join(&a.target_rel)) {
                     return Err(fault("gone", "the file is only in the cloud now and takes no room on this computer").into());
+                }
+                // Nor for the sake of a copy that is to be written over itself.
+                if !alone && db::to_be_replaced(&conn, &a.source_location_id, &a.source_rel)? {
+                    return Err(fault("confirm", format!("another file is to replace the copy on {}; decide about that first", src.name)).into());
                 }
                 prog.step = "comparing".to_string();
                 let gone = target.ok_or_else(|| anyhow!("the file is no longer there"))?;

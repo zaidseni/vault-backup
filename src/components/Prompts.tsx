@@ -297,9 +297,11 @@ function WorkReady({ p, dismiss, store }: { p: Extract<Prompt, { kind: "work-rea
     await store.refreshPlan();
   };
   const review = () => {
+    // What was decided has its own page; only new proposals are under Changes.
+    const mine = r.ready > 0 || r.faults.length > 0;
     const id = r.review ?? r.targets[0];
-    if (id) store.setFocusVault(id);
-    store.go("pending");
+    if (id && !mine) store.setFocusVault(id);
+    store.go(mine ? "scheduled" : "pending");
     dismiss(p.id);
   };
   return (

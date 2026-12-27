@@ -504,6 +504,29 @@ export interface DriveRoom {
 
 export interface ReviewList { folders: ReviewFolder[]; rooms: DriveRoom[] }
 
+/** Decided changes that wait for the same thing. */
+export interface ScheduledGroup {
+  /** Drives, scans or a day in words; empty when it can start. */
+  waits_for: string;
+  /** From a routine that acts without asking. */
+  by_itself: boolean;
+  files: number;
+  bytes: number;
+  folders: ReviewFolder[];
+}
+export interface ScheduledView {
+  groups: ScheduledGroup[];
+  /** Decided once; a file changed, moved or went since, or it failed. */
+  trouble: ReviewFolder[];
+}
+export interface Cancelled {
+  changes: number;
+  /** Of those, suggestions of the app that are open again. */
+  proposed: number;
+  /** For the undo. */
+  token: number;
+}
+
 /** What a "keep on" choice did. */
 export interface KeptOn {
   files: number;
@@ -1249,6 +1272,8 @@ export interface DupPair {
   bytes: number;
   /** Of those, only likely the same: not read in full yet. */
   likely: number;
+  /** The same content under different names: goes only file by file. */
+  renamed: boolean;
   /** You chose this side for these two folders. */
   chosen: boolean;
   /** The drive these are copied to first; then neither side stays. */
@@ -1291,6 +1316,11 @@ export interface DupReport {
   likely_here: number;
   likely_here_bytes: number;
   truncated: boolean;
+  /** Extra copies with another name than the one that stays; not in the totals. */
+  renamed_files: number;
+  renamed_bytes: number;
+  /** Files with other names that look alike and were not read in full: not listed. */
+  renamed_unread: number;
 }
 
 export type DiffStatus =
@@ -1495,6 +1525,11 @@ export const api = {
   endBlocker: (pid: number) => invoke<string>("end_blocker", { pid }),
   /** The changes on all drives as folders, and the room on the vaults. */
   reviewFolders: (status?: ActionStatus | "") => invoke<ReviewList>("review_folders", { status: status || null }),
+  scheduledView: () => invoke<ScheduledView>("scheduled_view"),
+  /** Take decided changes back; no file is touched. */
+  scheduledCancel: (ids: number[]) => invoke<Cancelled>("scheduled_cancel", { ids }),
+  scheduledUndo: (token: number) => invoke<number>("scheduled_undo", { token }),
+  scheduledStart: (ids: number[]) => invoke<Cleaning>("scheduled_start", { ids }),
   /** Which drive keeps these files; none = the recommended one. `folder` when a drive has them twice. */
   keepOn: (ids: number[], locationId: string | null, folder: string | null = null) => invoke<KeptOn>("keep_on", { ids, locationId, folder }),
   listActions: (status?: ActionStatus | "", locationId?: string | null, limit = 2000) =>

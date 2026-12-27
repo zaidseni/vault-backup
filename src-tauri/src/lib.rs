@@ -1,5 +1,6 @@
 mod apply;
 mod approvals;
+mod claude;
 mod commands;
 mod compare;
 mod db;
@@ -34,6 +35,7 @@ mod rules;
 mod scan;
 mod schedule;
 mod stream;
+mod suggest;
 mod sync;
 mod trash;
 mod tray;
@@ -74,6 +76,7 @@ pub struct AppState {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     worker::maybe_run_as_worker();
+    claude::maybe_run_as_helper();
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
@@ -90,6 +93,7 @@ pub fn run() {
             if let Ok(c) = db.conn() {
                 reformat::know(&c);
             }
+            claude::start(app.handle().clone(), db.clone());
             app.manage(AppState {
                 db,
                 ops: Mutex::new(HashMap::new()),
@@ -133,6 +137,10 @@ pub fn run() {
             commands::remove_location,
             commands::start_scan,
             commands::accept_gone,
+            commands::list_suggestions,
+            commands::suggested_files,
+            commands::answer_suggestion,
+            commands::claude_state,
             commands::cancel_op,
             commands::pause_op,
             commands::op_states,

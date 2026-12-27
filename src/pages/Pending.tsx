@@ -3,6 +3,7 @@ import { api, errorText, type ActionStatus, type FolderVault, type Recommendatio
 import { dayLabel, formatBytes, formatCount, timeAgo } from "../format";
 import { askDisconnect, locationById, type Store } from "../store";
 import Review from "../components/Review";
+import Suggestions from "../components/Suggestions";
 import { Empty, Help, KindBadge, OnlineDot, PageHead } from "../components/ui";
 import { allWork, scanWork, WorkBar } from "../components/Work";
 
@@ -87,11 +88,12 @@ export default function Pending({ store }: { store: Store }) {
   const writingTo = (id: string) => !!store.applies[id] && !store.applies[id].done;
   const ejecting = (id: string) => store.opStates.some((s) => s.key === `disconnect:${id}`);
 
+  const fromClaude = store.suggestions.filter((s) => s.status === "open").length;
   let step: StepId;
   if (copying) step = "copy";
   else if (scanning.length > 0) step = "scan";
   else if (online.length === 0) step = "connect";
-  else if (decideTargets.length > 0) step = "decide";
+  else if (decideTargets.length > 0 || fromClaude > 0) step = "decide";
   else if (applyReady.length > 0) step = "copy";
   else step = "eject";
   const stepIndex = STEPS.findIndex((s) => s.id === step);
@@ -103,6 +105,9 @@ export default function Pending({ store }: { store: Store }) {
   useEffect(() => {
     setOpen((o) => ({ ...o, [step]: true, ...(step === "connect" && planAhead ? { decide: true } : {}) }));
   }, [step, planAhead]);
+  useEffect(() => {
+    if (fromClaude > 0) setOpen((o) => ({ ...o, decide: true }));
+  }, [fromClaude]);
   const toggle = (id: StepId) => setOpen((o) => ({ ...o, [id]: !o[id] }));
 
   const [filter, setFilter] = useState<ActionStatus | "">("pending");
@@ -153,7 +158,7 @@ export default function Pending({ store }: { store: Store }) {
   const summary: Record<StepId, string> = {
     connect: targets.length === 0 ? "No vault registered yet" : online.length === 0 ? (nextToConnect.length ? `Connect ${list(nextToConnect.map((t) => t.name))}` : "No vault connected") : `${online.length} of ${targets.length} connected`,
     scan: scanning.length > 0 ? `Scanning ${list(scanning.map(([id]) => (id === "candidates" ? "likely duplicates" : locationById(store, id)?.name ?? id)))}` : online.length === 0 ? "Waits for a drive" : "Nothing scanning",
-    decide: toDecide > 0 ? `${plural(toDecide, "change")} ${decideTargets.length > 0 ? `${toDecide === 1 ? "waits" : "wait"} for you` : "to decide ahead"}` : "Nothing to decide",
+    decide: `${fromClaude > 0 ? `${plural(fromClaude, "suggestion")} from Claude${toDecide > 0 ? ", " : ""}` : ""}${toDecide > 0 ? `${plural(toDecide, "change")} ${decideTargets.length > 0 ? `${toDecide === 1 ? "waits" : "wait"} for you` : "to decide ahead"}` : fromClaude > 0 ? "" : "Nothing to decide"}`,
     copy: applying.length > 0 ? `Applying on ${list(applying.map((t) => t.name))}` : ruleRuns.length > 0 ? `${plural(ruleRuns.length, "manual job")} copying` : applyReady.length > 0 ? `${plural(applyReady.reduce((s, t) => s + (t.ready || t.approved), 0), "approved change")} ready` : held.length > 0 ? `${plural(held.reduce((s, t) => s + t.approved, 0), "approved change")} waiting for a drive` : "Nothing to copy",
     eject: online.filter((t) => t.kind !== "cloud").length > 0 ? `${plural(online.filter((t) => t.kind !== "cloud").length, "drive")} connected` : waitingOffline.length > 0 ? "Waits for the next drive" : "Done for today",
   };
@@ -253,6 +258,7 @@ export default function Pending({ store }: { store: Store }) {
 
           {section("decide", (
             <>
+              <Suggestions store={store} />
               {needAssign && (
                 <div className="card">
                   <div className="card-head"><b>Which vault each folder lives on</b><Help>Files from a folder go to its assigned vault. Unassigned folders are suggested by free space, and every proposal still waits for your approval.</Help></div>

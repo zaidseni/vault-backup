@@ -89,7 +89,7 @@ pub fn below(conn: &Connection, id: &str, rel: &str) -> Result<(i64, i64)> {
 }
 
 /// The files in a folder and below it.
-fn under(conn: &Connection, id: &str, rel: &str) -> Result<Vec<(String, Seen)>> {
+pub fn under(conn: &Connection, id: &str, rel: &str) -> Result<Vec<(String, Seen)>> {
     let mut st = conn.prepare_cached(
         "SELECT rel_path, size, mtime, hash FROM files WHERE location_id = ?1
          AND (?2 = '' OR (substr(rel_path, 1, length(?2) + 1) = ?2 || '/' COLLATE NOCASE)) ORDER BY rel_path",
@@ -98,7 +98,7 @@ fn under(conn: &Connection, id: &str, rel: &str) -> Result<Vec<(String, Seen)>> 
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-fn file(conn: &Connection, id: &str, rel: &str) -> Result<Option<(String, Seen)>> {
+pub fn file(conn: &Connection, id: &str, rel: &str) -> Result<Option<(String, Seen)>> {
     use rusqlite::OptionalExtension;
     Ok(conn
         .prepare_cached("SELECT rel_path, size, mtime, hash FROM files WHERE location_id = ?1 AND rel_path = ?2")?

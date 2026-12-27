@@ -253,6 +253,7 @@ impl Db {
         let conn = db.conn()?;
         conn.execute_batch(SCHEMA)?;
         conn.execute_batch(crate::reformat::SCHEMA)?;
+        conn.execute_batch(crate::suggest::SCHEMA)?;
         migrate(&conn)?;
         Ok(db)
     }
@@ -299,6 +300,7 @@ impl Db {
         let conn = self.conn()?;
         conn.execute_batch(SCHEMA)?;
         conn.execute_batch(crate::reformat::SCHEMA)?;
+        conn.execute_batch(crate::suggest::SCHEMA)?;
         migrate(&conn)?;
         eprintln!("catalog was moved aside (.corrupt-{stamp}) and recreated");
         Ok(stamp)
@@ -662,6 +664,7 @@ pub fn reset_records(c: &Connection, id: &str) -> Result<()> {
     c.execute("DELETE FROM files WHERE location_id=?1", params![id])?;
     c.execute("DELETE FROM twins WHERE location_id=?1", params![id])?;
     c.execute("DELETE FROM gone_reports WHERE location_id=?1", params![id])?;
+    crate::suggest::forget_drive(c, id)?;
     c.execute("DELETE FROM scans WHERE location_id=?1", params![id])?;
     c.execute("DELETE FROM smart_readings WHERE location_id=?1", params![id])?;
     c.execute("DELETE FROM mismatches WHERE location_id=?1", params![id])?;
@@ -677,6 +680,7 @@ pub fn delete_location(c: &Connection, id: &str) -> Result<()> {
     c.execute("DELETE FROM files WHERE location_id=?1", params![id])?;
     c.execute("DELETE FROM twins WHERE location_id=?1", params![id])?;
     c.execute("DELETE FROM gone_reports WHERE location_id=?1", params![id])?;
+    crate::suggest::forget_drive(c, id)?;
     c.execute("DELETE FROM scans WHERE location_id=?1", params![id])?;
     c.execute("DELETE FROM smart_readings WHERE location_id=?1", params![id])?;
     c.execute("DELETE FROM mismatches WHERE location_id=?1", params![id])?;

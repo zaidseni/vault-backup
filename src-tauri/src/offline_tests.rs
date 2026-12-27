@@ -13,16 +13,16 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
-const T: i64 = 1_700_000_000;
+pub const T: i64 = 1_700_000_000;
 
-struct Bench {
-    dir: PathBuf,
-    db: Db,
+pub struct Bench {
+    pub dir: PathBuf,
+    pub db: Db,
     ids: Vec<String>,
 }
 
 impl Bench {
-    fn new(tag: &str, drives: &[(&str, &str)]) -> Bench {
+    pub fn new(tag: &str, drives: &[(&str, &str)]) -> Bench {
         let dir = std::env::temp_dir().join(format!("vault-backup-offline-{tag}-{}", uuid::Uuid::new_v4()));
         let db = Db::open(&dir.join("data")).unwrap();
         let c = db.conn().unwrap();
@@ -33,75 +33,75 @@ impl Bench {
         }
         Bench { dir, db, ids: drives.iter().map(|d| d.0.to_string()).collect() }
     }
-    fn c(&self) -> rusqlite::Connection {
+    pub fn c(&self) -> rusqlite::Connection {
         self.db.conn().unwrap()
     }
-    fn at(&self, id: &str, rel: &str) -> PathBuf {
+    pub fn at(&self, id: &str, rel: &str) -> PathBuf {
         self.dir.join(id).join(rel)
     }
-    fn put(&self, id: &str, rel: &str, bytes: &[u8], mtime: i64) {
+    pub fn put(&self, id: &str, rel: &str, bytes: &[u8], mtime: i64) {
         let p = self.at(id, rel);
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(&p, bytes).unwrap();
         fs::File::options().write(true).open(&p).unwrap().set_modified(UNIX_EPOCH + Duration::from_secs(mtime as u64)).unwrap();
     }
     /// The drives as they are right now.
-    fn locs(&self) -> Vec<Location> {
+    pub fn locs(&self) -> Vec<Location> {
         crate::rules::resolved_locations(&self.c()).unwrap()
     }
-    fn loc(&self, id: &str) -> Location {
+    pub fn loc(&self, id: &str) -> Location {
         self.locs().into_iter().find(|l| l.id == id).unwrap()
     }
     /// Pull a drive. `edit` gets the folder it hides in, to change things.
-    fn away(&self, id: &str) {
+    pub fn away(&self, id: &str) {
         fresh::unmark(&self.loc(id));
         fs::rename(self.dir.join(id), self.dir.join(format!("{id}-away"))).unwrap();
     }
     /// Plug it in again, not scanned yet.
-    fn back(&self, id: &str) {
+    pub fn back(&self, id: &str) {
         fs::rename(self.dir.join(format!("{id}-away")), self.dir.join(id)).unwrap();
         fresh::unmark(&self.loc(id));
     }
-    fn scan(&self, id: &str) {
+    pub fn scan(&self, id: &str) {
         self.scan_as(id, ScanMode::Quick);
     }
-    fn scan_as(&self, id: &str, mode: ScanMode) {
+    pub fn scan_as(&self, id: &str, mode: ScanMode) {
         scan_location_mode(&self.db, &NoSink, "scan", &self.loc(id), mode, Arc::default());
         plan::rebuild(&self.db).unwrap();
     }
-    fn scan_all(&self, mode: ScanMode) {
+    pub fn scan_all(&self, mode: ScanMode) {
         self.ids.iter().for_each(|id| self.scan_as(id, mode));
     }
-    fn plan(&self, sources: &[&str], dest: &str, is_move: bool) -> PlannedReport {
+    pub fn plan(&self, sources: &[&str], dest: &str, is_move: bool) -> PlannedReport {
         let s: Vec<String> = sources.iter().map(|s| s.to_string()).collect();
         let r = planned::plan(&self.c(), &self.locs(), &s, dest, is_move).unwrap();
         plan::rebuild(&self.db).unwrap();
         r
     }
-    fn go(&self, target: &str) {
+    pub fn go(&self, target: &str) {
         apply(&self.db, &NoSink, &self.loc(target), Arc::default(), Arc::default(), &EngineOptions::default());
         plan::rebuild(&self.db).unwrap();
     }
-    fn actions(&self) -> Vec<Action> {
+    pub fn actions(&self) -> Vec<Action> {
         db::list_actions(&self.c(), None, None, 1000).unwrap()
     }
-    fn one(&self, target_rel: &str) -> Action {
+    pub fn one(&self, target_rel: &str) -> Action {
         let all = self.actions();
         all.iter().find(|a| a.target_rel == target_rel).unwrap_or_else(|| panic!("{target_rel} not in {all:#?}")).clone()
     }
-    fn state(&self, target_rel: &str) -> (String, String) {
+    pub fn state(&self, target_rel: &str) -> (String, String) {
         let a = self.one(target_rel);
         (a.status, a.fault.unwrap_or_default())
     }
-    fn approve(&self, a: &Action) {
+    pub fn approve(&self, a: &Action) {
         db::set_actions_status(&self.c(), &[a.id], "approved").unwrap();
     }
-    fn trashed(&self, id: &str) -> Vec<String> {
+    pub fn trashed(&self, id: &str) -> Vec<String> {
         let mut v: Vec<String> = walkdir::WalkDir::new(self.at(id, TRASH_DIR)).into_iter().filter_map(Result::ok).filter(|e| e.file_type().is_file()).map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| !n.starts_with('.')).collect();
         v.sort();
         v
     }
-    fn report(&self, came: &[&str]) -> ReadyReport {
+    pub fn report(&self, came: &[&str]) -> ReadyReport {
         ready::report(&self.c(), &self.locs(), &came.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap()
     }
 }

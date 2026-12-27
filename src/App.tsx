@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { applyAppearance, applySavedAppearance } from "./theme";
-import { api, errorText, type DriveEvent, type DriveHealth, type EjectProgress, type FinishAction, type FinishState, type Job, type JobProgress, type Location, type OpState, type PlanSummary, type Reformat, type ScanProgress } from "./api";
+import { api, errorText, type DriveEvent, type DriveHealth, type EjectProgress, type FinishAction, type FinishState, type Job, type JobProgress, type Location, type OpState, type PlanSummary, type Reformat, type ScanProgress, type Suggestion } from "./api";
 import { askDisconnect, type Page, type Store, type Toast } from "./store";
 import Prompts, { type Prompt, type PromptInput } from "./components/Prompts";
 import { FinishButton, FinishCountdown } from "./components/Finish";
@@ -43,6 +43,7 @@ export default function App() {
   const [runs, setRuns] = useState<Record<string, JobProgress>>({});
   const [applies, setApplies] = useState<Record<string, JobProgress>>({});
   const [reformats, setReformats] = useState<Reformat[]>([]);
+  const [suggestions, setSuggestions] = useState<Suggestion[]>([]);
   const [fileOps, setFileOps] = useState<Record<string, JobProgress>>({});
   const [fileErrors, setFileErrors] = useState<Record<string, string[]>>({});
   const errorsRef = useRef(fileErrors);
@@ -205,6 +206,10 @@ export default function App() {
     await api.listReformats().then(setReformats).catch(() => {});
   }, []);
 
+  const refreshSuggestions = useCallback(async () => {
+    await api.listSuggestions().then(setSuggestions).catch(() => {});
+  }, []);
+
   const refresh = useCallback(async () => {
     asking.current.all++;
     try {
@@ -213,13 +218,14 @@ export default function App() {
       setJobs(jbs);
       setPlan(pl);
       void refreshReformats();
+      void refreshSuggestions();
     } catch (e) {
       toast(errorText(e), "error");
     } finally {
       asking.current.all--;
       setLoading(false);
     }
-  }, [toast, refreshReformats]);
+  }, [toast, refreshReformats, refreshSuggestions]);
 
   useEffect(() => {
     void refresh();
@@ -399,6 +405,7 @@ export default function App() {
       }
     }).then(keep);
     void api.onReformatsChanged(() => { void refreshReformats(); }).then(keep);
+    void api.onSuggestionsChanged(() => { void refreshSuggestions(); }).then(keep);
     void api.onFilesErrors((e) => {
       if (e.op_id.startsWith("format:")) {
         toast(e.errors[e.errors.length - 1], "error");
@@ -424,9 +431,9 @@ export default function App() {
       if ((PAGES as string[]).includes(p)) setPage(p as Page);
     }).then(keep);
     return () => { disposed = true; unlisteners.forEach((u) => u()); };
-  }, [refresh, refreshReformats, toast, pushPrompt, clearEject, showFinishReport, dismissFileOp]);
+  }, [refresh, refreshReformats, refreshSuggestions, toast, pushPrompt, clearEject, showFinishReport, dismissFileOp]);
 
-  const store: Store = { locations, ejects, clearEject, jobs, scans, runs, applies, fileOps, fileErrors, dismissFileOp, reformats, refreshReformats, opStates, setPaused, finish, setFinish, finishNow, plan, focusVault, setFocusVault, focusDrive, setFocusDrive, focusPath, setFocusPath, focusRoutine, setFocusRoutine, health, checkHealth, loading, refresh, refreshPlan, toast, prompt: pushPrompt, go: setPage };
+  const store: Store = { locations, ejects, clearEject, jobs, scans, runs, applies, fileOps, fileErrors, dismissFileOp, reformats, refreshReformats, suggestions, refreshSuggestions, opStates, setPaused, finish, setFinish, finishNow, plan, focusVault, setFocusVault, focusDrive, setFocusDrive, focusPath, setFocusPath, focusRoutine, setFocusRoutine, health, checkHealth, loading, refresh, refreshPlan, toast, prompt: pushPrompt, go: setPage };
   const busy =
     Object.values(scans).filter((s) => !s.done).length +
     Object.values(runs).filter((r) => !r.done).length +

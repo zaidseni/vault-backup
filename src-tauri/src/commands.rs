@@ -237,6 +237,7 @@ pub fn set_settings(app: AppHandle, state: State<AppState>, settings: Settings) 
     let conn = state.db.conn().map_err(err)?;
     schedule::save_settings(&conn, &settings).map_err(err)?;
     crate::tray::sync_autostart(&app, settings.start_with_windows);
+    crate::claude::sync(settings.claude);
     // Apply the keep-awake choice to whatever is running right now.
     let running = state.ops.lock().map(|o| !o.is_empty()).unwrap_or(false);
     crate::power::sync(&app, running);
@@ -704,6 +705,7 @@ pub fn reset_catalog(app: AppHandle, state: State<AppState>) -> CmdResult<String
         return Err(format!("Finish the format of {} first", j.name));
     }
     let stamp = state.db.quarantine().map_err(err)?;
+    crate::claude::sync(false); // the settings are in it too
     drop(state);
     ops::rebuild_plan(&app);
     Ok(stamp)
@@ -729,6 +731,7 @@ pub fn reset_settings(app: AppHandle, state: State<AppState>) -> CmdResult<Setti
     let conn = state.db.conn().map_err(err)?;
     let s = schedule::reset_settings(&conn).map_err(err)?;
     crate::tray::sync_autostart(&app, s.start_with_windows);
+    crate::claude::sync(s.claude);
     Ok(s)
 }
 
@@ -1665,6 +1668,56 @@ pub(crate) fn protection_inner(conn: &rusqlite::Connection) -> anyhow::Result<Ve
     let order = |f: &str| layout::STANDARD_FOLDERS.iter().position(|s| *s == f).unwrap_or(99);
     out.sort_by_key(|p| order(&p.folder));
     Ok(out)
+}
+
+// ------------------------------------------------------------ suggestions
+
+/// What Claude suggests and is not decided, then the last answers.
+#[tauri::command(async)]
+pub fn list_suggestions(state: State<AppState>) -> CmdResult<Vec<Suggestion>> {
+    let conn = state.db.conn().map_err(err)?;
+    let locs = db::list_locations(&conn).map_err(err)?;
+    crate::suggest::list(&conn, &locs, 10).map_err(err)
+}
+
+#[tauri::command(async)]
+pub fn suggested_files(state: State<AppState>, id: i64, limit: Option<usize>) -> CmdResult<Vec<SuggestedFile>> {
+    let conn = state.db.conn().map_err(err)?;
+    let locs = db::list_locations(&conn).map_err(err)?;
+    crate::suggest::files(&conn, &locs, id, limit.unwrap_or(500).clamp(1, 5000)).map_err(err)
+}
+
+/// The owner's answer: "agree" makes approved changes of the files that still
+/// hold, "no" puts it aside, "again" brings it back. Only the window has this;
+/// Claude's requests are in `claude::answer`.
+#[tauri::command]
+pub async fn answer_suggestion(app: AppHandle, state: State<'_, AppState>, id: i64, answer: String) -> CmdResult<SuggestionTaken> {
+    let _busy = crate::finish::Busy::hold();
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = db.conn().map_err(err)?;
+        let mut out = SuggestionTaken::default();
+        match answer.as_str() {
+            "agree" => {
+                let locs = resolved_locations(&conn).map_err(err)?;
+                let t = crate::suggest::agree(&conn, &locs, id).map_err(err)?;
+                drop(conn);
+                ops::rebuild_plan(&app);
+                out = SuggestionTaken { files: t.files, bytes: t.bytes, left_out: t.left(), why: crate::suggest::told(&t) };
+            }
+            "no" => crate::suggest::decline(&conn, id).map_err(err)?,
+            "again" => crate::suggest::reopen(&conn, id).map_err(err)?,
+            _ => return Err("The answer must be agree, no or again".to_string()),
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(err)?
+}
+
+#[tauri::command(async)]
+pub fn claude_state() -> ClaudeState {
+    crate::claude::state()
 }
 
 // ----------------------------------------------------------------- routines

@@ -138,6 +138,10 @@ export default function Dashboard({ store }: { store: Store }) {
       notes.push({ key: `n-${l.id}`, text: `${l.name} has never been scanned.`, go: () => { store.setFocusDrive(l.id); store.go("locations"); } });
     }
   }
+  const fromClaude = store.suggestions.filter((s) => s.status === "open").length;
+  if (fromClaude > 0) {
+    notes.push({ key: "claude", text: `Claude suggests ${fromClaude === 1 ? "something" : `${formatCount(fromClaude)} things`}.`, go: () => store.go("pending") });
+  }
   if (suggested.length > 0) {
     notes.push({ key: "routines", text: `${formatCount(suggested.length)} folder${suggested.length === 1 ? "" : "s"} wait${suggested.length === 1 ? "s" : ""} for a routine: ${suggested.slice(0, 3).map((r) => `${r.scope.folder} on ${r.scope_name}`).join(", ")}${suggested.length > 3 ? ", …" : ""}`, go: () => store.go("routines") });
   }

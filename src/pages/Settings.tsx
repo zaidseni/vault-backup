@@ -4,6 +4,7 @@ import { api, errorText, CONFLICT_POLICIES, type CatalogInfo, type ConflictPolic
 import { formatBytes, formatCount } from "../format";
 import type { Store } from "../store";
 import { applyAppearance, SCALES, THEMES } from "../theme";
+import ClaudePanel from "../components/ClaudePanel";
 import { Help, Progress } from "../components/ui";
 import { checkForUpdate, currentVersion, installUpdate, useUpdateState } from "../updates";
 
@@ -117,6 +118,10 @@ export default function Settings({ store }: { store: Store }) {
       const stamp = await api.resetCatalog();
       setNote(`The old catalog was kept next to the new one as vault-backup.sqlite.corrupt-${stamp}.`);
       store.toast("Catalog reset. Connect your drives to rebuild it.", "success");
+      // The settings were in it: a later save must not bring the old ones back.
+      const s = await api.getSettings();
+      setSettings(s);
+      applyAppearance(s.theme, s.ui_scale);
       await loadInfo();
     } catch (e) {
       store.toast(errorText(e), "error");
@@ -221,6 +226,7 @@ export default function Settings({ store }: { store: Store }) {
           <span>Closing the window keeps the app in the tray</span>
         </label>
       </div>
+      <ClaudePanel store={store} settings={settings} busy={busy} save={save} />
       <div className="panel">
         <div className="row"><h3 style={{ margin: 0 }}>Updates</h3><Help>New versions come from the project's releases on GitHub, signed with the app's own key; a download that does not match the key is refused. The app looks once a day and when you ask. Nothing is installed until you choose to.</Help></div>
         <div className="maint-row">

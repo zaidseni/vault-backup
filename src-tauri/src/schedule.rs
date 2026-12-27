@@ -47,6 +47,8 @@ pub fn settings(conn: &Connection) -> Result<Settings> {
         Some(v) => v.split(',').filter_map(|s| s.trim().parse().ok()).filter(|n| (1..=5).contains(n)).collect(),
         None => DEFAULT_WEEKS.to_vec(),
     };
+    // A list that cannot be read hides nothing: then the connection is off.
+    let hidden = crate::claude::hidden(&map);
     Ok(Settings {
         start_with_windows: flag("start_with_windows", false),
         close_to_tray: flag("close_to_tray", true),
@@ -63,6 +65,8 @@ pub fn settings(conn: &Connection) -> Result<Settings> {
         theme: map.get("theme").cloned().filter(|t| matches!(t.as_str(), "system" | "dark" | "light")).unwrap_or_else(|| "system".to_string()),
         ui_scale: num(&map, "ui_scale", 100).clamp(90, 130) as u32,
         verify_months: num(&map, "verify_months", 6).clamp(0, 36) as u32,
+        claude: flag("claude", false) && hidden.is_ok(),
+        claude_hidden: hidden.unwrap_or_default(),
     })
 }
 
@@ -101,16 +105,21 @@ pub fn save_settings(conn: &Connection, s: &Settings) -> Result<()> {
     db::set_setting(conn, "theme", if matches!(s.theme.as_str(), "dark" | "light") { &s.theme } else { "system" })?;
     db::set_setting(conn, "ui_scale", &s.ui_scale.clamp(90, 130).to_string())?;
     db::set_setting(conn, "verify_months", &s.verify_months.clamp(0, 36).to_string())?;
+    db::set_setting(conn, crate::claude::HIDDEN, &serde_json::to_string(&s.claude_hidden)?)?;
+    db::set_setting(conn, "claude", if s.claude { "1" } else { "0" })?;
     Ok(())
 }
 
 /// Back to the defaults. The reminder's last date is kept so the backup-day
-/// prompt does not fire again at once.
+/// prompt does not fire again at once, and the folders Claude does not see
+/// stay hidden should the connection be switched on again.
 pub fn reset_settings(conn: &Connection) -> Result<Settings> {
-    let keep = db::all_settings(conn)?.get("last_recommended").cloned();
+    let old = db::all_settings(conn)?;
     db::clear_settings(conn)?;
-    if let Some(v) = keep {
-        db::set_setting(conn, "last_recommended", &v)?;
+    for key in ["last_recommended", crate::claude::HIDDEN] {
+        if let Some(v) = old.get(key) {
+            db::set_setting(conn, key, v)?;
+        }
     }
     settings(conn)
 }

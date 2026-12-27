@@ -138,6 +138,8 @@ src-tauri/src/
   finish.rs         When everything is done: sleep, hibernate or shut down
   fresh.rs          Which drives were scanned since they were connected
   gone.rs           Most of a record is missing: what is gone, and the owner saying so
+  claude.rs         Claude asks and suggests through a private pipe; it cannot approve
+  suggest.rs        What Claude suggests, checked when made and when agreed to
   twins.rs          Files whose names differ only in capitals: listed, never touched
   library.rs        Library browsing, space and duplicate folders
   engine.rs         Native copy engine with verify, pause and stop

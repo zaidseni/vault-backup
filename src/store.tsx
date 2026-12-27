@@ -1,4 +1,4 @@
-import { api, errorText, type DriveHealth, type EjectProgress, type FinishAction, type FinishState, type Job, type JobProgress, type Location, type OpState, type PlanSummary, type Reformat, type ScanProgress } from "./api";
+import { api, errorText, type DriveHealth, type EjectProgress, type FinishAction, type FinishState, type Job, type JobProgress, type Location, type OpState, type PlanSummary, type Reformat, type ScanProgress, type Suggestion } from "./api";
 import type { PromptInput } from "./components/Prompts";
 
 export type Page = "dashboard" | "locations" | "pending" | "routines" | "library" | "sessions" | "changes" | "settings" | "activity";
@@ -26,6 +26,9 @@ export interface Store {
   /** Formats of registered drives that are not over. */
   reformats: Reformat[];
   refreshReformats: () => Promise<void>;
+  /** What Claude suggests, then the last answers. */
+  suggestions: Suggestion[];
+  refreshSuggestions: () => Promise<void>;
   /** Running operations with their pause / waiting flags, refreshed every 2 s. */
   opStates: OpState[];
   /** Pause or resume an operation; the buttons read the state back from `opStates`. */

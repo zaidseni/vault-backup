@@ -497,6 +497,58 @@ export interface Settings {
   ui_scale: number;
   /** Months between full verifications of a vault; 0 = only by hand. */
   verify_months: number;
+  /** Claude may look at the record and suggest changes. */
+  claude: boolean;
+  claude_hidden: HiddenFolder[];
+}
+
+/** A folder Claude does not see; the whole drive when empty. */
+export interface HiddenFolder {
+  location_id: string;
+  folder: string;
+}
+
+/** Something Claude suggests; the numbers are the app's own. */
+export interface Suggestion {
+  id: number;
+  kind: "erase" | "copy" | "move";
+  title: string;
+  why: string;
+  status: "open" | "agreed" | "declined";
+  created_at: string;
+  decided_at: string | null;
+  files: number;
+  bytes: number;
+  likely: number;
+  left_out: number;
+  on: string[];
+  /** Drives of the copies that stay, or where the files go. */
+  other: string[];
+  /** Copy, move: the folder there that all of them go below. */
+  folder: string;
+}
+
+export interface SuggestedFile {
+  drive: string;
+  rel: string;
+  size: number;
+  other_drive: string;
+  other_rel: string;
+  likely: boolean;
+}
+
+export interface SuggestionTaken {
+  files: number;
+  bytes: number;
+  left_out: number;
+  why: string;
+}
+
+export interface ClaudeState {
+  program: string;
+  listening: boolean;
+  error: string | null;
+  last: string | null;
 }
 
 export interface CatalogInfo {
@@ -1367,6 +1419,11 @@ export const api = {
     listen<DeniedFiles>("denied-files", (e) => cb(e.payload)),
   onFilesProgress: (cb: (p: JobProgress) => void): Promise<UnlistenFn> =>
     listen<JobProgress>("files-progress", (e) => cb(e.payload)),
+  listSuggestions: () => invoke<Suggestion[]>("list_suggestions"),
+  suggestedFiles: (id: number, limit: number) => invoke<SuggestedFile[]>("suggested_files", { id, limit }),
+  answerSuggestion: (id: number, answer: "agree" | "no" | "again") => invoke<SuggestionTaken>("answer_suggestion", { id, answer }),
+  claudeState: () => invoke<ClaudeState>("claude_state"),
+  onSuggestionsChanged: (cb: () => void): Promise<UnlistenFn> => listen("suggestions-changed", () => cb()),
   onReformatsChanged: (cb: () => void): Promise<UnlistenFn> => listen("reformats-changed", () => cb()),
   onFilesErrors: (cb: (e: FilesErrors) => void): Promise<UnlistenFn> =>
     listen<FilesErrors>("files-errors", (e) => cb(e.payload)),

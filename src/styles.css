@@ -982,3 +982,14 @@ button.f-twist:hover { color: var(--text); }
 .gone-notice ul { margin: 0; padding-left: 18px; }
 .gone-notice .row { flex-wrap: wrap; }
 .gone-lists { max-height: 300px; overflow: auto; display: flex; flex-direction: column; gap: 6px; color: var(--text); }
+.suggest { gap: 6px; }
+.suggest .card-head { flex-wrap: nowrap; }
+.badge-claude { color: var(--accent); border-color: var(--accent); }
+.suggest-files { max-height: 300px; overflow: auto; }
+.suggest-files td { overflow-wrap: anywhere; vertical-align: top; }
+.suggest-files .right { white-space: nowrap; }
+.suggest-past { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; }
+.suggest-past .row { max-width: 100%; }
+.claude-hide { margin-top: 6px; }
+.claude-hide select { max-width: 40%; }
+.claude-hide input { flex: 1; min-width: 0; }

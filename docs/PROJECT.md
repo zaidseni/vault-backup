@@ -83,6 +83,7 @@ vault B:\Pictures\x.jpg          <- copied in a backup session, verified by chec
 8. **Minimal vault traffic.** New files go to staging first; a vault is written in sessions, in batches, as rarely as the user chooses. Direct device-to-vault copies are the exception, never the default.
 9. **The catalog is a cache.** If it is lost or damaged, drives are recognised again from their markers and rescanned. Nothing on any drive depends on the catalog. The one exception lasts as long as a format does: which file waits where is noted there (the files themselves lie in plain folders with a note beside them).
 10. **No format while a file is only there.** A registered drive is wiped only when every file on it has a checked copy on another drive, looked at again right before (below).
+11. **Claude suggests, the owner decides.** The connection for Claude (off until switched on) can read the record and store suggestions, nothing else. A suggestion becomes a change only when the owner agrees in the window, and is checked again then (`docs/DESIGN-v7-claude.md`).
 
 ## 6. Schedule and recommendations
 
@@ -203,6 +204,7 @@ Changing a choice withdraws open erases the other way round, so the two sides ne
 | `apply` | Executes approved changes with temp-file copy, checksum verification and trash moves. |
 | `engine`, `stream`, `lanes`, `meter` | The one copy engine for changes, manual jobs and the copier; copying a large file while hashing it; the queue per disk; speed and time left. |
 | `drives`, `reformat`, `worker` | Label, check, convert and format; bringing a drive's files to safety and back around a format; the administrator process, which asks every guard again. |
+| `claude`, `suggest` | The connection for Claude: a helper, a private pipe and a closed list of requests; what it suggests, checked when made and when agreed to. |
 | `schedule` (new) | Computes the next recommendation date, builds the recommendation, raises notifications. |
 | `sessions` (new) | Backup session log. |
 | `db` | SQLite catalog, schema migrations, integrity check and quarantine. |
@@ -236,6 +238,7 @@ Prompts (modal, one at a time): new drive role, scan now, what the connected dri
 - `actions` (pending changes): kind, target location, target path, source location, source path, reason, status, decided at, result, error, what is known of the two files, and the size, date and checksum of both when it was approved.
 - `keep_pairs`: two folders and the one that keeps its copies.
 - `keep_files`: the same file by file; `fetch` while the copy that stays has yet to be made.
+- `suggestions`, `suggestion_files`: what Claude suggests, with both files of each pair as they were; and the answer.
 - `reformats`, `reformat_files`: a format that is not over: the drive, its old and new serial number, where its files wait and how far it is; one row per file with size, date, checksum and place. The rows of files go when it is over.
 - `sessions` (new): vault, started, finished, copied, replaced, erased, bytes, failures.
 - `schedule` (new): rule (1st and 3rd Sunday), last recommendation, last dismissed.

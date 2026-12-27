@@ -555,7 +555,8 @@ pub struct DedupOptions {
     /// "same" | "likely"; empty for both.
     #[serde(default)]
     pub proof: String,
-    /// "new" (no erase asked for) | "asked" | "kept" (refused earlier).
+    /// "new" (no erase asked for) | "asked" | "kept" (refused earlier) |
+    /// "open" (the owner has not decided, also when an erase is proposed).
     #[serde(default)]
     pub state: String,
 }
@@ -1118,6 +1119,75 @@ pub struct Settings {
     /// against its checksum); 0 = only by hand.
     #[serde(default = "default_verify_months")]
     pub verify_months: u32,
+    /// Claude may look at the record and suggest changes (`claude.rs`).
+    #[serde(default)]
+    pub claude: bool,
+    /// Folders it does not see.
+    #[serde(default)]
+    pub claude_hidden: Vec<HiddenFolder>,
+}
+
+/// A folder of a drive, with everything below; the whole drive when empty.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct HiddenFolder {
+    pub location_id: String,
+    pub folder: String,
+}
+
+/// Something Claude suggests, and what the owner said to it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Suggestion {
+    pub id: i64,
+    /// "erase" (extra copies) | "copy" | "move"
+    pub kind: String,
+    pub title: String,
+    pub why: String,
+    /// "open" | "agreed" | "declined"
+    pub status: String,
+    pub created_at: String,
+    pub decided_at: Option<String>,
+    pub files: i64,
+    pub bytes: i64,
+    /// Not both read in full yet.
+    pub likely: i64,
+    /// Files that did not hold any more when the owner agreed.
+    pub left_out: i64,
+    /// The drives the files are on, and those of the copies that stay or of
+    /// the place they go to.
+    pub on: Vec<String>,
+    pub other: Vec<String>,
+    /// Copy, move: the folder there that all of them go below.
+    pub folder: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SuggestedFile {
+    pub drive: String,
+    pub rel: String,
+    pub size: i64,
+    pub other_drive: String,
+    pub other_rel: String,
+    pub likely: bool,
+}
+
+/// What *Agree* did.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SuggestionTaken {
+    pub files: i64,
+    pub bytes: i64,
+    pub left_out: i64,
+    pub why: String,
+}
+
+/// The connection for Claude, for Settings.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ClaudeState {
+    /// The program Claude starts.
+    pub program: String,
+    pub listening: bool,
+    pub error: Option<String>,
+    /// Claude's last request.
+    pub last: Option<String>,
 }
 
 fn default_verify_months() -> u32 {

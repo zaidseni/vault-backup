@@ -555,6 +555,35 @@ fn dedup_scan(conn: &Connection, opts: &DedupOptions, rule: &Keep, mut visit: im
     Ok(n_groups)
 }
 
+/// Every file on record that the filters show.
+pub fn each_file(conn: &Connection, opts: &DedupOptions, mut visit: impl FnMut(&Copy)) -> Result<()> {
+    let shows = Shows::new(opts);
+    let mut st = conn.prepare(&format!("SELECT {COPY} FROM files f WHERE f.size >= ?1"))?;
+    for c in st.query_map(params![opts.filter.min_bytes.unwrap_or(0)], row_copy)? {
+        let c = c?;
+        if shows.file(&c) && shows.place(&[&c], &[&c]) {
+            visit(&c);
+        }
+    }
+    Ok(())
+}
+
+/// Every duplicate (the copy that stays, the extra one) in these pairs, or in
+/// all when none is named, that the filters show and the owner has not
+/// decided about.
+pub fn each_duplicate(conn: &Connection, opts: &DedupOptions, pairs: &[String], mut visit: impl FnMut(&Copy, &Copy)) -> Result<()> {
+    let asked = asked_erases(conn, &opts.state)?;
+    let wanted: HashSet<&str> = pairs.iter().map(String::as_str).collect();
+    let rule = Keep::load(conn)?;
+    dedup_scan(conn, opts, &rule, |keep, other, _, is_rejected| {
+        let was_asked = rule.held(other).is_some() || asked.contains(&(other.location_id.clone(), other.rel.to_lowercase()));
+        if state_fits(&opts.state, was_asked, is_rejected) && (wanted.is_empty() || wanted.contains(pair_key(keep, other).as_str())) {
+            visit(keep, other);
+        }
+    })?;
+    Ok(())
+}
+
 fn pair_key(keep: &Copy, other: &Copy) -> String {
     format!("{}|{}|{}|{}", keep.location_id, parent(&keep.rel).to_lowercase(), other.location_id, parent(&other.rel).to_lowercase())
 }
@@ -608,16 +637,18 @@ impl<'a> Shows<'a> {
 }
 
 /// Erases that wait or are approved, by drive and path.
-fn asked_erases(conn: &Connection) -> Result<HashSet<(String, String)>> {
-    let mut st = conn.prepare("SELECT target_location_id, target_rel FROM actions WHERE kind = 'delete' AND status IN ('pending','scheduled','approved')")?;
+fn asked_erases(conn: &Connection, want: &str) -> Result<HashSet<(String, String)>> {
+    // For "open" an erase that is only proposed does not count.
+    let waiting = if want == "open" { "" } else { "'pending'," };
+    let mut st = conn.prepare(&format!("SELECT target_location_id, target_rel FROM actions WHERE kind = 'delete' AND status IN ({waiting}'scheduled','approved')"))?;
     let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, norm(&r.get::<_, String>(1)?).to_lowercase())))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// Whether the wanted state ("new", "asked", "kept"; any when empty) fits.
+/// Whether the wanted state ("new", "asked", "kept", "open"; any when empty) fits.
 fn state_fits(want: &str, asked: bool, rejected: bool) -> bool {
     match want {
-        "new" => !asked && !rejected,
+        "new" | "open" => !asked && !rejected,
         "asked" => asked && !rejected,
         "kept" => rejected,
         _ => true,
@@ -631,7 +662,7 @@ fn sample_of(keep: &Copy, other: &Copy, proof: Proof, asked: bool) -> DupSample 
 /// Duplicate pairs on the vaults, largest first.
 pub fn dedup_pairs(conn: &Connection, opts: &DedupOptions, locs: &[Location], limit: usize) -> Result<DupReport> {
     let name_of = |id: &str| locs.iter().find(|l| l.id == id).map(|l| l.name.clone()).unwrap_or_else(|| id.to_string());
-    let proposed = asked_erases(conn)?;
+    let proposed = asked_erases(conn, &opts.state)?;
     let mut types: HashMap<String, DupType> = HashMap::new();
     let mut all_types = opts.clone();
     let wanted = std::mem::take(&mut all_types.filter.extensions);
@@ -704,7 +735,7 @@ pub fn dedup_pairs(conn: &Connection, opts: &DedupOptions, locs: &[Location], li
 
 /// The files behind one pair, largest first.
 pub fn dedup_files(conn: &Connection, opts: &DedupOptions, key: &str, limit: usize) -> Result<Vec<DupSample>> {
-    let asked = asked_erases(conn)?;
+    let asked = asked_erases(conn, &opts.state)?;
     let mut out = Vec::new();
     let rule = Keep::load(conn)?;
     dedup_scan(conn, opts, &rule, |keep, other, proof, is_rejected| {
@@ -724,7 +755,7 @@ pub fn dedup_files(conn: &Connection, opts: &DedupOptions, key: &str, limit: usi
 /// show are asked for. Returns how many were not asked for before.
 pub fn dedup_erase(conn: &Connection, opts: &DedupOptions, locs: &[Location], picks: &[DupPick]) -> Result<usize> {
     let picked = by_key(picks);
-    let asked = asked_erases(conn)?;
+    let asked = asked_erases(conn, &opts.state)?;
     let mut new = 0;
     let name_of = |id: &str| locs.iter().find(|l| l.id == id).map(|l| l.name.clone()).unwrap_or_else(|| id.to_string());
     let mut out: Vec<NewAction> = Vec::new();
@@ -784,7 +815,7 @@ pub fn dedup_keep(conn: &Connection, opts: &DedupOptions, locs: &[Location], pic
     let mut at: HashMap<(String, String), usize> = HashMap::new();
     let mut folders: Vec<(Copy, Copy)> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    let asked = asked_erases(conn)?;
+    let asked = asked_erases(conn, &opts.state)?;
     let rule = Keep::load(conn)?;
     dedup_scan(conn, opts, &rule, |keep, other, _, is_rejected| {
         let was_asked = rule.held(other).is_some() || asked.contains(&(other.location_id.clone(), other.rel.to_lowercase()));

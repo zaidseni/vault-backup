@@ -6,6 +6,7 @@ import { askDisconnect, canEject, type Store } from "../store";
 import { DriveName, Empty, HealthLight, Help, KindBadge, LIGHT_LABEL, OnlineDot, PageHead, Progress, ROLE_LABEL, roleLabel, Safe, Sparkline, TWINS_WHY, whereNow } from "../components/ui";
 import { scanWork, WorkBar } from "../components/Work";
 import DriveTools from "../components/DriveTools";
+import GoneNotice from "../components/GoneNotice";
 import { FormatJob, isWholeDrive } from "../components/FormatDrive";
 import { sortBy, Th, useContextMenu, useSort, type MenuItem } from "../components/desk";
 import Files from "./Files";
@@ -500,6 +501,7 @@ function DrivePanel({ l, store }: { l: Location; store: Store }) {
   return (
     <div className="bands">
       <FormatJob store={store} l={l} />
+      {l.gone && !running && <GoneNotice store={store} l={l} gone={l.gone} />}
       {/* ---- 1. State: what is true now, and the two things to do about it */}
       <section className="band">
         <div className="band-body">

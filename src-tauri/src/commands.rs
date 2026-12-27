@@ -81,6 +81,7 @@ pub async fn list_locations(state: State<'_, AppState>) -> CmdResult<Vec<Locatio
             loc.byte_count = bytes;
             loc.last_scan = last;
             loc.twins = db::count_twins(&conn, &loc.id).map_err(err)?;
+            loc.gone = crate::gone::kept(&conn, &loc.id).map_err(err)?;
         }
         Ok(locs)
     })
@@ -595,6 +596,16 @@ pub fn start_scan(app: AppHandle, state: State<AppState>, location_id: String, d
     drop(conn);
     let mode = crate::scan::ScanMode::for_kind(&loc.kind, deep, verify.unwrap_or(false));
     ops::start_scan_mode(&app, loc, mode)
+}
+
+/// `stamp`: the missing files the owner was shown and calls their own doing.
+#[tauri::command(async)]
+pub fn accept_gone(app: AppHandle, state: State<AppState>, location_id: String, stamp: String) -> CmdResult<String> {
+    let conn = state.db.conn().map_err(err)?;
+    no_format(&conn, &location_id)?;
+    let loc = load_location(&conn, &location_id)?;
+    drop(conn);
+    ops::start_scan_agreed(&app, loc, stamp)
 }
 
 #[tauri::command(async)]

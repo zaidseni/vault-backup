@@ -691,7 +691,7 @@ pub fn scan_location_mode(
     mode: ScanMode,
     cancel: Arc<AtomicBool>,
 ) {
-    scan_tidying(db, app, op_id, loc, mode, None, cancel, Arc::default())
+    scan_tidying(db, app, op_id, loc, mode, None, None, cancel, Arc::default())
 }
 
 /// The disks of a full read: this one, and the one place there is for
@@ -704,6 +704,8 @@ fn to_read(loc: &Location) -> Vec<Lane> {
 
 /// `scan_location_mode` for a drive that connected at `connected`: the same
 /// walk also finds, and removes, the unfinished copies left from before.
+/// `agreed` is the stamp of the missing files the owner said are gone on
+/// purpose (`gone.rs`).
 #[allow(clippy::too_many_arguments)]
 pub fn scan_tidying(
     db: &Db,
@@ -712,6 +714,7 @@ pub fn scan_tidying(
     loc: &Location,
     mode: ScanMode,
     connected: Option<SystemTime>,
+    agreed: Option<&str>,
     cancel: Arc<AtomicBool>,
     pause: Arc<AtomicBool>,
 ) {
@@ -720,7 +723,7 @@ pub fn scan_tidying(
         location_id: loc.id.clone(),
         ..Default::default()
     };
-    let result = scan_inner(db, app, loc, mode, connected, &cancel, &pause, &mut prog);
+    let result = scan_inner(db, app, loc, mode, connected, agreed, &cancel, &pause, &mut prog);
     prog.done = true;
     prog.current.clear();
     if let Err(e) = result {
@@ -743,6 +746,7 @@ fn scan_inner(
     loc: &Location,
     mode: ScanMode,
     connected: Option<SystemTime>,
+    agreed: Option<&str>,
     cancel: &Arc<AtomicBool>,
     pause: &AtomicBool,
     prog: &mut ScanProgress,
@@ -859,12 +863,20 @@ fn scan_inner(
     drop(turn);
 
     // A drive that stops answering mid-scan looks like a drive that lost
-    // its files. Never throw the old record away on that basis.
+    // its files. Never throw the old record away on that basis, unless the
+    // owner agreed to exactly the files that are missing now.
     let suspicious = (prog.files == 0 && previous_count > 0) || (previous_count >= 100 && prog.files < previous_count / 2);
-    if suspicious {
+    let gone = if suspicious && skipped == 0 { crate::gone::look(&conn, loc, &ex, &index, &seen, cancel)? } else { None };
+    if suspicious && !gone.as_ref().is_some_and(|g| agreed == Some(g.stamp.as_str())) {
         write(&changed, false)?;
         crate::fresh::unmark(loc);
-        let msg = format!("{}: found {} files but the record had {}. The old record was kept; check the drive and scan again.", loc.name, prog.files, previous_count);
+        crate::gone::keep(&conn, &loc.id, gone.as_ref())?;
+        let next = match (&gone, agreed) {
+            (Some(_), Some(_)) => "Other files are missing than the ones you agreed to: look again under Drives.",
+            (Some(_), None) => "If you moved or erased them yourself, say so under Drives.",
+            (None, _) => "Check the drive and scan again.",
+        };
+        let msg = format!("{}: found {} files but the record had {}. The old record was kept. {next}", loc.name, prog.files, previous_count);
         db::finish_scan(&conn, scan_id, "incomplete", prog.files, prog.bytes, Some(&msg))?;
         anyhow::bail!(msg);
     }
@@ -890,6 +902,7 @@ fn scan_inner(
             }
         }
         db::touch_files(&conn, &loc.id, &seen_stamp)?;
+        crate::gone::keep(&conn, &loc.id, None)?;
         // Forgotten files are no longer mismatches either.
         conn.execute("DELETE FROM mismatches WHERE location_id=?1 AND rel_path NOT IN (SELECT rel_path FROM files WHERE location_id=?1)", rusqlite::params![loc.id])?;
         conn.execute_batch("COMMIT")?;
@@ -1299,7 +1312,7 @@ mod tests {
         for f in ["sub/old.jpg.vbtmp", "again.jpg.vbtmp", "kept.jpg"] {
             std::fs::write(at(f), b"x").unwrap();
         }
-        let go = |connected| scan_tidying(&db, &NoSink, "scan", &v, ScanMode::Quick, connected, Arc::default(), Arc::default());
+        let go = |connected| scan_tidying(&db, &NoSink, "scan", &v, ScanMode::Quick, connected, None, Arc::default(), Arc::default());
         go(None);
         assert!(at("sub/old.jpg.vbtmp").exists(), "an ordinary scan touches nothing");
         std::thread::sleep(Duration::from_millis(50));

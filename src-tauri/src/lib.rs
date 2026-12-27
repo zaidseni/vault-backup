@@ -9,6 +9,7 @@ mod engine;
 mod files;
 mod finish;
 mod fresh;
+mod gone;
 mod health;
 mod keep;
 mod keep_on;
@@ -131,6 +132,7 @@ pub fn run() {
             commands::purge_trash,
             commands::remove_location,
             commands::start_scan,
+            commands::accept_gone,
             commands::cancel_op,
             commands::pause_op,
             commands::op_states,

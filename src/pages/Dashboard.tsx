@@ -125,6 +125,9 @@ export default function Dashboard({ store }: { store: Store }) {
     if (!l.online && l.kind !== "device" && age > shelfLimit(l.disk_media)) {
       notes.push({ key: `s-${l.id}`, text: `${l.name} has not been connected for ${Math.round(age)} days. ${shelfLimit(l.disk_media) === 60 ? "An unpowered SSD keeps its data for months, not years: plug it in and let it verify." : "Plug it in now and then and let it verify, so its data is read and checked."}` });
     }
+    if (l.gone && !(store.scans[l.id] && !store.scans[l.id].done)) {
+      notes.push({ key: `g-${l.id}`, text: `${l.name}: ${formatCount(l.gone.files)} files on record are not on the drive any more. Was that you?`, go: () => { store.setFocusDrive(l.id); store.go("locations"); } });
+    }
     if (l.twins > 0) {
       notes.push({ key: `t-${l.id}`, text: `${l.name}: ${formatCount(l.twins)} file names differ only in capitals; those files are left alone.`, go: () => { store.setFocusDrive(l.id); store.go("locations"); } });
     }

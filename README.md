@@ -137,6 +137,7 @@ src-tauri/src/
   ready.rs          What can be done now, and the notice about it
   finish.rs         When everything is done: sleep, hibernate or shut down
   fresh.rs          Which drives were scanned since they were connected
+  gone.rs           Most of a record is missing: what is gone, and the owner saying so
   twins.rs          Files whose names differ only in capitals: listed, never touched
   library.rs        Library browsing, space and duplicate folders
   engine.rs         Native copy engine with verify, pause and stop

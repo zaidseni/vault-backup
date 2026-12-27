@@ -978,3 +978,7 @@ button.f-twist:hover { color: var(--text); }
   .pane-list th:nth-child(4), .pane-list td:nth-child(4) { display: none; }
   .work-graph { display: none; }
 }
+.gone-notice { display: flex; flex-direction: column; gap: 6px; margin-bottom: 10px; }
+.gone-notice ul { margin: 0; padding-left: 18px; }
+.gone-notice .row { flex-wrap: wrap; }
+.gone-lists { max-height: 300px; overflow: auto; display: flex; flex-direction: column; gap: 6px; color: var(--text); }

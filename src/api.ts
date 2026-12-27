@@ -184,6 +184,26 @@ export interface Location {
   last_scan: string | null;
   /** Files left out because their names differ only in capitals. */
   twins: number;
+  /** The last scan stopped because most of the record is gone. */
+  gone: GoneReport | null;
+}
+
+/** Files on record that a scan did not find any more. */
+export interface GoneReport {
+  /** Which files these are; agreeing covers exactly these. */
+  stamp: string;
+  at: string;
+  found: number;
+  files: number;
+  bytes: number;
+  /** In another folder of this drive (same name, size and date). */
+  moved: number;
+  /** On record on another drive (same checksum, or name and size). */
+  elsewhere: number;
+  nowhere: number;
+  nowhere_bytes: number;
+  folders: { folder: string; files: number; bytes: number; nowhere: number }[];
+  examples: { rel_path: string; size: number }[];
 }
 
 /** A file with a namesake in other capitals: not tracked, copied, replaced or erased. */
@@ -1193,6 +1213,8 @@ export const api = {
   /** `verify` reads every unchanged file back against its checksum (implies deep). */
   startScan: (locationId: string, deep: boolean, verify = false) =>
     invoke<string>("start_scan", { locationId, deep, verify }),
+  /** The missing files of this report are gone on purpose: scan again and forget them. */
+  acceptGone: (locationId: string, stamp: string) => invoke<string>("accept_gone", { locationId, stamp }),
   listChanges: (locationId?: string | null, sessionId?: number | null, limit = 500) =>
     invoke<Change[]>("list_changes", { locationId: locationId ?? null, sessionId: sessionId ?? null, limit }),
   undoChange: (changeId: number) => invoke<string>("undo_change", { changeId }),

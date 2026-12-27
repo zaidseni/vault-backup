@@ -229,7 +229,14 @@ pub fn start_scan(app: &AppHandle, loc: Location, deep: bool) -> Result<String, 
 }
 
 pub fn start_scan_mode(app: &AppHandle, loc: Location, mode: scan::ScanMode) -> Result<String, String> {
-    scan_then(app, loc, mode, None, |_| {})
+    scan_then(app, loc, mode, None, None, |_| {})
+}
+
+/// The owner says that what the last scan missed is gone on purpose: scan
+/// again and, if the same files are missing, forget them.
+pub fn start_scan_agreed(app: &AppHandle, loc: Location, stamp: String) -> Result<String, String> {
+    let mode = scan::ScanMode::for_kind(&loc.kind, false, false);
+    scan_then(app, loc, mode, None, Some(stamp), |_| {})
 }
 
 /// The folders for the role, and on a device everything else into
@@ -277,7 +284,7 @@ fn sort_strays(app: &AppHandle, loc: &Location, own: &str) {
 /// Scans in the background. `connected` is given for a drive that just came
 /// (see `scan::scan_tidying`); `after` runs on the same thread when the scan
 /// ends, unless it was stopped.
-fn scan_then(app: &AppHandle, loc: Location, mode: scan::ScanMode, connected: Option<std::time::SystemTime>, after: impl FnOnce(&Location) + Send + 'static) -> Result<String, String> {
+fn scan_then(app: &AppHandle, loc: Location, mode: scan::ScanMode, connected: Option<std::time::SystemTime>, agreed: Option<String>, after: impl FnOnce(&Location) + Send + 'static) -> Result<String, String> {
     if !loc.online {
         return Err(format!("'{}' is offline. Plug it in and try again.", loc.name));
     }
@@ -296,7 +303,7 @@ fn scan_then(app: &AppHandle, loc: Location, mode: scan::ScanMode, connected: Op
         // The plan is rebuilt (and a device's report sent) as soon as the
         // walk is written, through the sink; the rebuild here folds in the
         // checksums a deep scan added after that.
-        scan::scan_tidying(&db, &app2, &key2, &loc, mode, connected, cancel.clone(), pause);
+        scan::scan_tidying(&db, &app2, &key2, &loc, mode, connected, agreed.as_deref(), cancel.clone(), pause);
         if !cancel.load(Ordering::Relaxed) {
             after(&loc);
         } else {
@@ -595,7 +602,7 @@ pub fn on_attached(app: &AppHandle, loc: &Location, connected: Option<std::time:
         if connected.is_some() {
             crate::ready::came(&loc.id);
         }
-        if scan_then(app, loc.clone(), mode, connected, move |l| purge_old_trash(l, keep_days)).is_err() && !is_running(app, &format!("scan:{}", loc.id)) {
+        if scan_then(app, loc.clone(), mode, connected, None, move |l| purge_old_trash(l, keep_days)).is_err() && !is_running(app, &format!("scan:{}", loc.id)) {
             crate::ready::listed(app, &loc.id);
         }
         return report;

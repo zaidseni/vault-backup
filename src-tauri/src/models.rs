@@ -238,6 +238,46 @@ pub struct Location {
     /// Files left out because their names differ only in capitals.
     #[serde(default)]
     pub twins: i64,
+    /// The last scan stopped because most of the record is gone (`gone.rs`).
+    #[serde(default)]
+    pub gone: Option<GoneReport>,
+}
+
+/// Files on record that a scan did not find any more, for the owner to say
+/// whether that was their doing (`gone.rs`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct GoneReport {
+    /// Which files these are; what is agreed to is this and nothing else.
+    pub stamp: String,
+    pub at: String,
+    /// Files the scan did find.
+    pub found: i64,
+    pub files: i64,
+    pub bytes: i64,
+    /// Same name, size and date in another folder of this drive.
+    pub moved: i64,
+    /// Same checksum, or name and size, on record on another drive.
+    pub elsewhere: i64,
+    pub nowhere: i64,
+    pub nowhere_bytes: i64,
+    /// By top folder ("" for the drive itself).
+    pub folders: Vec<GoneFolder>,
+    /// The largest files with no other copy on record.
+    pub examples: Vec<GoneFile>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct GoneFolder {
+    pub folder: String,
+    pub files: i64,
+    pub bytes: i64,
+    pub nowhere: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct GoneFile {
+    pub rel_path: String,
+    pub size: i64,
 }
 
 /// A file with a namesake in other capitals (`twins.rs`).

@@ -89,6 +89,11 @@ CREATE TABLE IF NOT EXISTS twins (
     mtime INTEGER NOT NULL,
     PRIMARY KEY(location_id, rel_path)
 );
+-- What a scan found missing when it stopped because of it (gone.rs), as JSON.
+CREATE TABLE IF NOT EXISTS gone_reports (
+    location_id TEXT PRIMARY KEY,
+    report TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS files (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     location_id TEXT NOT NULL,
@@ -656,6 +661,7 @@ pub fn last_sessions(c: &Connection) -> Result<std::collections::HashMap<String,
 pub fn reset_records(c: &Connection, id: &str) -> Result<()> {
     c.execute("DELETE FROM files WHERE location_id=?1", params![id])?;
     c.execute("DELETE FROM twins WHERE location_id=?1", params![id])?;
+    c.execute("DELETE FROM gone_reports WHERE location_id=?1", params![id])?;
     c.execute("DELETE FROM scans WHERE location_id=?1", params![id])?;
     c.execute("DELETE FROM smart_readings WHERE location_id=?1", params![id])?;
     c.execute("DELETE FROM mismatches WHERE location_id=?1", params![id])?;
@@ -670,6 +676,7 @@ pub fn reset_records(c: &Connection, id: &str) -> Result<()> {
 pub fn delete_location(c: &Connection, id: &str) -> Result<()> {
     c.execute("DELETE FROM files WHERE location_id=?1", params![id])?;
     c.execute("DELETE FROM twins WHERE location_id=?1", params![id])?;
+    c.execute("DELETE FROM gone_reports WHERE location_id=?1", params![id])?;
     c.execute("DELETE FROM scans WHERE location_id=?1", params![id])?;
     c.execute("DELETE FROM smart_readings WHERE location_id=?1", params![id])?;
     c.execute("DELETE FROM mismatches WHERE location_id=?1", params![id])?;

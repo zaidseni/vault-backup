@@ -67,7 +67,7 @@ export default function ClaudePanel({ store, settings, busy, save }: { store: St
 
   return (
     <div className="panel">
-      <div className="row"><h3 style={{ margin: 0 }}>Claude</h3><Help>Claude can then look through the record of your drives, connected or not, and suggest groups to erase, copy or move. Its suggestions wait under <b>Back up</b>; only you can agree to them and start them. It works while this app runs, also in the tray.</Help></div>
+      <div className="row"><h3 style={{ margin: 0 }}>Claude</h3><Help>Claude can then look through the record of your drives, connected or not, and suggest groups to erase, copy or move. Its suggestions wait in <b>Files</b>, Suggested; only you can agree to them and start them. It works while this app runs, also in the tray.</Help></div>
       <label className="field check">
         <input type="checkbox" disabled={busy} checked={claude} onChange={(e) => void save({ ...settings, claude: e.target.checked })} />
         <span>Let Claude connect <span className="muted">(names, folders, sizes and dates of your files go to Claude; their content does not)</span></span>

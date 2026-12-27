@@ -203,7 +203,7 @@ mod tests {
         assert_eq!(g.nowhere_bytes, (150..200).map(|i| 10 + i).sum::<i64>());
         assert_eq!(g.folders.iter().map(|f| (f.folder.as_str(), f.files, f.nowhere)).collect::<Vec<_>>(), [("Second copies", 200, 50), ("Films", 100, 0)]);
         assert_eq!((g.examples.len(), g.examples[0].size), (SHOWN, 209), "the largest first");
-        assert!(r.last().1.contains("say so under Drives"));
+        assert!(r.last().1.contains("say so in the app: click the drive"));
 
         // Another plain scan changes nothing, and it is still the same list.
         r.scan(None);

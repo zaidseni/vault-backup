@@ -4,16 +4,16 @@ import { api, errorText, type DiskInfo, type DriveEventRow, type DriveHealth, ty
 import { formatBytes, formatCount, formatDate, timeAgo } from "../format";
 import { askDisconnect, canEject, type Store } from "../store";
 import { askEmpty } from "../components/trash";
-import { DriveName, Empty, HealthLight, Help, KindBadge, LIGHT_LABEL, OnlineDot, PageHead, Progress, ROLE_LABEL, roleLabel, Safe, Sparkline, TWINS_WHY, whereNow } from "../components/ui";
+import { HealthLight, Help, KindBadge, LIGHT_LABEL, OnlineDot, Progress, ROLE_LABEL, roleLabel, Safe, Sparkline, TWINS_WHY, whereNow } from "../components/ui";
 import { scanWork, WorkBar } from "../components/Work";
 import DriveTools from "../components/DriveTools";
 import GoneNotice from "../components/GoneNotice";
 import { FormatJob, isWholeDrive } from "../components/FormatDrive";
-import { sortBy, Th, useContextMenu, useSort, type MenuItem } from "../components/desk";
-import Files from "./Files";
+import { type MenuItem } from "../components/desk";
+import Copier from "../components/Copier";
 
 const KIND_HELP: Record<DriveRole, string> = {
-  vault: "Final storage: seven folders at its root, scanned on every connection, receives only approved changes.",
+  vault: "Final storage: the standard folders at its root, scanned on every connection, receives only approved changes.",
   staging: "Collects changes from devices so vaults are written rarely, in batches.",
   device: "Only its \"to Backup\" folder is backed up; the rest of the drive is never touched.",
   cloud: "Your OneDrive / SharePoint folder: the second copy of the vaults' Documents.",
@@ -29,7 +29,7 @@ function roleChangeWarning(l: Location, to: LocationKind): string {
   if (l.kind === "device") return `Its folder moves from ${l.root_path} to ${base}; the records are rebuilt on the next scan. The drive must be connected.`;
   if (l.kind === "vault" && to === "ignored") return `Retires this vault: its ${formatCount(l.file_count)} records are kept, so files only here are proposed for a vault still in service.`;
   switch (to) {
-    case "vault": return "Seven folders at its root, a full scan on every connection, only approved changes. Its record is kept.";
+    case "vault": return "The standard folders at its root, a full scan on every connection, only approved changes. Its record is kept.";
     case "staging": return "Collects changes from devices until a backup session moves them to a vault. Its record is kept.";
     case "cloud": return "Only Documents are kept in step with the vaults. Its record is kept.";
     default: return "No more scans, no more questions. Its record is kept.";
@@ -40,41 +40,47 @@ function mountOf(l: Location): string | null {
   return /^[A-Za-z]:/.test(l.root_path) ? `${l.root_path.slice(0, 2)}\\` : null;
 }
 
-export default function Locations({ store }: { store: Store }) {
-  const [adding, setAdding] = useState(false);
+/** What can be done with a drive, for the menu of its place in the sidebar. */
+export function driveItems(store: Store, l: Location, more: () => void): MenuItem[] {
+  const running = !!store.scans[l.id] && !store.scans[l.id].done;
+  const scan = (deep: boolean) => void api.startScan(l.id, deep, false).catch((e) => store.toast(errorText(e), "error"));
+  const remove = async () => {
+    const ok = await confirm(`Remove "${l.name}" from Vault Backup?\n\nNo files on the drive are touched; only the app's records of it go.`, { title: "Remove", kind: "warning" });
+    if (!ok) return;
+    try { await api.removeLocation(l.id); await store.refresh(); } catch (e) { store.toast(errorText(e), "error"); }
+  };
+  return [
+    { label: "Eject", primary: true, disabled: !canEject(l), title: "Stop the app's work on it and make it safe to unplug", onClick: () => void askDisconnect(store, l) },
+    { label: "Update record, then eject", disabled: !canEject(l), title: "Notes what changed on it since the last scan first", onClick: () => void askDisconnect(store, l, true) },
+    "-",
+    { label: "Scan now", key: "F5", disabled: !l.online || running, title: "Names, sizes and dates, then a quick look for duplicates; only the changes after the first time", onClick: () => scan(false) },
+    { label: "Deep scan", disabled: !l.online || running, title: "Reads every file that has no checksum yet, so a later verify can tell if it went bad. Can take hours; stop and go on any time", onClick: () => scan(true) },
+    "-",
+    { label: "Details and tools…", onClick: more },
+    { label: "Rename…", key: "F2", onClick: () => { more(); window.setTimeout(() => window.dispatchEvent(new CustomEvent("vb:rename")), 60); } },
+    { label: "Remove", danger: true, title: "Forget this drive; no file on it is touched", onClick: () => void remove() },
+  ];
+}
+
+/** Register a drive or folder, and the drives that were left alone. */
+export default function AddDrive({ store }: { store: Store }) {
   const [disks, setDisks] = useState<DiskInfo[]>([]);
   const [name, setName] = useState("");
   const [kind, setKind] = useState<DriveRole>("vault");
   const [path, setPath] = useState("");
   const [saving, setSaving] = useState(false);
-  const [openId, setOpenIdRaw] = useState<string | null>(null);
-  const setOpenId = (v: string | null | ((p: string | null) => string | null)) => setOpenIdRaw(v);
   const [showOther, setShowOther] = useState(false);
   const [showIgnored, setShowIgnored] = useState(false);
-  const sorter = useSort("drives", { col: "drive", dir: 1 });
-  const ctx = useContextMenu();
 
   const reloadDisks = () => api.listDisks().then(setDisks).catch(() => setDisks([]));
   useEffect(() => { void reloadDisks(); }, [store.locations]);
 
-  // Home hands over a drive to open.
-  useEffect(() => {
-    if (store.focusDrive) {
-      setOpenId(store.focusDrive);
-      store.setFocusDrive(null);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [store.focusDrive]);
-
   const registered = new Set(store.locations.map((l) => l.root_path.toLowerCase().replace(/[\\/]+$/, "")));
   const registeredMounts = new Set(store.locations.map((l) => mountOf(l)?.toLowerCase()).filter(Boolean));
 
-  const startAdd = (preset?: DiskInfo) => {
-    setAdding(true);
-    if (preset) {
-      setPath(preset.mount_point);
-      setName(suggestName(preset.mount_point, disks));
-    }
+  const startAdd = (preset: DiskInfo) => {
+    setPath(preset.mount_point);
+    setName(suggestName(preset.mount_point, disks));
   };
 
   const browse = async () => {
@@ -88,12 +94,12 @@ export default function Locations({ store }: { store: Store }) {
   const save = async () => {
     setSaving(true);
     try {
-      await api.addLocation(name, kind, path);
+      const added = await api.addLocation(name, kind, path);
       store.toast(`Added ${name}`, "success");
-      setAdding(false);
       setName("");
       setPath("");
       await store.refresh();
+      if (added.kind !== "ignored") store.show({ filter: "all", place: added.id, path: null });
     } catch (e) {
       store.toast(errorText(e), "error");
     } finally {
@@ -111,42 +117,7 @@ export default function Locations({ store }: { store: Store }) {
     }
   };
 
-  const active = store.locations.filter((l) => l.kind !== "ignored");
   const ignored = store.locations.filter((l) => l.kind === "ignored");
-  const selected = active.find((l) => l.id === openId) ?? active[0];
-  const sortedActive = sortBy(active, sorter.sort, { drive: (l) => l.name, used: (l) => (l.total_bytes ? (l.total_bytes - (l.free_bytes ?? 0)) / l.total_bytes : null), scan: (l) => l.last_scan ?? "" });
-
-  // Row commands, the same as the panel's buttons (right-click, F5, F2).
-  const scanRow = (l: Location, deep: boolean) => api.startScan(l.id, deep, false).catch((e) => store.toast(errorText(e), "error"));
-  const renameRow = (l: Location) => { setOpenId(l.id); window.setTimeout(() => window.dispatchEvent(new CustomEvent("vb:rename")), 60); };
-  const removeRow = async (l: Location) => {
-    const ok = await confirm(`Remove "${l.name}" from Vault Backup?\n\nNo files on the drive are touched; only the app's records of it go.`, { title: "Remove", kind: "warning" });
-    if (!ok) return;
-    try { await api.removeLocation(l.id); await store.refresh(); } catch (e) { store.toast(errorText(e), "error"); }
-  };
-  const rowItems = (l: Location): MenuItem[] => {
-    const running = !!store.scans[l.id] && !store.scans[l.id].done;
-    return [
-      { label: "Scan now", key: "F5", primary: true, disabled: !l.online || running, title: "Names, sizes and dates, then a quick look for duplicates; only the changes after the first time", onClick: () => scanRow(l, false) },
-      { label: "Deep scan", disabled: !l.online || running, title: "Reads every file that has no checksum yet, so a later verify can tell if it went bad. Can take hours; stop and go on any time", onClick: () => scanRow(l, true) },
-      { label: "Eject", disabled: !canEject(l), title: "Stop the app's work on it and make it safe to unplug", onClick: () => void askDisconnect(store, l) },
-      { label: "Update record, then eject", disabled: !canEject(l), title: "Notes what changed on it since the last scan first", onClick: () => void askDisconnect(store, l, true) },
-      "-",
-      { label: "Rename…", key: "F2", onClick: () => renameRow(l) },
-      { label: "Remove", danger: true, title: "Forget this drive; no file on it is touched", onClick: () => removeRow(l) },
-    ];
-  };
-  useEffect(() => {
-    const onRescan = () => {
-      if (!selected) return;
-      if (!selected.online) { store.toast(`Connect ${selected.name} to scan it.`); return; }
-      if (store.scans[selected.id] && !store.scans[selected.id].done) return;
-      void scanRow(selected, false);
-    };
-    window.addEventListener("vb:rescan", onRescan);
-    return () => window.removeEventListener("vb:rescan", onRescan);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selected?.id, selected?.online]);
   const others = disks.filter((d) => {
     const m = d.mount_point.toLowerCase();
     if (registeredMounts.has(m) || registered.has(m.replace(/[\\/]+$/, ""))) return false;
@@ -156,22 +127,7 @@ export default function Locations({ store }: { store: Store }) {
 
   return (
     <div className="page">
-      <PageHead
-        title="Drives"
-        help={
-          <>
-            <p>Every drive, device and synced folder the app knows, with its role. Click a row for its identity, health, trash, history and tools.</p>
-            <p>A drive is recognised by the app's marker file and by its serial numbers, never by its letter or label: rename it or let Windows move it to another letter and it is still the same drive. After a format the app recognises the physical disk and offers its old record back.</p>
-            <p>Vaults and the staging drive are scanned automatically when connected.</p>
-          </>
-        }
-      >
-        <button className="btn btn-primary" onClick={() => (adding ? setAdding(false) : startAdd())}>{adding ? "Close" : "+ Add"}</button>
-      </PageHead>
-
-      {adding && (
         <div className="panel">
-          <h3>Register a drive or folder</h3>
           <div className="form-grid">
             <label>
               <span>Nickname</span>
@@ -219,30 +175,6 @@ export default function Locations({ store }: { store: Store }) {
             </button>
           </div>
         </div>
-      )}
-
-      {store.locations.length === 0 && !adding ? (
-        <Empty title="Nothing registered yet">
-          Start with the vaults and the staging drive.
-        </Empty>
-      ) : (
-      <div className="drives-split">
-      <div className="drives-list">
-        {ctx.menu}
-        <table className="table drives">
-          <thead>
-            <tr>
-              <Th col="drive" s={sorter}>Drive</Th>
-              <Th col="used" s={sorter} className="used-col">Used</Th>
-              <Th col="scan" s={sorter}>Last scan</Th>
-            </tr>
-          </thead>
-          <tbody>
-            {sortedActive.map((l) => (
-              <DriveRow key={l.id} l={l} store={store} open={selected?.id === l.id} toggle={() => setOpenId(l.id)} menu={(e) => ctx.open(e, rowItems(l))} />
-            ))}
-          </tbody>
-        </table>
 
       {others.length > 0 && (
         <section>
@@ -286,58 +218,11 @@ export default function Locations({ store }: { store: Store }) {
           )}
         </section>
       )}
-      </div>
-      <div className="drives-detail">
-        {selected ? (
-          <>
-            <div className="detail-head">
-              <DriveName l={selected} health={store.health[selected.id]} where={false} />
-              <span className="small muted">{whereNow(selected)}</span>
-              <span className="small muted right grow">{formatCount(selected.file_count)} files · {formatBytes(selected.byte_count)}</span>
-            </div>
-            <DrivePanel key={selected.id} l={selected} store={store} />
-          </>
-        ) : (
-          <Empty title="Choose a drive">Its state, record and tools show here.</Empty>
-        )}
-      </div>
-      </div>
-      )}
     </div>
   );
 }
 
-function DriveRow({ l, store, open, toggle, menu }: { l: Location; store: Store; open: boolean; toggle: () => void; menu: (e: React.MouseEvent) => void }) {
-  const live = store.scans[l.id];
-  const running = !!live && !live.done;
-  const used = (l.total_bytes ?? 0) - (l.free_bytes ?? 0);
-  const health = store.health[l.id];
-  return (
-    <>
-      <tr className={`drive-row pick ${open ? "sel" : ""}`} onClick={toggle} onContextMenu={(e) => { toggle(); menu(e); }} aria-selected={open}>
-        <td>
-          <DriveName l={l} health={health} where={false} />
-          <div className="small muted ellipsis">{whereNow(l)}</div>
-        </td>
-        <td>
-          {l.total_bytes ? (
-            <div className="row" title={`${formatBytes(used)} used of ${formatBytes(l.total_bytes)}`}>
-              <Progress value={used} total={l.total_bytes} className="grow" />
-              <span className="small muted nowrap">{formatBytes(l.free_bytes)} free</span>
-            </div>
-          ) : (
-            <span className="small muted">{l.online ? "—" : `seen ${timeAgo(l.last_seen)}`}</span>
-          )}
-        </td>
-        <td className="small nowrap">
-          {running ? <WorkBar w={scanWork(store, l.id, live)} compact /> : <span className="muted">{timeAgo(l.last_scan)}</span>}
-        </td>
-      </tr>
-    </>
-  );
-}
-
-function DrivePanel({ l, store }: { l: Location; store: Store }) {
+export function DrivePanel({ l, store }: { l: Location; store: Store }) {
   const [name, setName] = useState(l.name);
   const [kind, setKind] = useState<DriveRole>(l.kind as DriveRole);
   const [history, setHistory] = useState<DriveEventRow[] | null>(null);
@@ -693,7 +578,7 @@ function DrivePanel({ l, store }: { l: Location; store: Store }) {
           </div>
         )}
       </section>
-      {copier && <Safe onClose={() => setCopier(false)}><Files store={store} sources={[]} start={l.root_path} onClose={() => setCopier(false)} /></Safe>}
+      {copier && <Safe onClose={() => setCopier(false)}><Copier store={store} sources={[]} start={l.root_path} onClose={() => setCopier(false)} /></Safe>}
     </div>
   );
 }

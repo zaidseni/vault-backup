@@ -91,11 +91,11 @@ impl Item {
     }
 
     /// Every erase asked for the sake of one file, as one.
-    fn duplicate(mut list: Vec<Action>, names: &HashMap<String, String>) -> Item {
+    fn duplicate(mut list: Vec<Action>, names: &HashMap<String, String>, was: &crate::names::Was) -> Item {
         list.sort_by_key(|a| a.id);
         let a = list[0].clone();
         // With another name it takes its own click.
-        let class = if list.iter().all(|a| crate::keep::same_name(&a.source_rel, &a.target_rel)) { "duplicate" } else { RENAMED }.to_string();
+        let class = if list.iter().all(|a| was.same_name(&a.source_location_id, &a.source_rel, &a.target_rel)) { "duplicate" } else { RENAMED }.to_string();
         let keeper = (a.source_location_id.clone(), a.source_rel.replace('\\', "/"));
         let mut paths: Vec<(String, String)> = list.iter().map(|a| (a.target_location_id.clone(), a.target_rel.replace('\\', "/"))).chain([keeper.clone()]).collect();
         order(&mut paths, names);
@@ -173,8 +173,8 @@ fn items(c: &Connection, status: Option<&str>, names: &HashMap<String, String>) 
         }
         out.push(Item::new(a));
     }
-    out.extend(groups.into_values().map(|l| Item::duplicate(l, names)));
     let rule = crate::keep::Keep::load(c)?;
+    out.extend(groups.into_values().map(|l| Item::duplicate(l, names, &rule.was)));
     for i in out.iter_mut().filter(|i| i.duplicate) {
         let mut at = Vec::new();
         let mut copies = Vec::new();

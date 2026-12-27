@@ -55,7 +55,7 @@ export default function Prompts({ prompts, dismiss, store }: { prompts: Prompt[]
             )}
             <div className="row-end">
               <button className="btn btn-ghost" onClick={() => dismiss(current.id)}>Later</button>
-              <button className="btn btn-primary" onClick={() => { store.go("dashboard"); dismiss(current.id); }}>Open the overview</button>
+              <button className="btn btn-primary" onClick={() => { store.go("home"); dismiss(current.id); }}>Open the overview</button>
             </div>
           </>
         )}
@@ -241,7 +241,7 @@ function UnknownDrive({ p, dismiss, store }: { p: Extract<Prompt, { kind: "unkno
         </button>
         <button className="choice" disabled={busy || !name.trim()} onClick={() => register("device")}>
           <b>Device to back up</b>
-          <span className="small muted">A "to Backup" folder with the same seven folders is created at {p.mount}. Only what you put there is backed up; the rest of the drive is never touched.</span>
+          <span className="small muted">A "to Backup" folder with the standard folders is created at {p.mount}. Only what you put there is backed up; the rest of the drive is never touched.</span>
         </button>
         <button className="choice" disabled={busy || !name.trim()} onClick={() => register("staging")}>
           <b>Staging drive</b>
@@ -249,7 +249,7 @@ function UnknownDrive({ p, dismiss, store }: { p: Extract<Prompt, { kind: "unkno
         </button>
         <button className="choice" disabled={busy || !name.trim()} onClick={() => register("ignored")}>
           <b>Ignore this drive</b>
-          <span className="small muted">Remember it and never ask again. Nothing on it is read or changed. You can give it a role later under Drives.</span>
+          <span className="small muted">Remember it and never ask again. Nothing on it is read or changed. You can give it a role later with + next to Places.</span>
         </button>
       </div>
       <div className="row-end">

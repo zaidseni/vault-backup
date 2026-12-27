@@ -41,7 +41,7 @@ export default function RecommendationPanel({ store }: { store: Store }) {
               <div className="rec-line">
                 <OnlineDot online={t.online} /> <b>{t.name}</b> <KindBadge kind={t.kind} />
                 <span className="muted small">{formatCount(t.pending + t.approved)} change{t.pending + t.approved === 1 ? "" : "s"} · {formatBytes(t.bytes)}{t.approved ? ` · ${formatCount(t.approved)} approved` : ""}</span>
-                <button className="btn btn-sm" style={{ marginLeft: "auto" }} onClick={() => { store.setFocusVault(t.location_id); store.go("pending"); }}>Review</button>
+                <button className="btn btn-sm" style={{ marginLeft: "auto" }} onClick={() => { store.setFocusVault(t.location_id); store.planPage("changes"); }}>Review</button>
               </div>
               {t.sources.length > 0 && (
                 <div className="rec-sources small muted">

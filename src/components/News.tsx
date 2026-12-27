@@ -13,15 +13,20 @@ const leaf = (r: NewsRow) => r.folder || "Not in a folder";
 
 interface Line { tone: string; text: string; sub: string; act?: { label: string; title: string; run: () => void }; mine: boolean }
 
-export default function News({ store, steps, reloadKey }: { store: Store; steps: FolderSteps; reloadKey: string }) {
+/** What the scans found, read again when the record changed. */
+export function useNews(store: Store, reloadKey: string): NewsRow[] {
   const [rows, setRows] = useState<NewsRow[]>([]);
-  const [all, setAll] = useState<string[]>([]);
   useEffect(() => {
     let old = false;
     api.folderNews().then((r) => { if (!old) setRows(r); }).catch((e) => { if (!old) store.toast(errorText(e), "error"); });
     return () => { old = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [reloadKey]);
+  return rows;
+}
+
+export default function News({ store, steps, rows, clear, plain }: { store: Store; steps: FolderSteps; rows: NewsRow[]; clear?: boolean; plain?: boolean }) {
+  const [all, setAll] = useState<string[]>([]);
   if (rows.length === 0) return null;
 
   const seen = (r: NewsRow) => steps.step(async () => { await api.newsSeen(r.location_id, r.what, r.folder); return "Noted."; });
@@ -54,10 +59,10 @@ export default function News({ store, steps, reloadKey }: { store: Store; steps:
   const quiet = rows.some((r) => r.what !== "gone" || r.open === 0);
   return (
     <section>
-      <div className="section-head">
+      {!plain && <div className="section-head">
         <h2>Since last time</h2>
-        {quiet && <button className="btn btn-sm btn-ghost" disabled={steps.busy} title="Clear this list. Files with no other copy stay on it" onClick={() => void steps.step(async () => { await api.newsSeen(null, "", ""); return "Cleared."; })}>Clear</button>}
-      </div>
+        {clear && quiet && <button className="btn btn-sm btn-ghost" disabled={steps.busy} title="Clear this list. Files with no other copy stay on it" onClick={() => void steps.step(async () => { await api.newsSeen(null, "", ""); return "Cleared."; })}>Clear</button>}
+      </div>}
       <div className="panel news">
         {drives.map((id) => {
           const mine = rows.filter((r) => r.location_id === id);
@@ -67,10 +72,10 @@ export default function News({ store, steps, reloadKey }: { store: Store; steps:
           return (
             <div key={id} className="news-drive">
               <div className="news-head">
-                <b>{l?.name ?? "Removed drive"}</b>
+                <b>{plain ? "Since last time" : l?.name ?? "Removed drive"}</b>
                 <span className="small muted">{mine[0].since ? `since ${timeAgo(mine[0].since)}` : ""}</span>
                 <span className="grow" />
-                {ready > 0 && mine.filter((r) => r.ready > 0).length > 1 && (
+                {!plain && ready > 0 && mine.filter((r) => r.ready > 0).length > 1 && (
                   <button className="btn btn-sm btn-primary" disabled={steps.busy} title={`${nFiles(ready)}, new and changed`} onClick={() => void steps.step(async () => told(await api.folderBackUp("", id, "all"), "Backing up"))}>Back up all new</button>
                 )}
               </div>

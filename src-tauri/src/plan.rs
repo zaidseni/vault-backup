@@ -24,6 +24,7 @@
 use crate::db::{self, Db};
 use crate::keep::{compare, Copy, Keep, Proof};
 use crate::models::*;
+use crate::names::VAULT_HAS_IT;
 use crate::roles;
 use crate::routines::{FileFacts, Router};
 use anyhow::Result;
@@ -304,7 +305,7 @@ fn action(kind: &str, target: &str, rel: &str, source: &str, size: i64, reason: 
 /// Devices, the cloud folder (Documents only) and retired vaults: anything
 /// not on a vault up to date goes to staging, or straight to a vault.
 fn route_sources(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) -> Result<()> {
-    let mut candidates = conn.prepare(
+    let mut candidates = conn.prepare(&format!(
         "SELECT d.location_id, d.rel_path, d.size, d.mtime, ld.kind, ld.retired_vault
          FROM files d JOIN locations ld ON ld.id = d.location_id
          WHERE (ld.kind IN ('device') OR ld.retired_vault = 1 OR (ld.kind = 'cloud' AND d.rel_path LIKE 'Documents/%'))
@@ -312,11 +313,12 @@ fn route_sources(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) -> Resu
             SELECT 1 FROM files v JOIN locations lv ON lv.id = v.location_id
             WHERE lv.kind = 'vault' AND v.rel_path = d.rel_path
               AND v.size = d.size AND v.mtime >= d.mtime - ?1)
+           AND NOT {VAULT_HAS_IT}
            AND NOT EXISTS (
             SELECT 1 FROM actions r WHERE r.status = 'rejected'
               AND r.source_location_id = d.location_id AND r.source_rel = d.rel_path)
          ORDER BY d.rel_path LIMIT ?2",
-    )?;
+    ))?;
     let mut vault_holders = conn.prepare(
         "SELECT v.location_id, v.size, v.mtime FROM files v JOIN locations lv ON lv.id = v.location_id
          WHERE lv.kind = 'vault' AND v.rel_path = ?1",
@@ -445,17 +447,18 @@ fn route_sources(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) -> Resu
 /// Staged files not on a vault up to date: copy or update on the vault.
 fn staging_to_vault(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) -> Result<()> {
     let Some(stage) = ctx.staging else { return Ok(()) };
-    let mut candidates = conn.prepare(
+    let mut candidates = conn.prepare(&format!(
         "SELECT d.rel_path, d.size, d.mtime FROM files d
          WHERE d.location_id = ?1 AND NOT EXISTS (
             SELECT 1 FROM files v JOIN locations lv ON lv.id = v.location_id
             WHERE lv.kind = 'vault' AND v.rel_path = d.rel_path
               AND v.size = d.size AND v.mtime >= d.mtime - ?2)
+           AND NOT {VAULT_HAS_IT}
            AND NOT EXISTS (
             SELECT 1 FROM actions r WHERE r.status = 'rejected' AND r.kind <> 'release'
               AND r.source_location_id = d.location_id AND r.source_rel = d.rel_path)
          ORDER BY d.rel_path LIMIT ?3",
-    )?;
+    ))?;
     let mut vault_holders = conn.prepare(
         "SELECT v.location_id, v.size, v.mtime FROM files v JOIN locations lv ON lv.id = v.location_id
          WHERE lv.kind = 'vault' AND v.rel_path = ?1",
@@ -497,27 +500,36 @@ fn staging_to_vault(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) -> R
 /// Staged files whose vault copy is in place: release the staged copy.
 fn release_staged(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) -> Result<()> {
     let Some(stage) = ctx.staging else { return Ok(()) };
+    // By path, then under the name the vault's copy had before.
     let mut done = conn.prepare(
-        "SELECT d.rel_path, d.size, lv.id FROM files d
-         JOIN files v ON v.rel_path = d.rel_path AND v.size = d.size AND v.mtime >= d.mtime - ?2
-         JOIN locations lv ON lv.id = v.location_id AND lv.kind = 'vault'
-         WHERE d.location_id = ?1
-           AND NOT EXISTS (
+        "WITH done AS (
+            SELECT d.location_id, d.rel_path, d.size, v.location_id AS vault, v.rel_path AS there FROM files d
+            JOIN files v ON v.rel_path = d.rel_path AND v.size = d.size AND v.mtime >= d.mtime - ?2
+            WHERE d.location_id = ?1
+            UNION
+            SELECT d.location_id, d.rel_path, d.size, v.location_id, v.rel_path FROM files d
+            JOIN names n ON n.was = d.rel_path
+            JOIN files v ON v.location_id = n.location_id AND v.rel_path = n.rel_path AND v.size = d.size
+                AND (v.hash = d.hash OR (n.sure = 1 AND (v.hash IS NULL OR d.hash IS NULL) AND v.mtime >= d.mtime - ?2))
+            WHERE d.location_id = ?1)
+         SELECT d.rel_path, d.size, d.vault, d.there FROM done d
+         JOIN locations lv ON lv.id = d.vault AND lv.kind = 'vault'
+         WHERE NOT EXISTS (
             SELECT 1 FROM actions r WHERE r.status = 'rejected' AND r.kind = 'release'
               AND r.target_location_id = d.location_id AND r.target_rel = d.rel_path)
          ORDER BY d.rel_path LIMIT ?3",
     )?;
-    let rows: Vec<(String, i64, String)> = done
-        .query_map(params![stage.id, MTIME_TOLERANCE, MAX_ACTIONS as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+    let rows: Vec<(String, i64, String, String)> = done
+        .query_map(params![stage.id, MTIME_TOLERANCE, MAX_ACTIONS as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
         .collect::<rusqlite::Result<_>>()?;
-    for (rel, size, vault_id) in rows {
+    for (rel, size, vault_id, there) in rows {
         out.push(NewAction {
             kind: "release".into(),
             target_location_id: stage.id.clone(),
-            target_rel: rel.clone(),
+            target_rel: rel,
             // The vault that holds the copy, so the release can be re-checked.
             source_location_id: vault_id.clone(),
-            source_rel: rel,
+            source_rel: there,
             size,
             reason: format!("Already on vault {}; the staged copy goes to the staging drive's trash", ctx.name(&vault_id)),
             ..Default::default()
@@ -534,6 +546,13 @@ fn routine_cloud(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) -> Resu
     }
     let mut one = conn.prepare("SELECT size, mtime FROM files WHERE location_id = ?1 AND rel_path = ?2")?;
     let mut rejected = conn.prepare("SELECT 1 FROM actions WHERE status = 'rejected' AND target_location_id = ?1 AND target_rel = ?2 LIMIT 1")?;
+    // The cloud folder was sorted while this vault was away: it has the file
+    // under the new name, and the vault's is about to follow.
+    let mut ahead = conn.prepare(
+        "SELECT EXISTS(SELECT 1 FROM names n JOIN files f ON f.location_id = n.location_id AND f.rel_path = n.rel_path
+            WHERE n.location_id = ?1 AND n.was = ?2 AND f.size = ?3 AND ABS(f.mtime - ?4) <= ?5)
+         OR EXISTS(SELECT 1 FROM actions WHERE kind = 'move' AND status = 'approved' AND source_location_id = ?6 AND source_rel = ?2 COLLATE NOCASE)",
+    )?;
     for c in ctx.router.of_kind("cloud") {
         for (vault_id, kind, rel, size, mtime) in c.candidates(conn, MAX_ACTIONS)? {
             if kind != roles::VAULT || !ctx.vaults.iter().any(|v| v.id == vault_id && !v.retired_vault) {
@@ -545,6 +564,14 @@ fn routine_cloud(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) -> Resu
                 }
                 let in_cloud = one.query_row(params![cloud.id, rel], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))).ok();
                 if up_to_date(in_cloud, size, mtime) {
+                    continue;
+                }
+                if in_cloud.is_none() && ahead.query_row(params![cloud.id, rel, size, mtime, MTIME_TOLERANCE, vault_id], |r| r.get(0))? {
+                    continue;
+                }
+                // There already, under the name it had.
+                let mut before = ctx.keep.was.of(&vault_id, &rel).iter().filter_map(|w| one.query_row(params![cloud.id, w], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))).ok());
+                if before.any(|(s, m)| s == size && (m - mtime).abs() <= MTIME_TOLERANCE) {
                     continue;
                 }
                 if let Some((_, cm)) = in_cloud {
@@ -643,7 +670,7 @@ fn vault_duplicates(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) -> R
             return;
         }
         for c in copies {
-            if c.location_id == keep.location_id || kept.contains(&key(c)) || going.contains(&key(c)) || !crate::keep::same_name(&keep.rel, &c.rel) || ctx.keep.both(keep, c) || ctx.keep.stays_beside(c, keep, copies) {
+            if c.location_id == keep.location_id || kept.contains(&key(c)) || going.contains(&key(c)) || !ctx.keep.same_name(keep, c) || ctx.keep.both(keep, c) || ctx.keep.stays_beside(c, keep, copies) {
                 continue; // copies inside the kept vault are a within-drive matter
             }
             going.insert(key(c));
@@ -658,7 +685,10 @@ fn vault_duplicates(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) -> R
                 source_rel: keep.rel.clone(),
                 size: c.size,
                 reason: match proof {
-                    Proof::Same => format!("Same content as {keep_name}: {}", keep.rel),
+                    Proof::Same => match ctx.keep.was.called(&keep.location_id, &keep.rel, &c.rel) {
+                        Some(_) => format!("Same content as {keep_name}: {}, which had this name before", keep.rel),
+                        None => format!("Same content as {keep_name}: {}", keep.rel),
+                    },
                     _ => format!("Likely the same as on {keep_name}; both are read in full before this one is erased"),
                 },
                 proof: proof.as_str().into(),
@@ -682,7 +712,7 @@ fn vault_duplicates(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) -> R
     let mut rows = conn.prepare(&format!("SELECT {COLS} FROM files f JOIN locations l ON l.id = f.location_id WHERE l.kind = 'vault' AND f.hash = ?1 AND NOT EXISTS (SELECT 1 FROM mismatches m WHERE m.location_id = f.location_id AND m.rel_path = f.rel_path)"))?;
     for hash in hashes {
         let copies: Vec<Copy> = rows.query_map(params![hash], row)?.collect::<rusqlite::Result<_>>()?;
-        for copies in crate::keep::by_name(&copies) {
+        for copies in crate::keep::by_name(&copies, &ctx.keep.was) {
             settle(copies, Proof::Same, out);
         }
     }

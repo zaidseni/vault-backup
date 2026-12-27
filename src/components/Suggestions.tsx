@@ -2,6 +2,7 @@ import { useState } from "react";
 import { api, errorText, type SuggestedFile, type Suggestion } from "../api";
 import { formatBytes, formatCount, timeAgo } from "../format";
 import type { Store } from "../store";
+import { Maker } from "./parts";
 
 const files = (n: number) => `${formatCount(n)} file${n === 1 ? "" : "s"}`;
 const SHOWN = 500;
@@ -16,11 +17,12 @@ function what(s: Suggestion): string {
   return `${s.kind === "move" ? "Move" : "Copy"} ${n} from ${on} to ${other}${s.folder ? `: ${s.folder}` : ""}`;
 }
 
-/** What Claude suggests, one card each. Agreeing approves it; it still waits
- * for "Do it now". */
-export default function Suggestions({ store }: { store: Store }) {
-  const open = store.suggestions.filter((s) => s.status === "open");
-  const refused = store.suggestions.filter((s) => s.status === "declined");
+/** What Claude or the app suggests, one card each. Agreeing approves it; it
+ * still waits under Files, Waiting, until it is started. */
+export default function Suggestions({ store, only }: { store: Store; only?: Suggestion["kind"] }) {
+  const mine = store.suggestions.filter((s) => !only || s.kind === only);
+  const open = mine.filter((s) => s.status === "open");
+  const refused = mine.filter((s) => s.status === "declined");
   const [busy, setBusy] = useState(false);
   const [past, setPast] = useState(false);
 
@@ -66,7 +68,7 @@ function Card({ s, busy, answer }: { s: Suggestion; busy: boolean; answer: (a: "
   return (
     <div className="card suggest">
       <div className="card-head">
-        <span className="badge badge-claude" title={`Suggested by Claude ${timeAgo(s.created_at)}`}>Claude</span>
+        <Maker by={s.maker} /><span className="small muted">{timeAgo(s.created_at)}</span>
         <b className="ellipsis" title={s.why}>{s.title}</b>
       </div>
       <div className="small" title={s.why}>
@@ -74,7 +76,7 @@ function Card({ s, busy, answer }: { s: Suggestion; busy: boolean; answer: (a: "
         {s.likely > 0 && <span className="muted" title="Same size, and the same beginning and end where known. Both are read in full before anything is erased"> · {s.likely === s.files ? "" : `${formatCount(s.likely)} `}likely the same</span>}
       </div>
       <div className="row">
-        <button className="btn btn-sm btn-primary" disabled={busy} title={`Approves them; nothing happens before "Do it now", and it can be undone after`} onClick={() => answer("agree")}>Agree</button>
+        <button className="btn btn-sm btn-primary" disabled={busy} title={`Approves them; nothing happens before you start it under Waiting, and it can be undone after`} onClick={() => answer("agree")}>Agree</button>
         <button className="btn btn-sm" disabled={busy} title="Puts it aside; Claude cannot suggest the same again" onClick={() => answer("no")}>No</button>
         <button className="btn btn-sm btn-ghost" aria-expanded={!!rows} onClick={() => void show()}>{rows ? "Hide files" : "Show files"}</button>
       </div>

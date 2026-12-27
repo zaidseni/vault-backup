@@ -75,7 +75,11 @@ pub fn found(c: &Connection, loc: &str, rel: &str, size: i64, mtime: i64, known:
             size = excluded.size, mtime = excluded.mtime, hash = NULL, at = excluded.at",
     )?
     .execute(params![loc, rel, if known { CHANGED } else { NEW }, size, mtime, at, TOLERANCE])?;
-    c.prepare_cached("DELETE FROM news WHERE location_id = ?1 AND rel_path = ?2 AND what = 'back'")?.execute(params![loc, rel])?;
+    let back = c.prepare_cached("DELETE FROM news WHERE location_id = ?1 AND rel_path = ?2 AND what = 'back'")?.execute(params![loc, rel])? > 0;
+    // Another file where one was missing: the names were those of the other.
+    if !known && !back {
+        crate::names::forget(c, loc, rel)?;
+    }
     Ok(())
 }
 
@@ -124,14 +128,65 @@ pub fn settle(c: &Connection, loc: &str, agreed: bool) -> Result<()> {
             }
             c.execute("DELETE FROM news WHERE location_id = ?1 AND rel_path = ?2", params![loc, g.rel])?;
             c.execute("UPDATE news SET what = 'moved', from_rel = ?3, hash = ?4 WHERE location_id = ?1 AND rel_path = ?2", params![loc, n.rel, g.rel, g.hash])?;
+            // The same name, size and date in another folder is as good as a
+            // copy at the same path; another name is not.
+            let sure = g.size >= TELLING_SIZE && name(&g.rel) == name(&n.rel);
+            crate::names::renamed(c, loc, &g.rel, &n.rel, sure)?;
             went.insert(g.rel.clone());
             came.insert(n.rel.clone());
         }
         gone.retain(|g| !went.contains(&g.rel));
         new.retain(|n| !came.contains(&n.rel));
     }
+    // Another file at a place says nothing about the one that was there.
+    for n in &new {
+        crate::names::forget(c, loc, &n.rel)?;
+    }
     if agreed {
         c.execute("DELETE FROM news WHERE location_id = ?1 AND what = 'gone'", params![loc])?;
+    }
+    Ok(())
+}
+
+/// How much a scan reads to prove renames. The rest waits for a deep scan.
+const PROVE_BYTES: i64 = 2 << 30;
+
+/// The files `settle` took for renamed ones on the strength of size and date,
+/// against what was read of them under the old name. The same contents: the
+/// name is certain. Others: one file is gone and another one is new.
+pub fn prove(c: &Connection, loc: &crate::models::Location, cancel: &std::sync::atomic::AtomicBool) -> Result<()> {
+    let guessed = c
+        .prepare(
+            "SELECT w.rel_path, w.from_rel, w.size, w.hash, w.at, f.mtime, f.hash FROM news w
+             JOIN names n ON n.location_id = w.location_id AND n.rel_path = w.rel_path AND n.was = w.from_rel AND n.sure = 0
+             JOIN files f ON f.location_id = w.location_id AND f.rel_path = w.rel_path AND f.size = w.size
+             WHERE w.location_id = ?1 AND w.what = 'moved' AND w.hash IS NOT NULL ORDER BY w.size, w.rel_path",
+        )?
+        .query_map([&loc.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?
+        .collect::<rusqlite::Result<Vec<(String, String, i64, String, String, i64, Option<String>)>>>()?;
+    let mut left = PROVE_BYTES;
+    for (rel, from, size, was, at, mtime, read) in guessed {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        let is = match read {
+            Some(h) => h,
+            None if size > left => continue,
+            None => {
+                left -= size;
+                // One that cannot be read now stays a guess.
+                let Ok(h) = crate::scan::hash_file_cancellable(&std::path::Path::new(&loc.root_path).join(&rel), cancel) else { continue };
+                crate::db::save_sums(c, &loc.id, &rel, size, mtime, Some(&h), None)?;
+                h
+            }
+        };
+        if is == was {
+            c.execute("UPDATE names SET sure = 1 WHERE location_id = ?1 AND rel_path = ?2 AND was = ?3", params![loc.id, rel, from])?;
+            continue;
+        }
+        crate::names::forget(c, &loc.id, &rel)?;
+        c.execute("UPDATE news SET what = 'new', from_rel = '', hash = NULL WHERE location_id = ?1 AND rel_path = ?2", params![loc.id, rel])?;
+        c.execute("INSERT OR REPLACE INTO news(location_id, rel_path, what, size, mtime, hash, at) VALUES(?1, ?2, 'gone', ?3, ?4, ?5, ?6)", params![loc.id, from, size, mtime, was, at])?;
     }
     Ok(())
 }
@@ -179,12 +234,14 @@ pub fn elsewhere(c: &Connection, n: &News) -> Result<Vec<(String, String)>> {
            AND NOT EXISTS (SELECT 1 FROM mismatches m WHERE m.location_id = f.location_id AND m.rel_path = f.rel_path)",
     )?;
     let me = name(&n.rel);
+    let mut was = c.prepare_cached("SELECT was FROM names WHERE location_id = ?1 AND rel_path = ?2 AND sure = 1")?;
     let mut out: Vec<(i32, String, String)> = Vec::new();
     for row in st.query_map(params![n.size], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, String>(3)?)))? {
         let (loc, rel, hash, kind) = row?;
         let same = match (&hash, &n.hash) {
             (Some(a), Some(b)) => a == b,
-            _ => name(&rel.replace('\\', "/")) == me,
+            _ if name(&rel.replace('\\', "/")) == me => true,
+            _ => was.query_map(params![loc, rel], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?.iter().any(|w| name(w) == me),
         };
         if same {
             let first = ["vault", "staging", "device"].iter().position(|k| *k == kind).unwrap_or(3) as i32;

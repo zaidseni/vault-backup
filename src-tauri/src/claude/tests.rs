@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::offline_tests::{Bench, T};
+use crate::plan;
 use crate::scan::ScanMode;
 use rusqlite::params;
 
@@ -99,12 +100,12 @@ fn it_speaks_both_generations_of_the_protocol() {
 // ------------------------------------------------- what cannot be asked for
 
 /// The list is closed: every command of the window is refused, whatever its
-/// name, and the tools are these eight.
+/// name, and the tools are these eleven.
 #[test]
 fn nothing_can_be_approved_started_or_erased_from_outside() {
     let b = two("closed");
     let names: Vec<String> = tools().as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
-    assert_eq!(names, ["drives", "find", "folder", "duplicates", "duplicate_files", "suggest", "suggestions", "take_back"]);
+    assert_eq!(names, ["drives", "find", "folder", "duplicates", "duplicate_files", "suggest", "suggest_names", "plan", "suggest_card", "suggestions", "take_back"]);
     let commands: Vec<&str> = include_str!("../lib.rs").lines().filter_map(|l| l.trim().strip_prefix("commands::")).map(|l| l.trim_end_matches(',')).collect();
     assert!(commands.len() > 80 && commands.contains(&"apply_actions") && commands.contains(&"answer_suggestion"));
     for what in commands.into_iter().chain(["agree", "approve", "apply", "purge", "format", "settings", "no", "again", ""]) {
@@ -113,7 +114,7 @@ fn nothing_can_be_approved_started_or_erased_from_outside() {
 }
 
 /// Whatever a request did wrong, the catalog lets this connection write
-/// nothing but suggestions.
+/// nothing but suggestions, and a card only as one.
 #[test]
 fn the_connection_can_write_suggestions_and_nothing_else() {
     let b = two("guard");
@@ -128,11 +129,16 @@ fn the_connection_can_write_suggestions_and_nothing_else() {
             assert!(c.prepare(&format!("DELETE FROM {schema}{t}")).is_err(), "delete from {t}");
             if !(schema.is_empty() && matches!(t.as_str(), "files" | "twins")) {
                 assert_eq!(c.prepare(&format!("UPDATE {schema}{t} SET {col} = {col}")).is_ok(), mine, "update {t}");
-                assert_eq!(c.prepare(&format!("INSERT INTO {schema}{t}({col}) VALUES(1)")).is_ok(), mine, "insert into {t}");
+                assert_eq!(c.prepare(&format!("INSERT INTO {schema}{t}({col}) VALUES(1)")).is_ok(), mine || t == "routines", "insert into {t}");
             }
         }
     }
-    for sql in ["DROP TABLE actions", "DROP VIEW temp.files", "ATTACH 'x' AS x", "PRAGMA writable_schema = 1", "CREATE TABLE x(y)", "CREATE TEMP VIEW actions AS SELECT 1", "VACUUM", "DROP TRIGGER actions_approved"] {
+    let card = |id: &str, on: i64, status: &str| c.execute("INSERT INTO routines(id, name, enabled, scope, match, action, trigger, status, created_at, updated_at) VALUES(?1, 'x', ?2, '{}', '{}', '{}', '{}', ?3, '', '')", rusqlite::params![id, on, status]);
+    for (id, on, status) in [("claude:1", 1, "active"), ("claude:1", 0, "active"), ("claude:1", 1, "suggested"), ("mine", 0, "suggested")] {
+        assert!(card(id, on, status).unwrap_err().to_string().contains("only the owner"), "{id} {on} {status}");
+    }
+    assert!(card("claude:1", 0, "suggested").is_ok());
+    for sql in ["DROP TRIGGER only_a_suggestion", "INSERT OR REPLACE INTO routines(id, name, created_at, updated_at) VALUES('claude:1', 'x', '', '')", "DROP TABLE actions", "DROP VIEW temp.files", "ATTACH 'x' AS x", "PRAGMA writable_schema = 1", "CREATE TABLE x(y)", "CREATE TEMP VIEW actions AS SELECT 1", "VACUUM", "DROP TRIGGER actions_approved"] {
         assert!(c.execute_batch(sql).is_err(), "{sql}");
     }
 }
@@ -751,4 +757,65 @@ fn a_folder_inside_an_allowed_one_has_its_own_say() {
     assert_eq!(find(), 2);
     computer::let_claude(&b.c(), "pc", "OneDrive/Documents", false).unwrap();
     assert_eq!(find(), 1, "hidden again");
+}
+
+// -------------------------------------------------------- names and cards
+
+#[test]
+fn new_names_wait_for_the_owner_and_stay_on_their_drive() {
+    let b = two("names");
+    hide(&b, &[("a", "Secret")]);
+    let ask = |path: &str, new: &str| call(&b, "suggest_names", json!({ "title": "Films", "why": "Their full names", "files": [{ "drive": "A", "path": path, "new_path": new }] }));
+    assert!(ask("Movies/one.mkv", "Movies/Films/One (2001)/One (2001).avi").unwrap_err().contains("type"));
+    assert!(ask("Movies/one.mkv", "../one.mkv").is_err());
+    assert!(ask("Movies/one.mkv", "Secret/one.mkv").is_err());
+    assert!(ask("Movies/none.mkv", "Movies/x.mkv").is_err());
+    let s = ask("Movies/one.mkv", "Movies/Films/One (2001)/One (2001).mkv").unwrap();
+    assert_eq!(s["files"], 1);
+    assert!(b.actions().iter().all(|a| a.kind != "move"), "nothing before the yes");
+    let list = suggest::list(&b.c(), &b.locs(), 5).unwrap();
+    assert_eq!((list[0].maker.as_str(), list[0].kind.as_str()), ("claude", "move"));
+    suggest::agree(&b.c(), &b.locs(), list[0].id).unwrap();
+    b.go("a");
+    assert!(b.at("a", "Movies/Films/One (2001)/One (2001).mkv").exists());
+    assert_eq!(crate::names::Was::load(&b.c()).unwrap().of("a", "Movies/Films/One (2001)/One (2001).mkv"), ["Movies/one.mkv"]);
+}
+
+#[test]
+fn a_card_routes_nothing_before_the_yes_and_no_is_remembered() {
+    use crate::routines;
+    let b = Bench::new("card", &[("a", "vault"), ("b", "vault"), ("d", "device")]);
+    b.put("d", "Pictures/Screenshot_20260514-183205.png", b"screen", T);
+    b.put("d", "Secret/x.png", b"x", T);
+    b.scan_all(ScanMode::Quick);
+    on(&b);
+    let card = |to: &str| call(&b, "suggest_card", json!({ "title": "Screenshots", "why": "There is more room", "to": to, "subfolders": ["screenshots"] }));
+    let s = card("B").unwrap();
+    assert!(s["does"].as_str().unwrap().starts_with("Keep Screenshots on any device on B"), "{s}");
+    assert!(card("B").unwrap_err().contains("already"));
+    assert!(card("D").is_err() && card("nowhere").is_err());
+    plan::rebuild(&b.db).unwrap();
+    let mine = || routines::list(&b.c(), &b.locs()).unwrap().into_iter().find(|r| r.maker == "claude").unwrap();
+    assert_eq!((mine().status.as_str(), mine().enabled), ("suggested", false));
+    let to = || b.one("Pictures/Screenshot_20260514-183205.png").target_location_id;
+    // Undecided: as if it were not there.
+    let before = to();
+    routines::dismiss_suggestion(&b.c(), &mine().id).unwrap();
+    assert_eq!((mine().status.as_str(), mine().action.kind.as_str()), ("dismissed", "keep"), "its files are not left out");
+    assert!(card("B").unwrap_err().contains("said no"));
+    let other = if before == "a" { "B" } else { "A" };
+    if other == "A" {
+        card("A").unwrap();
+        let id = routines::list_raw(&b.c()).unwrap().into_iter().find(|r| r.status == "suggested" && r.id.starts_with(routines::CLAUDES)).unwrap().id;
+        routines::accept(&b.c(), &id).unwrap();
+    } else {
+        routines::set_status(&b.c(), &mine().id, "suggested").unwrap();
+        routines::accept(&b.c(), &mine().id).unwrap();
+    }
+    plan::rebuild(&b.db).unwrap();
+    assert_ne!(to(), before);
+    // A hidden folder is not told of in the plan either.
+    hide(&b, &[("d", "Secret")]);
+    let plan = call(&b, "plan", json!({})).unwrap().to_string();
+    assert!(plan.contains("Pictures") && !plan.contains("Secret"), "{plan}");
 }

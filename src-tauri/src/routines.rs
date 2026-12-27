@@ -64,6 +64,10 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Routine> {
 /// in the cloud folder. Removing it pauses it as dismissed, so it does not
 /// come back.
 pub const BUILTIN_DOCUMENTS_CLOUD: &str = "builtin:documents-cloud";
+/// How the ids of the cards begin that Claude suggested.
+pub const CLAUDES: &str = "claude:";
+/// Of those, how many may wait for an answer.
+const MAX_PROPOSED: i64 = 10;
 
 /// Write a routine row as given (no validation: for rows the app builds
 /// itself). A new row goes to the end of the list.
@@ -104,6 +108,8 @@ pub fn covering<'a>(all: &'a [Routine], device_id: &str, folder: &str) -> Option
             && r.scope.folder_kind.as_deref() == Some("top")
             && r.scope.folder.eq_ignore_ascii_case(folder)
             && matches!(r.action.kind.as_str(), "keep" | "skip")
+            // What Claude put forward and nobody took covers nothing.
+            && !(r.id.starts_with(CLAUDES) && matches!(r.status.as_str(), SUGGESTED | DISMISSED))
     })
 }
 
@@ -181,12 +187,31 @@ pub fn sync_suggestions(conn: &Connection, locs: &[Location]) -> Result<usize> {
     Ok(created)
 }
 
+/// Yes to a suggested card. One that looks for certain files goes to the top,
+/// where a wider one cannot take them first. One about a whole folder goes
+/// below the cards that look for certain files, above the first that is as
+/// wide: it was accepted to have an effect.
+pub fn accept(conn: &Connection, id: &str) -> Result<()> {
+    let r = get(conn, id)?.ok_or_else(|| anyhow!("This card is not there any more"))?;
+    anyhow::ensure!(r.status == SUGGESTED, "This card was answered already");
+    set_status(conn, id, ACTIVE)?;
+    let mut above = Vec::new();
+    if r.matcher == Match::default() {
+        above = list_raw(conn)?.into_iter().filter(|x| x.id != id && x.status != SUGGESTED).take_while(|x| x.action.kind != "keep" || x.matcher != Match::default()).map(|x| x.id).collect();
+    }
+    above.push(id.to_string());
+    reorder(conn, &above)
+}
+
 /// Leave a suggested folder out of backups: the suggestion becomes an
 /// active Skip, which the list shows under "left out".
 pub fn dismiss_suggestion(conn: &Connection, id: &str) -> Result<()> {
     let r = get(conn, id)?.ok_or_else(|| anyhow!("Routine not found"))?;
     if r.status != SUGGESTED {
         return set_status(conn, id, DISMISSED);
+    }
+    if id.starts_with(CLAUDES) {
+        return set_status(conn, id, DISMISSED); // its folder is not left out
     }
     let action = RoutineAction { kind: "skip".into(), ..Default::default() };
     conn.execute(
@@ -258,6 +283,7 @@ pub fn migrate_rules(conn: &Connection) -> Result<usize> {
 /// to do), and when it last changed something.
 pub fn stats(conn: &Connection) -> Result<Vec<RoutineStats>> {
     let mut out = Vec::new();
+    let mut renamed = conn.prepare(&format!("SELECT {} FROM files d WHERE d.location_id = ?1 AND d.rel_path = ?2", crate::names::VAULT_HAS_IT))?;
     for r in list_raw(conn)? {
         if r.status == DISMISSED {
             continue;
@@ -271,7 +297,7 @@ pub fn stats(conn: &Connection) -> Result<Vec<RoutineStats>> {
                 st.bytes += size;
                 if counts_waiting {
                     let f = FileFacts { location_id: &loc, location_kind: &kind, rel: &rel, size, mtime, hash: None };
-                    if vault_copies(conn, &f).unwrap_or(0) == 0 {
+                    if vault_copies(conn, &f).unwrap_or(0) == 0 && !renamed.query_row(params![loc, rel], |r| r.get(0)).unwrap_or(false) {
                         st.waiting_files += 1;
                         st.waiting_bytes += size;
                     }
@@ -326,6 +352,7 @@ fn describe(r: &mut Routine, locs: &[Location]) {
         (Some("free_space"), _) => Some("the vault with the most free space".into()),
         _ => None,
     };
+    r.maker = if r.id.starts_with(CLAUDES) { "claude" } else if r.status == SUGGESTED || r.id.starts_with("builtin:") { "app" } else { "you" }.into();
     r.paused_reason = pause_reason(r, locs);
     r.sentence = sentence(r);
 }
@@ -387,6 +414,9 @@ pub fn sentence(r: &Routine) -> String {
     let mut which: Vec<String> = Vec::new();
     if !m.kinds.is_empty() {
         which.push(join_words(&m.kinds.iter().map(|k| family_label(k).to_string()).collect::<Vec<_>>()));
+    }
+    if !m.sorts.is_empty() {
+        which.push(join_words(&m.sorts.iter().filter_map(|k| crate::tidy::sort(k)).map(|s| s.label.to_string()).collect::<Vec<_>>()));
     }
     if !m.extensions.is_empty() {
         which.push(format!(".{} files", m.extensions.join(" .")));
@@ -485,6 +515,37 @@ fn days_words(d: i64) -> String {
     if d == 1 { "a day".into() } else { format!("{d} days") }
 }
 
+/// A card for the map from Claude: checked like any other, stored as a
+/// suggestion, and without effect until the owner says yes. Only an INSERT:
+/// Claude's connection may do nothing else here (`claude::guarded`).
+pub fn propose(conn: &Connection, locs: &[Location], input: &RoutineInput, why: &str) -> Result<Routine> {
+    if !matches!(input.action.kind.as_str(), "keep" | "cloud" | "skip") {
+        anyhow::bail!("A card can keep files on a vault, keep a second copy in the cloud folder, or leave them out");
+    }
+    let r = dry_save(locs, input)?;
+    let like = format!("{CLAUDES}%");
+    let open: i64 = conn.query_row("SELECT COUNT(*) FROM routines WHERE id LIKE ?1 AND status = 'suggested'", params![like], |x| x.get(0))?;
+    if open >= MAX_PROPOSED {
+        anyhow::bail!("{open} cards wait for the owner already. Let them decide first.");
+    }
+    let (scope, matcher, action) = (serde_json::to_string(&r.scope)?, serde_json::to_string(&r.matcher)?, serde_json::to_string(&r.action)?);
+    let same: Option<String> = conn.query_row("SELECT status FROM routines WHERE scope = ?1 AND match = ?2 AND action = ?3", params![scope, matcher, action], |x| x.get(0)).optional()?;
+    match same.as_deref() {
+        Some(DISMISSED) => anyhow::bail!("The owner said no to this card already."),
+        Some(_) => anyhow::bail!("This card is on the map already."),
+        None => {}
+    }
+    let id = format!("{CLAUDES}{}", uuid::Uuid::new_v4());
+    conn.execute(
+        "INSERT INTO routines(id, name, enabled, position, scope, match, action, trigger, ask_first, status, reason, created_at, updated_at)
+         VALUES(?1, ?2, 0, (SELECT COALESCE(MAX(position), 0) + 1 FROM routines), ?3, ?4, ?5, ?6, 1, 'suggested', ?7, ?8, ?8)",
+        params![id, r.name, scope, matcher, action, serde_json::to_string(&r.trigger)?, why, db::now()],
+    )?;
+    let mut r = get(conn, &id)?.ok_or_else(|| anyhow!("Routine not found after saving"))?;
+    describe(&mut r, locs);
+    Ok(r)
+}
+
 /// Create or change a routine. Everything is checked before it is stored,
 /// so the planner never meets a routine it cannot compile.
 pub fn save(conn: &Connection, locs: &[Location], input: &RoutineInput) -> Result<Routine> {
@@ -535,7 +596,7 @@ pub fn save(conn: &Connection, locs: &[Location], input: &RoutineInput) -> Resul
         }
         "cloud" => {
             if !locs.iter().any(|l| l.kind == roles::CLOUD) {
-                anyhow::bail!("Register the cloud folder under Drives first");
+                anyhow::bail!("Add the cloud folder first (+ next to Places)");
             }
             action.target = None;
             action.target_location_id = None;
@@ -624,6 +685,9 @@ fn normalize_match(m: &Match) -> Result<Match> {
         .map(|e| e.trim().trim_start_matches('.').to_lowercase())
         .filter(|e| !e.is_empty())
         .collect();
+    if let Some(k) = m.sorts.iter().find(|k| crate::tidy::sort(k).is_none()) {
+        anyhow::bail!("Unknown subfolder '{k}'");
+    }
     out.name = m.name.trim().to_string();
     if out.name.is_empty() {
         out.name_op = None;
@@ -847,6 +911,9 @@ impl Compiled {
             if !self.extensions.contains(&ext) {
                 return false;
             }
+        }
+        if !m.sorts.is_empty() && !crate::tidy::sort_of(f.rel, f.size).is_some_and(|k| m.sorts.iter().any(|s| s == k)) {
+            return false;
         }
         if !self.name_lower.is_empty() {
             let n = name.to_lowercase();

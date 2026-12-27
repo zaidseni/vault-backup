@@ -17,7 +17,7 @@ static QUITTING: AtomicBool = AtomicBool::new(false);
 fn menu(app: &AppHandle, drives: &[(String, String)]) -> tauri::Result<Menu<tauri::Wry>> {
     let m = Menu::new(app)?;
     m.append(&MenuItem::with_id(app, "open", "Open Vault Backup", true, None::<&str>)?)?;
-    m.append(&MenuItem::with_id(app, "pending", "Back up", true, None::<&str>)?)?;
+    m.append(&MenuItem::with_id(app, "pending", "What waits", true, None::<&str>)?)?;
     m.append(&MenuItem::with_id(app, "activity", "What's running", true, None::<&str>)?)?;
     if !drives.is_empty() {
         m.append(&PredefinedMenuItem::separator(app)?)?;
@@ -50,7 +50,7 @@ pub fn setup(app: &AppHandle) -> tauri::Result<()> {
             "open" => show_main(app),
             "pending" => {
                 show_main(app);
-                let _ = app.emit("navigate", "pending");
+                let _ = app.emit("navigate", "scheduled");
             }
             "activity" => {
                 show_main(app);

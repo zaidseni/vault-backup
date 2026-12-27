@@ -271,6 +271,7 @@ impl Db {
         conn.execute_batch(crate::suggest::SCHEMA)?;
         conn.execute_batch(crate::computer::SCHEMA)?;
         conn.execute_batch(crate::news::SCHEMA)?;
+        conn.execute_batch(crate::names::SCHEMA)?;
         migrate(&conn)?;
         Ok(db)
     }
@@ -320,6 +321,7 @@ impl Db {
         conn.execute_batch(crate::suggest::SCHEMA)?;
         conn.execute_batch(crate::computer::SCHEMA)?;
         conn.execute_batch(crate::news::SCHEMA)?;
+        conn.execute_batch(crate::names::SCHEMA)?;
         migrate(&conn)?;
         eprintln!("catalog was moved aside (.corrupt-{stamp}) and recreated");
         Ok(stamp)
@@ -459,6 +461,10 @@ fn migrate(c: &Connection) -> Result<()> {
         eprintln!("catalog: file paths are now compared without regard to case");
     }
     crate::approvals::migrate(c)?;
+    // Who suggested it: until 1.0.18 only Claude did.
+    if !has_column(c, "suggestions", "maker")? {
+        c.execute_batch("ALTER TABLE suggestions ADD COLUMN maker TEXT NOT NULL DEFAULT 'claude'")?;
+    }
     // The start and end of a file, read by the staged scan (see scan.rs).
     if !has_column(c, "files", "fingerprint")? {
         c.execute_batch("ALTER TABLE files ADD COLUMN fingerprint TEXT")?;
@@ -705,6 +711,7 @@ pub fn delete_location(c: &Connection, id: &str) -> Result<()> {
     crate::suggest::forget_drive(c, id)?;
     crate::computer::forget(c, id)?;
     crate::news::forget_drive(c, id)?;
+    crate::names::forget_drive(c, id)?;
     c.execute("DELETE FROM trashed_sums WHERE location_id=?1", params![id])?;
     c.execute("DELETE FROM scans WHERE location_id=?1", params![id])?;
     c.execute("DELETE FROM smart_readings WHERE location_id=?1", params![id])?;
@@ -1433,13 +1440,14 @@ pub fn mark_actions(c: &Connection, ids: &[i64], status: &str) -> Result<usize> 
 /// an erase of a file with another name than the one kept, nor of anything but a copy of it (`review::careful`):
 /// those take an explicit choice.
 pub fn set_actions_status_for_vault(c: &Connection, vault_id: &str, from: &str, to: &str) -> Result<usize> {
+    let was = crate::names::Was::load(c)?;
     let other_names: Vec<i64> = c
-        .prepare("SELECT id, target_rel, source_rel FROM actions WHERE target_location_id = ?1 AND status = ?2 AND kind = 'delete'")?
-        .query_map(params![vault_id, from], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?
+        .prepare("SELECT id, target_rel, source_rel, source_location_id FROM actions WHERE target_location_id = ?1 AND status = ?2 AND kind = 'delete'")?
+        .query_map(params![vault_id, from], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?
         .into_iter()
-        .filter(|(_, a, b)| to == "approved" && !crate::keep::same_name(a, b))
-        .map(|(id, _, _)| id)
+        .filter(|(_, goes, stays, on)| to == "approved" && !was.same_name(on, stays, goes))
+        .map(|(id, ..)| id)
         .collect();
     Ok(c.execute(
         "UPDATE actions SET status = ?1, updated_at = ?2, note = NULL WHERE target_location_id = ?3 AND status = ?4

@@ -208,9 +208,9 @@ export default function Duplicates({ store }: { store: Store }) {
         if (!s) continue;
         cleaning.delete(id);
         const rest = s.waiting + s.failed;
-        const tail = rest > 0 ? ` ${nFiles(rest)} stayed: see Back up.` : "";
+        const tail = rest > 0 ? ` ${nFiles(rest)} stayed: see them under Plan.` : "";
         const alone = s.copied + s.replaced + s.released === 0; // else the undo would take back more than this
-        if (s.erased === 0) setSaid({ text: `Nothing was moved to the trash.${tail}`, more: rest > 0 ? { label: "Back up", title: "What is left there says why", run: () => store.go("pending") } : undefined });
+        if (s.erased === 0) setSaid({ text: `Nothing was moved to the trash.${tail}`, more: rest > 0 ? { label: "See them", title: "What is left there says why", run: () => store.planPage("changes") } : undefined });
         else setSaid({ text: `${nFiles(s.erased)}${alone && rest === 0 ? ` (${formatBytes(s.bytes)})` : ""} moved to the trash of ${s.location_name}.${tail}`, undo: alone ? () => void undo(s.id) : undefined });
         void loadTrash();
         void load();
@@ -276,7 +276,7 @@ export default function Duplicates({ store }: { store: Store }) {
   const keep = (p: DupPair, to: string) => run(async () => {
     const r = await api.dedupKeep(opts, [{ key: p.key, files: null }], to);
     if (to === "other") return; // the card shows it
-    const t = keptText(r, to === "recommended" ? "The recommended side" : rooms.find((x) => x.location_id === to)?.name ?? "The drive", r.copies > 0 ? "Start it under Back up." : "");
+    const t = keptText(r, to === "recommended" ? "The recommended side" : rooms.find((x) => x.location_id === to)?.name ?? "The drive", r.copies > 0 ? "Start it in Files, Waiting." : "");
     store.toast(t.text, t.kind);
   });
   const saveRule = (r: KeepRule) => { setRule(r); void run(() => api.setKeepRule(r)); };
@@ -339,12 +339,12 @@ export default function Duplicates({ store }: { store: Store }) {
     const dots = <button className="btn btn-sm btn-ghost" aria-label="More" title="More" onClick={(e) => menu(e, p, e.currentTarget.getBoundingClientRect())}>⋯</button>;
     const see = !oneFile(p) && <button className="btn btn-sm btn-ghost" aria-expanded={open === p.key} onClick={() => setOpen(open === p.key ? null : p.key)}>{open === p.key ? "Hide the files" : "See the files"}</button>;
     if (kept) return <>{see}{dots}<button className="btn btn-sm" disabled={busy} title="Show it with the other duplicates again" onClick={() => void again(p)}>Ask again</button></>;
-    if (p.going_to) return <>{see}{dots}<button className="btn btn-sm" title="The copy waits there for your approval" onClick={() => store.go("pending")}>Start it in Back up →</button></>;
+    if (p.going_to) return <>{see}{dots}<button className="btn btn-sm" title="The copy waits there for your approval" onClick={() => store.show({ filter: "wait", place: null })}>Start it →</button></>;
     if (p.approved > 0 && active(p.other_location_id)) {
       const w = store.applies[p.other_location_id];
       return <>
         {w && !w.done ? <WorkBar w={copyWork(store, `apply:${p.other_location_id}`, "", w)} compact className="dc-work" /> : <span className="small accent">Starting…</span>}
-        <button className="btn btn-sm btn-ghost" title="What was not done yet stays where it is, and waits under Back up" onClick={() => void api.cancelOp(`apply:${p.other_location_id}`).catch((e) => store.toast(errorText(e), "error"))}>Stop</button>
+        <button className="btn btn-sm btn-ghost" title="What was not done yet stays where it is, and waits in Files, Waiting" onClick={() => void api.cancelOp(`apply:${p.other_location_id}`).catch((e) => store.toast(errorText(e), "error"))}>Stop</button>
       </>;
     }
     const away = [...new Set([p.other_location_id, p.keep_location_id])].filter((id) => !locationById(store, id)?.online).map((id) => locationById(store, id)?.name ?? "a drive");
@@ -354,7 +354,7 @@ export default function Duplicates({ store }: { store: Store }) {
       <span className="dc-gap" />
       <button className="btn btn-sm" disabled={busy} title="Keep the other one instead" onClick={() => void keep(p, "other")}>⇅ Swap</button>
       <button className="btn btn-sm" disabled={busy} title="They are there on purpose; the app does not ask again" onClick={() => void both(p)}>Keep both</button>
-      {waits ? <button className="btn btn-sm btn-ghost" title="See it, or take it off" onClick={() => store.go("scheduled")}>Waits for {away.join(" and ")} →</button>
+      {waits ? <button className="btn btn-sm btn-ghost" title="See it, or take it off" onClick={() => store.show({ filter: "wait", place: null })}>Waits for {away.join(" and ")} →</button>
         : <button className="btn btn-sm btn-primary" disabled={busy || some?.length === 0} title={`Both copies are read in full, then the red one goes to the trash${away.length ? `. ${away.join(" and ")} ${away.length === 1 ? "is" : "are"} not connected: it waits until you start it then` : ""}`} onClick={() => void clean([p])}>{some ? `Clean up ${nFiles(some.length)}` : "Clean up"}</button>}
     </>;
   };
@@ -442,7 +442,7 @@ export default function Duplicates({ store }: { store: Store }) {
           )}
           {!kept && report && names.length + report.renamed_unread > 0 && cards.length <= shown && (
             <Names pairs={names} unread={report.renamed_unread} reading={!!hashingLive} canRead={report.likely_here > 0} drives={drives} busy={busy} opts={opts}
-              waits={(p) => p.approved >= p.files} go={() => store.go("scheduled")} read={() => void api.startHashCandidates().catch((e) => store.toast(errorText(e), "error"))}
+              waits={(p) => p.approved >= p.files} go={() => store.show({ filter: "wait", place: null })} read={() => void api.startHashCandidates().catch((e) => store.toast(errorText(e), "error"))}
               clean={cleanNamed} leave={leaveNames} swap={(p) => void keep(p, "other")} reveal={reveal} fail={(e) => store.toast(errorText(e), "error")} />
           )}
           {report?.truncated && cards.length <= shown && <div className="small muted">The {formatCount(ROWS)} largest are listed. More come up as these are cleaned up.</div>}
@@ -626,11 +626,11 @@ function Versions({ list, open, setOpen, busy, decide }: { list: VersionPair[]; 
           return (
             <Fragment key={v.key}>
               <tr className="dup-row" aria-expanded={isOpen} onClick={(e) => { if (!onControl(e)) setOpen(isOpen ? null : v.key); }}>
-                <td title={v.folder || "(root)"}><span className="dup-cell"><span className={`chev ${isOpen ? "open" : ""}`}>▶</span><b>{leaf(v.folder) || "(root)"}</b>{v.asked > 0 && <span className="muted">{v.asked >= v.files ? "in Back up" : `${formatCount(v.asked)} in Back up`}</span>}</span></td>
+                <td title={v.folder || "(root)"}><span className="dup-cell"><span className={`chev ${isOpen ? "open" : ""}`}>▶</span><b>{leaf(v.folder) || "(root)"}</b>{v.asked > 0 && <span className="muted">{v.asked >= v.files ? "waiting" : `${formatCount(v.asked)} waiting`}</span>}</span></td>
                 <td className="small muted ellipsis" title={newer === "mixed" ? "Some are newer on one drive, some on the other" : undefined}>{newer}</td>
                 <td className="right small muted">{formatCount(v.files)}</td>
                 <td>
-                  <select value="" disabled={busy} title="The others become erases under Back up; nothing is erased here" onChange={(e) => decide(v, e.target.value as "newer" | "a" | "b" | "both")}>
+                  <select value="" disabled={busy} title="The others become planned erases; nothing is erased here" onChange={(e) => decide(v, e.target.value as "newer" | "a" | "b" | "both")}>
                     <option value="" disabled>Choose…</option>
                     {v.a_newer + v.b_newer > 0 && <option value="newer">the newer ones</option>}
                     <option value="a">those on {v.a_name}</option>

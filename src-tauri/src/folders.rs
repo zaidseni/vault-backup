@@ -39,6 +39,8 @@ pub struct Entry {
     pub size: i64,
     pub stand: Stand,
     pub damaged: bool,
+    /// Safe because a vault has it under another path, where it counts.
+    pub elsewhere: bool,
     pub on: Vec<(String, i64)>,
     /// The planner's changes that would bring it to safety: (id, from, to).
     pub plan: Vec<(i64, String, String)>,
@@ -114,13 +116,14 @@ pub fn load(c: &Connection, path: &str) -> Result<Vec<Entry>> {
     let stages: HashSet<String> = c.prepare("SELECT id FROM locations WHERE kind = 'staging'")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
     let damaged: HashSet<String> = c.prepare("SELECT rel_path FROM mismatches WHERE location_id IN (SELECT id FROM locations WHERE kind = 'vault')")?.query_map([], |r| r.get::<_, String>(0))?.map(|r| r.map(|s| key(&s))).collect::<rusqlite::Result<_>>()?;
     let mut on_a_vault = c.prepare("SELECT EXISTS(SELECT 1 FROM files f JOIN locations l ON l.id = f.location_id WHERE f.hash = ?1 AND l.kind = 'vault')")?;
+    let mut under_another = c.prepare(&format!("SELECT {} FROM (SELECT ?1 AS rel_path, ?2 AS size, ?3 AS mtime, ?4 AS hash) d", crate::names::VAULT_HAS_IT))?;
     let router = Router::load(c)?;
 
     let mut out = Vec::with_capacity(by_path.len());
     for (k, (rel, list)) in by_path {
         let on_vaults: Vec<&Row> = list.iter().filter(|r| r.kind == roles::VAULT).collect();
         let newest = on_vaults.iter().map(|r| r.mtime).max();
-        let mut e = Entry { rel, size: list.iter().map(|r| r.size).max().unwrap_or(0), stand: Stand::Safe, damaged: false, on: Vec::new(), plan: Vec::new(), going: Vec::new() };
+        let mut e = Entry { rel, size: list.iter().map(|r| r.size).max().unwrap_or(0), stand: Stand::Safe, damaged: false, elsewhere: false, on: Vec::new(), plan: Vec::new(), going: Vec::new() };
         for r in &list {
             e.on.push((r.loc.clone(), r.size));
         }
@@ -136,7 +139,8 @@ pub fn load(c: &Connection, path: &str) -> Result<Vec<Entry>> {
                 || match &s.hash {
                     Some(h) => on_a_vault.query_row(params![h], |r| r.get(0))?,
                     None => false,
-                };
+                }
+                || under_another.query_row(params![e.rel, s.size, s.mtime, s.hash], |r| r.get(0))?;
             if there {
                 covered += 1;
                 continue;
@@ -181,6 +185,7 @@ pub fn load(c: &Connection, path: &str) -> Result<Vec<Entry>> {
         } else {
             Stand::Here
         };
+        e.elsewhere = e.stand == Stand::Safe && on_vaults.is_empty();
         out.push(e);
     }
     Ok(out)

@@ -2,7 +2,7 @@ import type { DriveRoom, KeptOn } from "../api";
 import { formatBytes, formatCount } from "../format";
 
 /* "Keep on": which drive keeps files that sit on several. The same menu in
-   Back up and in Find; a drive that has none yet says whether they fit. */
+   the plan and in Files; a drive that has none yet says whether they fit. */
 
 /** Percent of a vault the app leaves free when it recommends one (keep.rs). */
 export const HEADROOM = 15;

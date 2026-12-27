@@ -2,13 +2,13 @@ import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type Mouse
 import { confirm } from "@tauri-apps/plugin-dialog";
 import { api, errorText, type ReviewFile, type ReviewFolder, type ScheduledGroup, type ScheduledView } from "../api";
 import { formatBytes, formatCount } from "../format";
-import { everyChange, locationById, type Store } from "../store";
+import { locationById, type Store } from "../store";
 import { useContextMenu, type MenuItem } from "../components/desk";
 import { folderLinks, list, nFiles } from "../components/folders";
 import { Empty, PageHead } from "../components/ui";
 import { allWork, WorkBar } from "../components/Work";
 
-/* Back up → Scheduled: everything you decided that is not done yet, by what it
+/* Files, Waiting: everything you decided that is not done yet, by what it
    waits for. Every row, and every file in it, can be taken off again; nothing
    on a drive is touched by that. On top, what a scan took back because a file
    is not what it was when you decided. */
@@ -99,7 +99,7 @@ export default function Scheduled({ store }: { store: Store }) {
     if (ask && !(await confirm(`Take ${nFiles(files.length)} ${ask} off?\n\nNothing happens to the files. You can undo this.`, { title: "Take off", kind: "info", okLabel: `Take off ${nFiles(files.length)}`, cancelLabel: "Cancel" }))) return;
     const r = await api.scheduledCancel(idsOf(files));
     if (r.changes === 0) return store.toast("Nothing was left to take off: it is done already, or was taken off.", "info");
-    setSaid({ token: r.token, text: `${nFiles(files.length)} taken off. Nothing was touched.${r.proposed > 0 ? " What the app had suggested is a suggestion under Changes again." : ""}` });
+    setSaid({ token: r.token, text: `${nFiles(files.length)} taken off. Nothing was touched.${r.proposed > 0 ? " What the app had suggested is a suggestion under Plan again." : ""}` });
   });
   const undo = (token: number) => run(async () => {
     const n = await api.scheduledUndo(token);
@@ -149,7 +149,7 @@ export default function Scheduled({ store }: { store: Store }) {
           </button>
           <span className="small muted nowrap">{formatBytes(sizeOf(files))}</span>
           {bad && redo.length > 0 && (f.careful
-            ? <button className="btn btn-sm" title="It would write over, or erase, something else than you decided about: look at it under Changes" onClick={() => { everyChange.set(true); store.go("pending"); }}>Look</button>
+            ? <button className="btn btn-sm" title="It would write over, or erase, something else than you decided about: look at it under Plan" onClick={() => { store.planPage("changes"); }}>Look</button>
             : <button className="btn btn-sm" disabled={busy} title="With the files as they are now" onClick={() => void again(redo)}>{redo.every((x) => x.status === "failed") ? "Try again" : "Approve again"}</button>)}
           <button className="btn btn-sm" disabled={busy} title="It will not be done. Nothing happens to the files" onClick={() => void off(files)}>Take off</button>
         </div>

@@ -171,7 +171,7 @@ export default function Computer({ store }: { store: Store }) {
   const free = async () => {
     const cloud = picked.some((l) => /onedrive|dropbox|google ?drive|icloud|sharepoint|nextcloud/i.test(store.computers.find((c) => c.id === l.pick.location_id)?.root_path + "/" + l.pick.rel));
     const ok = await confirm(
-      `Take ${files(sum.free.files)} (${formatBytes(sum.free.bytes)}) off this computer?\n\nThey wait under Back up until you start them there. Each file is then compared with its copy on the vault, and goes to this computer's trash. The room comes back when you empty that trash.${cloud ? "\n\nFiles in a cloud folder disappear from the cloud and from your other devices too." : ""}`,
+      `Take ${files(sum.free.files)} (${formatBytes(sum.free.bytes)}) off this computer?\n\nThey wait in Files, Waiting, until you start them there. Each file is then compared with its copy on the vault, and goes to this computer's trash. The room comes back when you empty that trash.${cloud ? "\n\nFiles in a cloud folder disappear from the cloud and from your other devices too." : ""}`,
       { title: "Free space", kind: "warning", okLabel: "Plan it", cancelLabel: "Cancel" },
     );
     if (ok) await act(async () => { const r = await api.computerFree(picks); say(r, "to take off this computer"); });
@@ -179,7 +179,7 @@ export default function Computer({ store }: { store: Store }) {
   const say = (r: PlannedReport, what: string) => {
     const parts = [
       r.planned > 0 && `${files(r.planned)} (${formatBytes(r.bytes)}) planned ${what}${r.needs.length ? `; connect ${r.needs.join(" and ")}` : ""}`,
-      r.conflicts > 0 && `${formatCount(r.conflicts)} would replace a different file: decide under Back up`,
+      r.conflicts > 0 && `${formatCount(r.conflicts)} would replace a different file: decide under Plan, Every change`,
       r.skipped.length > 0 && `${formatCount(r.skipped.length)} left out (${r.skipped[0]})`,
       r.short && "there may not be enough room",
     ].filter(Boolean);
@@ -212,7 +212,7 @@ export default function Computer({ store }: { store: Store }) {
   const home = store.computers.find((c) => c.id === HOME)?.root_path ?? "";
   const toBackup = store.locations.find((l) => l.kind === "device" && home !== "" && l.root_path.toLowerCase().startsWith(`${home.toLowerCase()}\\`));
   const makeToBackup = async () => {
-    const ok = await confirm(`Make a "to Backup" folder with the seven standard folders in ${home}?\n\nWhat you put there is planned for its vault without being picked here.`, { title: "to Backup", okLabel: "Make it", cancelLabel: "Cancel" });
+    const ok = await confirm(`Make a "to Backup" folder with the standard folders in ${home}?\n\nWhat you put there is planned for its vault without being picked here.`, { title: "to Backup", okLabel: "Make it", cancelLabel: "Cancel" });
     if (ok) await act(async () => { await api.addLocation("to Backup (this computer)", "device", home); await store.refresh(); }, true);
   };
 
@@ -253,7 +253,7 @@ export default function Computer({ store }: { store: Store }) {
           <button className={all ? "active" : ""} onClick={() => setAll(true)}>Everything</button>
         </div>
         <div className="row small">
-          {s && s.planned.files > 0 && <button className="btn btn-sm btn-ghost" title="Planned copies start under Back up" onClick={() => store.go("pending")}>{files(s.planned.files)} on their way →</button>}
+          {s && s.planned.files > 0 && <button className="btn btn-sm btn-ghost" title="They start under Waiting" onClick={() => store.show({ filter: "wait", place: null })}>{files(s.planned.files)} on their way →</button>}
           {inTrash.files > 0 && <button className="btn btn-sm btn-ghost" disabled={busy} title={`${files(inTrash.files)} taken off this computer; emptying gives the room back`} onClick={() => void emptyTrash()}>Empty trash ({formatBytes(inTrash.bytes)})</button>}
           {home && (toBackup
             ? <button className="btn btn-sm btn-ghost" title="What you put there is planned for its vault without being picked here" onClick={() => void api.revealPath(toBackup.root_path).catch((e) => store.toast(errorText(e), "error"))}>Open “to Backup”</button>
@@ -347,7 +347,7 @@ function Where({ store, picked, folders, size, close, go }: { store: Store; pick
     <div className="modal-backdrop" onMouseDown={(e) => { if (e.target === e.currentTarget) close(); }}>
       <form className="modal pc-where" role="dialog" aria-label="Back up" onSubmit={(e) => { e.preventDefault(); if (to) go(to.id, folder); }}>
         <h3>Back up {files(size.files)}, {formatBytes(size.bytes)}</h3>
-        {vaults.length === 0 ? <div className="muted">Add a vault under Drives first.</div> : (
+        {vaults.length === 0 ? <div className="muted">Add a vault first (+ next to Places).</div> : (
           <>
             <label className="row-between"><span>Folder</span>
               <select value={folder} onChange={(e) => setFolder(e.target.value)}>{STANDARD.map((f) => <option key={f}>{f}</option>)}</select>
@@ -356,7 +356,7 @@ function Where({ store, picked, folders, size, close, go }: { store: Store; pick
               <select value={to?.id ?? ""} onChange={(e) => setVault(e.target.value)}>{vaults.map((v) => <option key={v.id} value={v.id}>{v.name}{v.online ? "" : " (away)"}</option>)}</select>
             </label>
             <div className={`small ${short ? "warn" : "muted"}`}>
-              {short ? `${to!.name} had ${formatBytes(to!.free_bytes)} free.` : to?.online ? "Starts under Back up." : `Waits until ${to?.name} is connected.`}
+              {short ? `${to!.name} had ${formatBytes(to!.free_bytes)} free.` : to?.online ? "Start it in Files, Waiting." : `Waits until ${to?.name} is connected.`}
               {one && picked[0].isDir && one.toLowerCase() !== folder.toLowerCase() ? ` Goes into ${folder} / ${one}.` : ""}
             </div>
           </>

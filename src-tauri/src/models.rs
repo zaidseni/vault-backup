@@ -1302,6 +1302,106 @@ pub struct Suggestion {
     pub other: Vec<String>,
     /// Copy, move: the folder there that all of them go below.
     pub folder: String,
+    /// "claude", or "app" for the program's own rules.
+    pub maker: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BoardPart {
+    pub files: i64,
+    pub bytes: i64,
+}
+
+/// A kind of files over all drives, by how it stands.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BoardKind {
+    pub key: String,
+    pub safe: BoardPart,
+    /// Approved, not done.
+    pub waiting: BoardPart,
+    pub open: BoardPart,
+    /// Left where it is on purpose.
+    pub here: BoardPart,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BoardWeek {
+    pub from: String,
+    pub files: i64,
+    pub bytes: i64,
+}
+
+/// Files that wait, on their way over a card of the map.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BoardFlow {
+    pub from: String,
+    pub routine_id: Option<String>,
+    pub to: String,
+    pub files: i64,
+    pub bytes: i64,
+    pub approved: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Board {
+    pub kinds: Vec<BoardKind>,
+    pub weeks: Vec<BoardWeek>,
+    pub flows: Vec<BoardFlow>,
+}
+
+/// Tidy: switched on at all, sorts left out, sorts whose files keep their names.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TidySettings {
+    pub on: bool,
+    pub off: Vec<String>,
+    pub names_off: Vec<String>,
+}
+
+/// A subfolder of the system, with an example of a name before and after.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TidySort {
+    pub key: String,
+    pub folder: String,
+    pub label: String,
+    pub from: String,
+    pub to: String,
+}
+
+/// What would go into one subfolder.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TidyGroup {
+    pub key: String,
+    pub files: i64,
+    pub bytes: i64,
+    pub renamed: i64,
+    /// Drives that are away: it is done when they are back.
+    pub needs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TidyFile {
+    pub rel: String,
+    pub to: String,
+    pub size: i64,
+    pub on: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TidyPick {
+    pub rel: String,
+    pub to: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TidyView {
+    pub settings: TidySettings,
+    pub sorts: Vec<TidySort>,
+    pub groups: Vec<TidyGroup>,
+    /// Loose files the rules have no answer for.
+    pub unknown: i64,
+    /// Drives that take no changes now, and why.
+    pub left_out: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1667,6 +1767,9 @@ pub struct Match {
     /// Extensions without the dot, lower case; any of them.
     #[serde(default)]
     pub extensions: Vec<String>,
+    /// Subfolders of the sorting system (`tidy::SORTS`); any of them.
+    #[serde(default)]
+    pub sorts: Vec<String>,
     /// "starts" | "ends" | "contains" | "glob", against the file name.
     #[serde(default)]
     pub name_op: Option<String>,
@@ -1749,6 +1852,9 @@ pub struct Routine {
     pub created_at: String,
     pub updated_at: String,
     // Derived at request time.
+    /// Who thought of it: "you" | "app" | "claude".
+    #[serde(default)]
+    pub maker: String,
     #[serde(default)]
     pub scope_name: String,
     #[serde(default)]

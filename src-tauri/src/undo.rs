@@ -212,7 +212,7 @@ pub fn undo_one(conn: &rusqlite::Connection, locs: &[Location], ch: &mut Change,
                 fs::create_dir_all(p)?;
             }
             crate::engine::rename_new(&live, &back)?;
-            db::delete_file(conn, &loc.id, &ch.rel_path)?;
+            crate::names::record(conn, &loc.id, &ch.rel_path, &ch.source_rel)?;
             record_present(conn, loc, &ch.source_rel, &back)?;
             db::insert_change(conn, None, &loc.id, "move", &ch.source_rel, &loc.id, &ch.rel_path, ch.size, "Undo of a move", None, Some("moved back by undo"))?;
             // The file the move had replaced returns to its place.

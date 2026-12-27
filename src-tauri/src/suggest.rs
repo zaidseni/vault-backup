@@ -1,4 +1,5 @@
-//! What Claude suggests (`claude.rs`), and what the owner answers to it.
+//! What Claude (`claude.rs`) or the app's own rules (`tidy.rs`) suggest, and
+//! what the owner answers to it.
 //!
 //! A suggestion is a list of files as they were when it was made: extra
 //! copies to erase, each with the copy that stays, or files to copy or move
@@ -29,7 +30,8 @@ CREATE TABLE IF NOT EXISTS suggestions (
     status TEXT NOT NULL DEFAULT 'open',
     created_at TEXT NOT NULL,
     decided_at TEXT,
-    left_out INTEGER NOT NULL DEFAULT 0
+    left_out INTEGER NOT NULL DEFAULT 0,
+    maker TEXT NOT NULL DEFAULT 'claude'
 );
 CREATE TABLE IF NOT EXISTS suggestion_files (
     suggestion_id INTEGER NOT NULL,
@@ -116,7 +118,7 @@ pub fn doubt(c: &Connection, l: &Location) -> Result<Option<String>> {
         return Ok(Some(format!("{} is part of a format that is not finished", l.name)));
     }
     if crate::gone::kept(c, &l.id)?.is_some() {
-        return Ok(Some(format!("the owner has to answer under Drives whether they moved or erased the files that are missing on {}", l.name)));
+        return Ok(Some(format!("the owner has to answer in the app whether they moved or erased the files that are missing on {}", l.name)));
     }
     let last: Option<String> = c.query_row("SELECT status FROM scans WHERE location_id = ?1 AND status <> 'running' ORDER BY id DESC LIMIT 1", params![l.id], |r| r.get(0)).optional()?;
     Ok(match last.as_deref() {
@@ -277,8 +279,8 @@ impl Ground {
         if i.seen.size == 0 || compare(&goes, &stays) == Proof::Different {
             return Ok(Some("the two are not the same file"));
         }
-        if !crate::keep::same_name(&i.at.1, &i.other.1) {
-            return Ok(Some("the copy that stays has another name; the owner decides that under Find, Duplicates"));
+        if !self.rule.same_name(&stays, &goes) {
+            return Ok(Some("the copy that stays has another name; the owner decides that in Files, Twice"));
         }
         if self.refused.contains(&at) || self.rule.chosen(&goes, &stays) {
             return Ok(Some("the owner chose to keep it"));
@@ -321,6 +323,11 @@ fn sift(c: &Connection, locs: &[Location], kind: Kind, items: Vec<Item>, but: i6
         let fits = |k: &str| locs.iter().any(|l| l.id == id && l.kind == k);
         if kind == Kind::Erase && !fits(roles::VAULT) {
             bail!("Extra copies are erased on vaults only; {} is not a vault.", l.name);
+        }
+        // Another place or name within the cloud folder is no copy to it.
+        let within = kind == Kind::Move && fits(roles::CLOUD) && items.iter().filter(|i| i.at.0 == id || i.other.0 == id).all(|i| i.at.0 == i.other.0);
+        if within {
+            continue;
         }
         if kind != Kind::Erase && items.iter().any(|i| i.other.0 == id) && !fits(roles::VAULT) && !fits(roles::STAGING) {
             bail!("Files go to a vault or the staging drive; {} is neither.", l.name);
@@ -374,22 +381,36 @@ fn line(s: &str, max: usize) -> String {
     if s.chars().count() <= max { s } else { s.chars().take(max - 1).chain(['\u{2026}']).collect() }
 }
 
-/// Put a suggestion before the owner. Nothing else changes.
+/// Put a suggestion of Claude's before the owner. Nothing else changes.
 pub fn make(c: &Connection, locs: &[Location], kind: Kind, title: &str, why: &str, items: Vec<Item>) -> Result<Taken> {
+    let open: i64 = c.query_row("SELECT COUNT(*) FROM suggestions WHERE status = 'open'", [], |r| r.get(0))?;
+    ensure!(open < MAX_OPEN, "{open} suggestions wait for the owner already. Let them decide, or take some back first.");
+    put(c, locs, kind, title, why, items, "claude")
+}
+
+/// What the app itself proposed and the owner has answered on the spot.
+pub fn decide(c: &Connection, locs: &[Location], kind: Kind, title: &str, why: &str, items: Vec<Item>, yes: bool) -> Result<Taken> {
+    let made = put(c, locs, kind, title, why, items, "app")?;
+    let done = if yes { agree(c, locs, made.id) } else { decline(c, made.id).map(|_| made.clone()) };
+    if done.is_err() {
+        take_back(c, made.id)?;
+    }
+    done
+}
+
+fn put(c: &Connection, locs: &[Location], kind: Kind, title: &str, why: &str, items: Vec<Item>, maker: &str) -> Result<Taken> {
     let title = line(title, 80);
     ensure!(!title.is_empty(), "A suggestion needs a title.");
     ensure!(!items.is_empty(), "No file fits this.");
     ensure!(items.len() <= MAX_FILES, "{} files are too many for one suggestion; make several of at most {MAX_FILES}.", items.len());
     let tx = c.unchecked_transaction()?;
-    let open: i64 = tx.query_row("SELECT COUNT(*) FROM suggestions WHERE status = 'open'", [], |r| r.get(0))?;
-    ensure!(open < MAX_OPEN, "{open} suggestions wait for the owner already. Let them decide, or take some back first.");
     let (items, mut taken) = sift(&tx, locs, kind, items, 0)?;
     if items.is_empty() {
         bail!("Nothing was suggested: {}.", told(&taken));
     }
     tx.execute(
-        "INSERT INTO suggestions(kind, title, why, status, created_at, left_out) VALUES(?1, ?2, ?3, 'open', ?4, 0)",
-        params![kind.as_str(), title, line(why, 240), db::now()],
+        "INSERT INTO suggestions(kind, title, why, status, created_at, left_out, maker) VALUES(?1, ?2, ?3, 'open', ?4, 0, ?5)",
+        params![kind.as_str(), title, line(why, 240), db::now(), maker],
     )?;
     taken.id = tx.last_insert_rowid();
     {
@@ -432,14 +453,20 @@ pub fn no_folder(folder: &str) -> String {
     format!("\"{folder}\" is not a folder files can go to.")
 }
 
-/// Files and whole folders, each into `folder` of a drive under its own name.
-pub fn copy_items(c: &Connection, sources: &[(String, String)], to: &str, folder: &str) -> Result<Vec<Item>> {
-    let folder = folder.replace('\\', "/").trim_matches('/').to_string();
-    let bad = |p: &str| p.is_empty() || p == "." || p == ".." || p.to_lowercase().starts_with(".vault-backup") || p.ends_with(['.', ' ']) || p.contains(['<', '>', ':', '"', '|', '?', '*']) || p.chars().any(char::is_control);
+/// A path files can go to, as the app writes them.
+pub fn clean_path(path: &str) -> Result<String> {
+    let path = path.replace('\\', "/").trim_matches('/').to_string();
+    let bad = |p: &str| p.is_empty() || p == "." || p == ".." || p.to_lowercase().starts_with(".vault-backup") || p.ends_with(['.', ' ']) || p.starts_with(' ') || p.contains(['<', '>', ':', '"', '|', '?', '*']) || p.chars().any(char::is_control);
     // Nor one that a scan passes over: files there would drop off the record.
     let skips = crate::scan::Excluder::new(&[])?;
     let skipped = |p: &str| p.split('/').scan(String::new(), |at, d| { *at = if at.is_empty() { d.into() } else { format!("{at}/{d}") }; Some(skips.is_excluded(at, d)) }).any(|x| x);
-    ensure!(!folder.is_empty() && !folder.split('/').any(bad) && !skipped(&folder), "{}", no_folder(&folder));
+    ensure!(!path.is_empty() && path.len() <= 220 && !path.split('/').any(bad) && !skipped(&path), "{}", no_folder(&path));
+    Ok(path)
+}
+
+/// Files and whole folders, each into `folder` of a drive under its own name.
+pub fn copy_items(c: &Connection, sources: &[(String, String)], to: &str, folder: &str) -> Result<Vec<Item>> {
+    let folder = clean_path(folder)?;
     let mut out = Vec::new();
     for (id, rel) in sources {
         let rel = rel.replace('\\', "/").trim_matches('/').to_string();
@@ -580,12 +607,12 @@ pub fn list(c: &Connection, locs: &[Location], agreed: i64) -> Result<Vec<Sugges
     let name = |id: &str| locs.iter().find(|l| l.id == id).map_or_else(|| "a removed drive".to_string(), |l| l.name.clone());
     let mut out: Vec<Suggestion> = c
         .prepare(
-            "SELECT id, kind, title, why, status, created_at, decided_at, left_out FROM suggestions WHERE status = 'open'
-             UNION ALL SELECT * FROM (SELECT id, kind, title, why, status, created_at, decided_at, left_out FROM suggestions WHERE status = 'declined' ORDER BY decided_at DESC)
-             UNION ALL SELECT * FROM (SELECT id, kind, title, why, status, created_at, decided_at, left_out FROM suggestions WHERE status = 'agreed' ORDER BY decided_at DESC LIMIT ?1)",
+            "SELECT id, kind, title, why, status, created_at, decided_at, left_out, maker FROM suggestions WHERE status = 'open'
+             UNION ALL SELECT * FROM (SELECT id, kind, title, why, status, created_at, decided_at, left_out, maker FROM suggestions WHERE status = 'declined' AND maker = 'claude' ORDER BY decided_at DESC)
+             UNION ALL SELECT * FROM (SELECT id, kind, title, why, status, created_at, decided_at, left_out, maker FROM suggestions WHERE status = 'agreed' AND maker = 'claude' ORDER BY decided_at DESC LIMIT ?1)",
         )?
         .query_map(params![agreed], |r| {
-            Ok(Suggestion { id: r.get(0)?, kind: r.get(1)?, title: r.get(2)?, why: r.get(3)?, status: r.get(4)?, created_at: r.get(5)?, decided_at: r.get(6)?, left_out: r.get(7)?, ..Default::default() })
+            Ok(Suggestion { id: r.get(0)?, kind: r.get(1)?, title: r.get(2)?, why: r.get(3)?, status: r.get(4)?, created_at: r.get(5)?, decided_at: r.get(6)?, left_out: r.get(7)?, maker: r.get(8)?, ..Default::default() })
         })?
         .collect::<rusqlite::Result<_>>()?;
     let mut st = c.prepare(

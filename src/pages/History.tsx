@@ -2,7 +2,7 @@ import { Fragment, useEffect, useMemo, useState } from "react";
 import { confirm } from "@tauri-apps/plugin-dialog";
 import { api, errorText, type Change, type Session } from "../api";
 import { actionLabel, formatBytes, formatCount, formatDate } from "../format";
-import { type Page, historyOf, type Store } from "../store";
+import { type Page, historyOf, PC, type Store } from "../store";
 import { FinishButton } from "../components/Finish";
 import { Empty, Help, PageHead } from "../components/ui";
 import { WorkList } from "../components/Work";
@@ -107,7 +107,7 @@ function Sessions({ store }: { store: Store }) {
     { label: "Changes", primary: true, title: "Every change of this session, one per row", onClick: () => openChanges(s) },
     { label: "Undo…", disabled: !undoable(s) || s.status === "running" || busy === s.id, title: "Put back what it replaced or erased and remove what it copied, newest first, as far as the trash allows", onClick: () => undo(s) },
     "-",
-    { label: "Open drive", onClick: () => { store.setFocusDrive(s.location_id); store.go("locations"); } },
+    { label: "Open drive", onClick: () => { store.show({ filter: "all", place: store.computers.some((c) => c.id === s.location_id) ? PC : s.location_id, path: null, query: "" }); } },
   ];
   return (
     <section>
@@ -156,7 +156,7 @@ function Sessions({ store }: { store: Store }) {
                             <dt>Waiting</dt><dd title="Changes that still need a drive that was not connected">{formatCount(s.waiting)}</dd>
                             <dt>Failed</dt><dd className={s.failed ? "warn" : ""}>{formatCount(s.failed)}</dd>
                             <dt>Finished</dt><dd>{s.finished_at ? `${formatDate(s.finished_at)} · ${duration(s.started_at, s.finished_at)}` : "running"}</dd>
-                            <dt>Drive</dt><dd><button className="link-btn" onClick={() => { store.setFocusDrive(s.location_id); store.go("locations"); }}>{s.location_name}</button></dd>
+                            <dt>Drive</dt><dd><button className="link-btn" onClick={() => { store.show({ filter: "all", place: s.location_id, path: null, query: "" }); }}>{s.location_name}</button></dd>
                           </dl>
                           <div className="row">
                             <button className="btn btn-sm" title="Every change of this session, one per row" onClick={() => openChanges(s)}>Changes</button>

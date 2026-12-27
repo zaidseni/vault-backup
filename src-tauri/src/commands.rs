@@ -282,9 +282,14 @@ pub fn make_dir(parent: String, name: String) -> CmdResult<String> {
 }
 
 #[tauri::command(async)]
-pub fn rename_path(app: AppHandle, path: String, new_name: String) -> CmdResult<String> {
+pub fn rename_path(app: AppHandle, state: State<AppState>, path: String, new_name: String) -> CmdResult<String> {
     ops::may_change(&app, Path::new(path.trim()))?;
-    crate::files::rename(&path, &new_name).map_err(err)
+    let to = crate::files::rename(&path, &new_name).map_err(err)?;
+    // The next scan would find out as well, but not always which file it was.
+    if let Err(e) = state.db.conn().and_then(|mut c| crate::names::on_disk(&mut c, &[(Path::new(path.trim()), Path::new(&to))])) {
+        eprintln!("{to}: the new name is not on record yet: {e}");
+    }
+    Ok(to)
 }
 
 /// To the trash of the registered location that holds the file (shown on
@@ -2176,6 +2181,49 @@ pub async fn folder_back_up(app: AppHandle, state: State<'_, AppState>, path: St
 #[tauri::command]
 pub async fn folder_follow(app: AppHandle, state: State<'_, AppState>, location_id: String, folder: String) -> CmdResult<Cleaning> {
     folder_do(app, &state, move |c, locs| crate::folders::follow(c, locs, &location_id, &folder)).await
+}
+
+/// The charts of Home and the wires of the map.
+#[tauri::command]
+pub async fn board(state: State<'_, AppState>) -> CmdResult<Board> {
+    folder_look(&state, |c, _| crate::board::view(c)).await
+}
+
+#[tauri::command]
+pub async fn tidy_view(state: State<'_, AppState>) -> CmdResult<TidyView> {
+    folder_look(&state, crate::tidy::view).await
+}
+
+#[tauri::command]
+pub async fn tidy_files(state: State<'_, AppState>, key: String) -> CmdResult<Vec<TidyFile>> {
+    folder_look(&state, move |c, locs| crate::tidy::files(c, locs, &key, 5000)).await
+}
+
+#[tauri::command]
+pub async fn tidy_set(state: State<'_, AppState>, settings: TidySettings) -> CmdResult<TidyView> {
+    folder_look(&state, move |c, locs| {
+        crate::tidy::set(c, &settings)?;
+        crate::tidy::view(c, locs)
+    })
+    .await
+}
+
+/// Yes or no to these files of one subfolder. Yes renames them now on the
+/// drives that are here, and on the others when they are back.
+#[tauri::command]
+pub async fn tidy_answer(app: AppHandle, state: State<'_, AppState>, key: String, picks: Vec<TidyPick>, yes: bool) -> CmdResult<Cleaning> {
+    folder_do(app, &state, move |c, locs| Ok(crate::tidy::answer(c, locs, &key, &picks, yes)?.1)).await
+}
+
+/// Yes to a suggested card. One that looks for certain files goes to the top,
+/// where a wider one cannot take them first.
+#[tauri::command(async)]
+pub fn accept_card(app: AppHandle, state: State<AppState>, id: String) -> CmdResult<()> {
+    let conn = state.db.conn().map_err(err)?;
+    crate::routines::accept(&conn, &id).map_err(err)?;
+    drop(conn);
+    ops::rebuild_plan(&app);
+    Ok(())
 }
 
 /// Files gone from a device are copied back to it.

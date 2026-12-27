@@ -405,7 +405,7 @@ export default function Review({ store, status, setStatus, routines, busy, act }
       <tr key={r.key} className="routine-group" {...common}>
         <td className="sel-col">{box(r, "Tick this routine's changes")}</td>
         <td colSpan={5}><span className="ellipsis" title={r.routine?.sentence}><b>{r.routine ? r.routine.name : "No longer in a routine"}</b>{r.routine && <span className="muted"> · {r.routine.sentence}</span>}</span></td>
-        <td className="rv-act">{r.routine && <button className="btn btn-sm btn-ghost" onClick={() => { store.setFocusRoutine(r.routine!.id); store.go("routines"); }}>Edit routine</button>}</td>
+        <td className="rv-act">{r.routine && <button className="btn btn-sm btn-ghost" onClick={() => { store.setFocusRoutine(r.routine!.id); store.planPage("map"); }}>Edit routine</button>}</td>
       </tr>
     );
     if (r.t === "bundle") return (

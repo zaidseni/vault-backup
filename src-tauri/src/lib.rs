@@ -1,5 +1,6 @@
 mod apply;
 mod approvals;
+mod board;
 mod claude;
 mod commands;
 mod compare;
@@ -36,6 +37,7 @@ mod library;
 mod locations;
 mod meter;
 mod models;
+mod names;
 mod news;
 #[cfg(test)]
 mod offline_tests;
@@ -56,6 +58,7 @@ mod stream;
 mod suggest;
 mod sync;
 mod trash;
+mod tidy;
 mod tray;
 mod triggers;
 mod twins;
@@ -214,6 +217,12 @@ pub fn run() {
             commands::folder_back_up,
             commands::folder_follow,
             commands::folder_put_back,
+            commands::board,
+            commands::tidy_view,
+            commands::tidy_files,
+            commands::tidy_set,
+            commands::tidy_answer,
+            commands::accept_card,
             commands::folder_keep_here,
             commands::dedup_again,
             commands::left_folders,

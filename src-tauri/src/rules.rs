@@ -4,6 +4,7 @@
 //! rules themselves live in `routines` since v6; `migrate_rules` moved the
 //! old `rules` rows there.
 
+use crate::names::VAULT_HAS_IT;
 use crate::models::*;
 use crate::{db, layout, library, roles, routines, AppState};
 use anyhow::{anyhow, Result};
@@ -93,8 +94,11 @@ pub fn device_report(conn: &Connection, locs: &[Location], device_id: &str) -> R
     let mut folders = Vec::new();
     // The whole drive, also what is not in a standard folder (yet).
     let (waiting_files, waiting_bytes): (i64, i64) = conn.query_row(
-        "SELECT COUNT(*), COALESCE(SUM(f.size), 0) FROM files f WHERE f.location_id = ?1 AND NOT EXISTS (
-            SELECT 1 FROM files v JOIN locations lv ON lv.id = v.location_id WHERE lv.kind = 'vault' AND v.rel_path = f.rel_path AND v.size = f.size)",
+        &format!(
+            "SELECT COUNT(*), COALESCE(SUM(d.size), 0) FROM files d WHERE d.location_id = ?1 AND NOT EXISTS (
+            SELECT 1 FROM files v JOIN locations lv ON lv.id = v.location_id WHERE lv.kind = 'vault' AND v.rel_path = d.rel_path AND v.size = d.size)
+            AND NOT {VAULT_HAS_IT}"
+        ),
         params![device_id],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
@@ -106,8 +110,11 @@ pub fn device_report(conn: &Connection, locs: &[Location], device_id: &str) -> R
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         let (wf, wb): (i64, i64) = conn.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(f.size), 0) FROM files f WHERE f.location_id = ?1 AND f.rel_path LIKE ?2 ESCAPE '\\' AND NOT EXISTS (
-                SELECT 1 FROM files v JOIN locations lv ON lv.id = v.location_id WHERE lv.kind = 'vault' AND v.rel_path = f.rel_path AND v.size = f.size)",
+            &format!(
+                "SELECT COUNT(*), COALESCE(SUM(d.size), 0) FROM files d WHERE d.location_id = ?1 AND d.rel_path LIKE ?2 ESCAPE '\\' AND NOT EXISTS (
+                SELECT 1 FROM files v JOIN locations lv ON lv.id = v.location_id WHERE lv.kind = 'vault' AND v.rel_path = d.rel_path AND v.size = d.size)
+                AND NOT {VAULT_HAS_IT}"
+            ),
             params![device_id, prefix],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;

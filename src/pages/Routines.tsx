@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, errorText, type Family, type Recommendation, type Routine, type RoutineInput, type RoutinePreview, type RoutineStats, type RoutineTemplate, type Settings as SettingsData } from "../api";
 import { dayLabel, formatBytes, formatCount, formatDate, formatMtime, timeAgo } from "../format";
 import { locationById, type Store } from "../store";
-import { Empty, Help, KindBadge, OnlineDot, PageHead } from "../components/ui";
+import { Empty, Help, PageHead } from "../components/ui";
 import { useContextMenu, type MenuItem } from "../components/desk";
 import Jobs from "./Jobs";
 
@@ -11,8 +11,8 @@ import Jobs from "./Jobs";
    suggests one per standard folder it finds on a device; you accept, edit
    or leave the folder out. */
 
-const STANDARD = ["Music", "Documents", "Pictures", "Movies", "Videos", "Others", "Unprocessed"];
-const FAMILIES: { key: Family; label: string }[] = [
+const STANDARD = ["Music", "Documents", "Pictures", "Movies", "Videos", "Software", "Others", "Unprocessed"];
+export const FAMILIES: { key: Family; label: string }[] = [
   { key: "photos", label: "Photos" },
   { key: "video", label: "Video" },
   { key: "audio", label: "Audio" },
@@ -147,8 +147,6 @@ export default function Routines({ store }: { store: Store }) {
     }
   };
 
-  const accept = (r: Routine) => act(() => api.saveRoutine({ ...toInput(r), enabled: true }), `${r.scope.folder} on ${r.scope_name} goes to ${r.target_name ?? "the chosen vault"}.`);
-  const leaveOut = (r: Routine) => act(() => api.dismissSuggestion(r.id), `${r.scope.folder} on ${r.scope_name} is left out of backups.`);
   const run = (r: Routine) =>
     act(async () => {
       const res = await api.runRoutine(r.id);
@@ -194,7 +192,7 @@ export default function Routines({ store }: { store: Store }) {
   return (
     <div className="page">
       {ctx.menu}
-      <PageHead title="Routines" help={<>A routine is one standing instruction, read as a sentence: <i>Keep everything in Pictures on PHONE on Big vault, when connected, asking first.</i> The list is read top to bottom; the first routine that matches a file decides. <b>Keep</b> copies to a vault, <b>Skip</b> leaves files out, <b>Prefer</b> picks the vault, <b>Also in the cloud</b> adds a second copy to the cloud folder, <b>Erase</b> removes old files after a delay. The app suggests a Keep for every folder it finds on a device. Nothing runs without the drives it needs, and a routine that asks first puts its changes in <b>Changes</b> for you to approve.</>}>
+      <PageHead title="Routines" help={<>A routine is one standing instruction, read as a sentence: <i>Keep everything in Pictures on PHONE on Big vault, when connected, asking first.</i> The list is read top to bottom; the first routine that matches a file decides. <b>Keep</b> copies to a vault, <b>Skip</b> leaves files out, <b>Prefer</b> picks the vault, <b>Also in the cloud</b> adds a second copy to the cloud folder, <b>Erase</b> removes old files after a delay. The app suggests a Keep for every folder it finds on a device. Nothing runs without the drives it needs, and a routine that asks first puts its changes under <b>Every change</b> for you to approve.</>}>
         <button className="btn btn-primary" onClick={() => setPicking(true)}>+ Routine</button>
       </PageHead>
 
@@ -204,37 +202,13 @@ export default function Routines({ store }: { store: Store }) {
             <div className="muted">Loading…</div>
           ) : (
             <>
-              {suggested.length > 0 && (
-                <section>
-                  <div className="section-head"><div className="row"><h2>Suggested</h2><Help>Folders found on your devices that no routine covers yet. Accept the suggestion, change its vault first, or leave the folder out of backups.</Help></div></div>
-                  <div className="list">
-                    {suggested.map((r) => {
-                      const st = stats[r.id];
-                      return (
-                        <div key={r.id} className="card rule-card">
-                          <div className="card-head">
-                            <SuggestionTitle r={r} store={store} />
-                            <span className="row" style={{ marginLeft: "auto" }}>
-                              <button className="btn btn-sm btn-ghost" disabled={busy} title="A Skip routine for this folder" onClick={() => leaveOut(r)}>Leave out</button>
-                              <button className="btn btn-sm" disabled={busy} onClick={() => setEditing(toInput(r))}>Edit</button>
-                              <button className="btn btn-sm btn-primary" disabled={busy || !r.action.target_location_id} onClick={() => accept(r)}>Accept</button>
-                            </span>
-                          </div>
-                          <div className="small muted">{r.reason}. {st ? waitingText(st) : ""}</div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </section>
-              )}
-
               <section>
                 <div className="section-head"><div className="row"><h2>Routines</h2><Help>In the order the planner reads them. The switch pauses a routine without losing it; right-click a row for every command, double-click to edit.</Help></div><span className="small muted">{listed.length === 0 ? "" : `${listed.length} · read top to bottom`}</span></div>
                 {listed.length === 0 ? (
                   devices.length === 0 && suggested.length === 0 ? (
                     <Empty title="No routine yet">Scan a device with a “to Backup” folder and the app suggests one per folder, or add one with + Routine.</Empty>
                   ) : (
-                    <div className="small muted">No routine yet{suggested.length > 0 ? "; the suggestions above are waiting." : "."}</div>
+                    <div className="small muted">No routine yet{suggested.length > 0 ? "; the suggestions wait on the map." : "."}</div>
                   )
                 ) : (
                   <table className="table compact routines">
@@ -250,7 +224,7 @@ export default function Routines({ store }: { store: Store }) {
                           <tr key={r.id} className={`pick ${off ? "muted" : ""}`} onContextMenu={(e) => ctx.open(e, menuFor(r))} onDoubleClick={() => setEditing(toInput(r))}>
                             <td className="sel-col"><input type="checkbox" checked={r.status === "active" && r.enabled} disabled={busy} title={r.status === "paused" ? "Paused: switch on" : "On: switch off"} onChange={() => pause(r)} /></td>
                             <td>
-                              <div className="row nowrap"><span className="name" title={r.name} style={{ "--name-w": "260px" } as React.CSSProperties}>{r.name}</span>{r.shadowed_by && <span className="badge badge-warn" title={`Never reached: "${r.shadowed_by}" above it matches the same files first`}>shadowed</span>}{r.paused_reason && <span className="badge badge-ignored" title={r.paused_reason}>waiting</span>}</div>
+                              <div className="row nowrap"><span className="name" title={r.name} style={{ "--name-w": "260px" } as React.CSSProperties}>{r.name}</span>{r.paused_reason && <span className="badge badge-ignored" title={r.paused_reason}>waiting</span>}</div>
                               <div className="small muted routine-line" title={r.sentence}>{r.sentence}</div>
                             </td>
                             <td className="right nowrap small" title={st ? `${formatCount(st.files)} files on the last scans` : "counting…"}>
@@ -316,13 +290,7 @@ export default function Routines({ store }: { store: Store }) {
   );
 }
 
-function waitingText(st: RoutineStats): string {
-  if (st.files === 0) return "Nothing in this folder right now.";
-  if (st.waiting_files === 0) return `${formatCount(st.files)} files, all on a vault already.`;
-  return `${formatCount(st.waiting_files)} of ${formatCount(st.files)} files (${formatBytes(st.waiting_bytes)}) are not on a vault yet.`;
-}
-
-function triggerWords(r: Routine): string {
+export function triggerWords(r: Routine): string {
   if (r.action.kind === "skip") return "always";
   switch (r.trigger.kind) {
     case "connected": return "when connected";
@@ -334,25 +302,13 @@ function triggerWords(r: Routine): string {
   }
 }
 
-function SuggestionTitle({ r, store }: { r: Routine; store: Store }) {
-  const device = r.scope.location_id ? locationById(store, r.scope.location_id) : undefined;
-  const vault = r.action.target_location_id ? locationById(store, r.action.target_location_id) : undefined;
-  return (
-    <span className="rule-title">
-      <b>{r.scope.folder}</b> <span className="muted">on</span> <OnlineDot online={!!device?.online} /> {r.scope_name} {device && <KindBadge kind={device.kind} />}
-      <span className="muted"> → </span>
-      {vault ? <><OnlineDot online={vault.online} /> <b>{vault.name}</b> <KindBadge kind={vault.kind} /></> : <span className="warn">no vault yet</span>}
-    </span>
-  );
-}
-
 export function toInput(r: Routine): RoutineInput {
   return { id: r.id, name: r.name, enabled: r.enabled, scope: { ...r.scope }, match: { ...r.match }, action: { ...r.action }, trigger: { ...r.trigger }, ask_first: r.ask_first };
 }
 
 // ------------------------------------------------------------- templates
 
-function TemplatePicker({ store, close, pick }: { store: Store; close: () => void; pick: (input: RoutineInput) => void }) {
+export function TemplatePicker({ store, close, pick }: { store: Store; close: () => void; pick: (input: RoutineInput) => void }) {
   const [templates, setTemplates] = useState<RoutineTemplate[] | null>(null);
   useEffect(() => {
     api.routineTemplates().then(setTemplates).catch((e) => { store.toast(errorText(e), "error"); setTemplates([]); });
@@ -408,7 +364,7 @@ function normalise(input: RoutineInput): Draft {
 }
 
 /** Four clause rows (Where, Which, Do, When) with a live preview of the heaviest matches; Enter saves, Esc closes. */
-function Editor({ store, input, busy, close, save }: { store: Store; input: RoutineInput; busy: boolean; close: () => void; save: (input: RoutineInput) => Promise<void> }) {
+export function Editor({ store, input, busy, close, save }: { store: Store; input: RoutineInput; busy: boolean; close: () => void; save: (input: RoutineInput) => Promise<void> }) {
   const [d, setD] = useState<Draft>(() => normalise(input));
   const [preview, setPreview] = useState<RoutinePreview | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
@@ -620,8 +576,8 @@ function Editor({ store, input, busy, close, save }: { store: Store; input: Rout
               </select>
               {d.trigger.kind === "at_time" && <input type="time" className="inline" value={d.trigger.time ?? "02:00"} onChange={(e) => setTrigger({ time: e.target.value })} />}
               {d.trigger.kind === "low_space" && <span className="row nowrap small"><input className="inline num" value={d.trigger.under_gb ?? ""} onChange={(e) => setTrigger({ under_gb: Number(e.target.value.replace(/\D/g, "")) || null })} /><span className="muted">GB</span></span>}
-              <label className="row nowrap small" title={mustAsk ? "To erase without asking, set Which → copies to “already on a vault”" : undefined}><input type="checkbox" disabled={mustAsk} checked={mustAsk || (d.ask_first ?? true)} onChange={(e) => set({ ask_first: e.target.checked })} /> ask first {mustAsk ? "(needed: it may take the only copy)" : "(its changes wait in Changes)"}</label>
-              <Help>Without asking, the changes start by themselves at that moment, once the drives they need are connected and free. A backup day you miss is made up for within the week; a set time, later the same day. Asking first, they wait in Changes, and a set time or low space sends a reminder. Erased files go to the same drive's trash, so space comes back when you empty it; without asking, a routine erases at most 5,000 files or 50 GB a day.</Help>
+              <label className="row nowrap small" title={mustAsk ? "To erase without asking, set Which → copies to “already on a vault”" : undefined}><input type="checkbox" disabled={mustAsk} checked={mustAsk || (d.ask_first ?? true)} onChange={(e) => set({ ask_first: e.target.checked })} /> ask first {mustAsk ? "(needed: it may take the only copy)" : "(its changes wait under Every change)"}</label>
+              <Help>Without asking, the changes start by themselves at that moment, once the drives they need are connected and free. A backup day you miss is made up for within the week; a set time, later the same day. Asking first, they wait under Every change, and a set time or low space sends a reminder. Erased files go to the same drive's trash, so space comes back when you empty it; without asking, a routine erases at most 5,000 files or 50 GB a day.</Help>
             </div>
           </div>}
         </div>

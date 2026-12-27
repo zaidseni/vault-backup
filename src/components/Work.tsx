@@ -150,7 +150,7 @@ export function allWork(store: Store): Work[] {
     const key = `format:${r.id}`;
     if (out.some((w) => w.key === key)) continue;
     const still = r.state === "ready" ? "Type its name to format it" : r.state === "short" ? `${formatCount(r.left_files)} file${r.left_files === 1 ? "" : "s"} exist only on it` : r.state === "back" && r.keep ? "Its files are on the other drive" : "Not finished";
-    out.push({ key, title: `Format of ${r.name}`, still, needs: true, paused: false, done: false, ok: false, doing: "", part: null, counts: "", file: "", filePart: null, rate: 0, left: "", pausable: false, messages: [], open: () => { store.setFocusDrive(r.location_id); store.go("locations"); } });
+    out.push({ key, title: `Format of ${r.name}`, still, needs: true, paused: false, done: false, ok: false, doing: "", part: null, counts: "", file: "", filePart: null, rate: 0, left: "", pausable: false, messages: [], open: () => { store.show({ place: r.location_id }); } });
   }
   const rank = (w: Work) => (w.done ? 3 : w.needs ? 0 : w.still ? 2 : 1);
   return out.map((w, i) => [w, i] as const).sort((a, b) => rank(a[0]) - rank(b[0]) || a[1] - b[1]).map(([w]) => w);

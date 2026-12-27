@@ -404,6 +404,7 @@ fn run_transfer(app: &AppHandle, key: &str, t: &Transfer, opts: &EngineOptions, 
     // Every folder of a selected folder is created at the destination, so
     // empty ones survive a copy or a cross-drive move.
     let mut dirs_to_make: Vec<PathBuf> = Vec::new();
+    let mut moved = Moved { app, list: Vec::new(), since: std::time::Instant::now() };
     for s in &t.sources {
         if cancel.load(Ordering::Relaxed) {
             return Err(Cancelled.into());
@@ -420,6 +421,7 @@ fn run_transfer(app: &AppHandle, key: &str, t: &Transfer, opts: &EngineOptions, 
             if t.is_move && same_file_case_change(&drive_root(&sp), &dest_root) && !dest.join(name).exists() {
                 match fs::rename(&sp, dest.join(name)) {
                     Ok(()) => {
+                        moved.push(&sp, &dest.join(name));
                         prog.copied += 1;
                         continue;
                     }
@@ -512,6 +514,7 @@ fn run_transfer(app: &AppHandle, key: &str, t: &Transfer, opts: &EngineOptions, 
                 let _ = fs::create_dir_all(parent);
             }
             if fs::rename(&it.src, &it.dst).is_ok() {
+                moved.push(&it.src, &it.dst);
                 prog.copied += 1;
                 prog.files_done += 1;
                 prog.bytes_done += it.size;
@@ -674,6 +677,40 @@ fn run_transfer(app: &AppHandle, key: &str, t: &Transfer, opts: &EngineOptions, 
 }
 
 /// Quick-scan every registered location a transfer touched.
+/// The record follows what was moved; the scan afterwards would not always
+/// know which file it was. Many at a time: each write asks for all drives.
+struct Moved<'a> {
+    app: &'a AppHandle,
+    list: Vec<(PathBuf, PathBuf)>,
+    since: std::time::Instant,
+}
+
+impl Moved<'_> {
+    fn push(&mut self, from: &Path, to: &Path) {
+        self.list.push((from.into(), to.into()));
+        if self.list.len() >= 500 || self.since.elapsed().as_secs() >= 2 {
+            self.write();
+        }
+    }
+
+    fn write(&mut self) {
+        self.since = std::time::Instant::now();
+        let list = std::mem::take(&mut self.list);
+        if list.is_empty() {
+            return;
+        }
+        if let Err(e) = self.app.state::<crate::AppState>().db.conn().and_then(|mut c| crate::names::on_disk(&mut c, &list)) {
+            eprintln!("{} moves are not on record yet: {e}", list.len());
+        }
+    }
+}
+
+impl Drop for Moved<'_> {
+    fn drop(&mut self) {
+        self.write();
+    }
+}
+
 fn rescan_touched(app: &AppHandle, t: &Transfer) {
     let mut touched: Vec<String> = vec![t.dest_dir.clone()];
     touched.extend(t.sources.iter().cloned());

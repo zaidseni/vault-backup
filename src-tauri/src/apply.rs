@@ -308,7 +308,7 @@ fn move_within(conn: &rusqlite::Connection, a: &Action, loc: &Location, was: &Se
         }
         return Err(e.into());
     }
-    db::delete_file(conn, &loc.id, &a.source_rel)?;
+    crate::names::record(conn, &loc.id, &a.source_rel, &a.target_rel)?;
     db::upsert_file(conn, &loc.id, &a.target_rel, was.size, was.mtime, was.hash.as_deref(), &db::now())?;
     drop_empty_folders(root, &a.source_rel);
     Ok(in_way.is_some())
@@ -542,6 +542,9 @@ fn apply_inner(
     if !cancel.load(Ordering::Relaxed) {
         let needed: u64 = tasks.iter().map(|t| t.size.max(0) as u64).sum();
         engine::check_free_space(root, needed)?;
+        // What is higher on the map goes first; the rest keeps its order.
+        let place: HashMap<String, i64> = conn.prepare("SELECT id, position FROM routines")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        tasks.sort_by_key(|t| t.tag.action.routine_id.as_ref().and_then(|id| place.get(id)).copied().unwrap_or(i64::MAX));
     }
     let base_bytes = prog.bytes_done;
     let moved = crate::meter::Meter::default();
@@ -565,6 +568,7 @@ fn apply_inner(
                     let hash = c.hash.as_deref();
                     db::upsert_file(&conn, &vault.id, &a.target_rel, o.tag.size, o.tag.mtime, hash, &seen)
                         .and_then(|_| db::upsert_file(&conn, &o.tag.source_id, &a.source_rel, o.tag.size, o.tag.mtime, hash, &seen))
+                        .and_then(|_| crate::names::copied(&conn, (&o.tag.source_id, &a.source_rel), (&vault.id, &a.target_rel)))
                         .and_then(|_| {
                             // A twin that appeared during the copy is caught
                             // by the trash step, like any other change.

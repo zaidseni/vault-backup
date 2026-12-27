@@ -10,6 +10,7 @@
 use crate::db;
 use crate::layout;
 use crate::library::top_folder;
+use crate::names::Was;
 use anyhow::Result;
 use rusqlite::{params, Connection};
 use std::cmp::Reverse;
@@ -85,6 +86,11 @@ fn names_of(rel: &str) -> Vec<String> {
     std::iter::successors(Some(stem), |s| copy_of(s)).map(|s| ext.map_or(s.to_string(), |e| format!("{s}.{e}"))).collect()
 }
 
+/// Has this name the mark of a copy?
+pub fn is_marked(rel: &str) -> bool {
+    names_of(rel).len() > 1
+}
+
 /// Do these two have one name, but for the mark of a copy? ("x (1)" is a copy
 /// of "x"; "x (1)" and "x (2)" alone may be two numbers.) The same content
 /// under another name may be on purpose (a form saved for the next one, a scan
@@ -95,15 +101,18 @@ pub fn same_name(a: &str, b: &str) -> bool {
     a.contains(&b[0]) || b.contains(&a[0])
 }
 
-/// The copies of one content, by name: each with the one it is a copy of. Two
-/// in a group may still have two names; only one of them has the plain one.
-pub fn by_name(copies: &[Copy]) -> Vec<Vec<Copy>> {
-    let mut list: Vec<(Vec<String>, &Copy)> = copies.iter().map(|c| (names_of(&c.rel), c)).collect();
+/// The copies of one content, by name: each with the one it is a copy of, or
+/// was called like. Two in a group may still have two names; only one of them
+/// has the plain one.
+pub fn by_name(copies: &[Copy], was: &Was) -> Vec<Vec<Copy>> {
+    let mut list: Vec<(Vec<String>, &Copy)> =
+        copies.iter().map(|c| (names_of(&c.rel).into_iter().chain(was.of(&c.location_id, &c.rel).iter().rev().map(|w| names_of(w).swap_remove(0))).collect(), c)).collect();
     list.sort_by_key(|(n, _)| n.len());
     let mut out: Vec<(String, Vec<Copy>)> = Vec::new();
     for (names, c) in list {
-        match out.iter_mut().find(|(n, _)| names.contains(n)) {
-            Some((_, l)) => l.push(c.clone()),
+        // The name it has comes before those it had.
+        match names.iter().find_map(|n| out.iter().position(|(o, _)| o == n)) {
+            Some(i) => out[i].1.push(c.clone()),
             None => out.push((names[0].clone(), vec![c.clone()])),
         }
     }
@@ -147,6 +156,8 @@ pub struct Keep {
     both_files: HashSet<(Spot, Spot)>,
     /// Folders whose copies are there on purpose, with all that is in them.
     left: Vec<Spot>,
+    /// The names files had before.
+    pub was: Was,
 }
 
 /// The fullest vault that still has its headroom comes first, then those
@@ -203,6 +214,7 @@ impl Keep {
             both: both.into_iter().flat_map(|(a, x, b, y)| [(b.clone(), y.clone(), a.clone(), x.clone()), (a, x, b, y)]).collect(),
             both_files: spots(c, "SELECT keep_location_id, keep_rel, other_location_id, other_rel FROM keep_files WHERE fetch = 2")?.into_iter().flat_map(|(a, b)| [(b.clone(), a.clone()), (a, b)]).collect(),
             left: left.into_iter().map(|p| (p.0, p.1)).collect(),
+            was: Was::load(c)?,
         })
     }
 
@@ -271,9 +283,25 @@ impl Keep {
         (assigned, Reverse(place), !unprocessed, count, room, Reverse(c.rel.len()), if self.newest { c.mtime } else { -c.mtime }, Reverse((&c.location_id, &c.rel)))
     }
 
-    /// The copy the app recommends, whatever the owner has chosen.
+    /// Two copies of one content: as far as names go, may `goes` go for `stays`?
+    pub fn same_name(&self, stays: &Copy, goes: &Copy) -> bool {
+        self.was.same_name(&stays.location_id, &stays.rel, &goes.rel)
+    }
+
+    /// The copy the app recommends, whatever the owner has chosen. One that
+    /// was renamed stays before those that still have the old name.
     pub fn recommend(&self, copies: &[Copy]) -> Option<usize> {
-        (0..copies.len()).max_by(|a, b| self.rank(&copies[*a]).cmp(&self.rank(&copies[*b])))
+        let mut best = (0..copies.len()).max_by(|a, b| self.rank(&copies[*a]).cmp(&self.rank(&copies[*b])))?;
+        for _ in 0..copies.len() {
+            let newer = (0..copies.len())
+                .filter(|i| self.was.called(&copies[*i].location_id, &copies[*i].rel, &copies[best].rel).is_some() && self.was.called(&copies[best].location_id, &copies[best].rel, &copies[*i].rel).is_none())
+                .max_by(|a, b| self.rank(&copies[*a]).cmp(&self.rank(&copies[*b])));
+            match newer {
+                Some(i) => best = i,
+                None => break,
+            }
+        }
+        Some(best)
     }
 
     /// The copy that stays, by its place in `copies`.

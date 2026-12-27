@@ -6,12 +6,13 @@ use anyhow::Result;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const STANDARD_FOLDERS: [&str; 7] = [
+pub const STANDARD_FOLDERS: [&str; 8] = [
     "Music",
     "Documents",
     "Pictures",
     "Movies",
     "Videos",
+    "Software",
     "Others",
     "Unprocessed",
 ];
@@ -176,7 +177,7 @@ mod tests {
         fs::create_dir_all(root.join("documents")).unwrap();
         fs::write(root.join("Unprocessed-placeholder"), b"").unwrap();
         let report = ensure_device(&root).unwrap();
-        assert_eq!(report.created.len(), 6, "documents already existed (case-insensitive)");
+        assert_eq!(report.created.len(), 7, "documents already existed (case-insensitive)");
         let mut moved = report.moved.clone();
         moved.sort();
         assert_eq!(moved, vec!["Random Stuff", "Unprocessed-placeholder", "loose.pdf"]);
@@ -190,7 +191,7 @@ mod tests {
         let vault = dir.join("vault");
         fs::create_dir_all(vault.join("Old Backup 2019")).unwrap();
         let r = ensure_root_folders(&vault).unwrap();
-        assert_eq!(r.created.len(), 7);
+        assert_eq!(r.created.len(), 8);
         assert!(r.moved.is_empty() && vault.join("Old Backup 2019").exists());
         // Cloud folders only get Documents.
         let cloud = dir.join("cloud");

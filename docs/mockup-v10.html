@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Vault Backup v10 mock-up</title>
+<meta name="claude:search" content="Clickable mock-up of a simpler Vault Backup desktop app with three places: Home with charts and one next step, Files as the only file list, and Plan as a map from sources to kinds of files to drives. All data is invented.">
+<style>
+:root{color-scheme:light dark;
+--bg:light-dark(#f4f4f2,#121316);--card:light-dark(#fff,#1b1d21);--side:light-dark(#ebebe8,#17181c);--line:light-dark(#dcdcd8,#2d3036);--ink:light-dark(#17181b,#eeeef0);--dim:light-dark(#62656c,#9ea2ab);--hover:light-dark(#efefec,#24272c);
+--blue:light-dark(#1f6fcc,#4a9bf0);--on:light-dark(#fff,#0d1015);--pick:light-dark(#e2edfb,#1c2f47);
+--safe:light-dark(#12924a,#2fb968);--wait:light-dark(#7d9cc0,#6687ad);--not:light-dark(#eea51a,#e2a02a);--gone:light-dark(#cf3436,#ef6262);
+--docs:light-dark(#00a884,#00a888);--photos:light-dark(#257de0,#338ced);--videos:light-dark(#ee7fac,#e24d8b);--music:light-dark(#6a4ce2,#9887ef);--rest:light-dark(#8b8e95,#8b8f98)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--ink);font:14px/1.45 "Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;overflow:hidden}
+button,input,select{font:inherit;color:inherit}
+button{background:none;border:0;cursor:pointer;padding:0;text-align:inherit}
+:focus-visible{outline:2px solid var(--blue);outline-offset:2px;border-radius:6px}
+svg.i{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round;flex:none}
+#app{display:grid;grid-template-columns:212px minmax(0,1fr);height:100%}
+/* side */
+aside#side{background:var(--side);border-right:1px solid var(--line);padding:16px 10px;display:flex;flex-direction:column;gap:2px;overflow:auto}
+.brand{display:flex;align-items:center;gap:10px;font-weight:650;padding:0 8px 16px;font-size:15px}
+.nav{display:flex;align-items:center;gap:11px;padding:9px 10px;border-radius:8px;font-size:15px;width:100%}
+.nav:hover{background:var(--hover)}.nav.on{background:var(--card);font-weight:600;box-shadow:0 1px 2px #0002}
+.side-h{color:var(--dim);font-size:13px;padding:20px 10px 6px}
+.place{display:grid;grid-template-columns:18px 1fr auto;align-items:center;gap:3px 10px;padding:7px 10px;border-radius:8px;width:100%}
+.place:hover{background:var(--hover)}.place.on{background:var(--card);box-shadow:0 1px 2px #0002}
+.place .bar{grid-column:2/4}.place.off{color:var(--dim)}
+.tag{font-size:12px;color:var(--dim)}
+.bar{display:flex;gap:2px;height:4px;border-radius:4px;overflow:hidden;background:var(--line)}
+.bar i{display:block}
+.push{margin-top:auto;padding-top:14px}
+/* main */
+main{display:flex;flex-direction:column;height:100%;overflow:hidden}
+.top{display:flex;align-items:center;gap:14px;padding:16px 26px 12px;flex:none}
+h1{font-size:24px;line-height:1.15;margin:0;font-weight:650;letter-spacing:-.01em}
+.top .grow{flex:1}
+.find{display:flex;align-items:center;gap:8px;background:var(--card);border:1px solid var(--line);border-radius:9px;padding:0 11px;width:min(320px,45%);color:var(--dim)}
+.find input{border:0;background:none;outline:0;padding:9px 0;width:100%;color:var(--ink)}
+#view{flex:1;overflow:auto;padding:4px 26px 26px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;border-radius:9px;padding:9px 16px;border:1px solid var(--line);background:var(--card);font-weight:600;white-space:nowrap}
+.btn:hover{background:var(--hover)}.btn.go{background:var(--blue);color:var(--on);border-color:transparent}.btn.go:hover{filter:brightness(1.08)}
+.btn.big{padding:12px 24px;font-size:16px}.btn[disabled]{opacity:.45;cursor:default}
+.quiet{color:var(--dim);font-weight:500;padding:9px 10px;border-radius:9px}.quiet:hover{color:var(--ink);background:var(--hover)}
+/* home */
+.hero{display:grid;grid-template-columns:260px minmax(0,1fr);overflow:hidden}
+.ring{display:grid;place-items:center;padding:22px;position:relative;border-right:1px solid var(--line)}
+.ring svg{width:196px;height:196px}
+.ring div{position:absolute;text-align:center}.ring b{display:block;font-size:42px;line-height:1;font-weight:650;letter-spacing:-.02em}
+.next{padding:28px 32px;display:flex;flex-direction:column;justify-content:center;gap:6px;min-height:246px}
+.next h2{font-size:27px;line-height:1.15;margin:0;font-weight:650;letter-spacing:-.01em;text-wrap:balance}
+.next p{margin:0 0 16px;color:var(--dim);font-size:16px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.prog{height:10px;border-radius:9px;background:var(--line);overflow:hidden;margin:6px 0 16px}.prog i{display:block;height:100%;background:var(--blue);width:0;transition:width .25s linear}
+.queue{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px;margin:12px 0 22px}
+.q{display:flex;gap:11px;align-items:center;padding:12px 14px;width:100%}
+.q:hover{border-color:var(--dim)}.q b{display:block;font-weight:600;line-height:1.25}.q small{color:var(--dim);font-size:13px}
+.badge{width:34px;height:34px;border-radius:9px;display:grid;place-items:center;flex:none;color:#fff}
+.two{display:grid;grid-template-columns:1.25fr 1fr;gap:12px}
+.box{padding:18px 20px}.box h3{margin:0 0 14px;font-size:15px;font-weight:600;display:flex;justify-content:space-between;gap:8px}.box h3 span{color:var(--dim);font-weight:400}
+.k{display:grid;grid-template-columns:96px minmax(0,1fr) 66px;gap:12px;align-items:center;padding:7px 6px;width:100%;border-radius:7px}.k:hover{background:var(--hover)}
+.k .bar{height:14px;border-radius:4px;background:none}.k .bar i{border-radius:3px}.k span:last-child{text-align:right;color:var(--dim)}
+.key{display:flex;gap:16px;flex-wrap:wrap;color:var(--dim);font-size:13px;margin-top:12px}.key i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:6px}
+.cols{display:flex;align-items:flex-end;gap:7px;height:150px;border-bottom:1px solid var(--line)}
+.cols button{flex:1;height:100%;display:flex;align-items:flex-end}.cols i{display:block;width:100%;max-width:26px;margin:auto auto 0;background:var(--photos);border-radius:4px 4px 0 0}.cols button:hover i{filter:brightness(1.15)}
+.axis{display:flex;justify-content:space-between;color:var(--dim);font-size:13px;margin-top:6px}
+/* files + plan with one side panel */
+.split{display:grid;grid-template-columns:minmax(0,1fr) 296px;gap:14px;align-items:start}
+.panel{padding:20px;position:sticky;top:0}
+.panel h2{margin:0 0 2px;font-size:19px;line-height:1.25;font-weight:650;overflow-wrap:anywhere}.panel p{margin:0 0 14px;color:var(--dim)}
+.panel .btn{width:100%;margin-top:8px}.panel h4{margin:18px 0 6px;font-size:13px;font-weight:500;color:var(--dim)}
+.copy{display:flex;align-items:center;gap:9px;padding:6px 0}.copy .st{margin-left:auto;color:var(--dim);font-size:13px}
+.acts{display:grid;margin:14px -8px 0;border-top:1px solid var(--line);padding-top:8px}.acts button{display:flex;gap:10px;align-items:center;padding:8px;border-radius:8px}.acts button:hover{background:var(--hover)}
+.chips{display:flex;gap:7px;flex-wrap:wrap;margin-bottom:12px}
+.chip{display:inline-flex;gap:7px;align-items:center;padding:6px 13px;border-radius:99px;border:1px solid var(--line);background:var(--card)}.chip span{color:var(--dim)}
+.chip:hover{border-color:var(--dim)}.chip.on{background:var(--ink);color:var(--bg);border-color:var(--ink)}.chip.on span{color:inherit;opacity:.7}
+.list{overflow:hidden}
+.f{display:grid;grid-template-columns:22px minmax(0,1.6fr) minmax(90px,1fr) 92px 74px;gap:12px;align-items:center;padding:0 16px;min-height:44px;border-top:1px solid var(--line);width:100%;cursor:pointer}
+.f:first-child{border-top:0}.f:hover{background:var(--hover)}.f.on{background:var(--pick)}.f.h{min-height:34px;color:var(--dim);font-size:13px;cursor:default;background:none}
+.f .nm{display:flex;gap:10px;align-items:center;overflow:hidden}.f .nm span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.f .nm small{color:var(--dim)}
+.f .r{text-align:right;color:var(--dim)}.f .bar{height:8px}
+.f input,.sw input{width:16px;height:16px;accent-color:var(--blue);margin:0}
+.dots{display:flex;gap:4px}.dot{width:24px;height:22px;border-radius:6px;font-size:11px;font-weight:650;display:grid;place-items:center;border:1px solid var(--line);background:var(--bg)}.dot.off{opacity:.5;border-style:dashed}
+.note{padding:12px 16px;color:var(--dim);border-top:1px solid var(--line)}
+/* plan */
+.map{position:relative;padding:18px;display:grid;grid-template-columns:138px minmax(176px,1fr) 146px;gap:0 clamp(52px,5vw,120px);min-width:590px}
+.map svg.wires{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+.map h3{margin:0 0 10px;font-size:13px;color:var(--dim);font-weight:500}
+.col{display:flex;flex-direction:column;gap:12px;position:relative}.col.mid{gap:9px}
+.col.ends{justify-content:space-around;flex:1}
+.colw{display:flex;flex-direction:column}
+.node{background:var(--card);border:1px solid var(--line);border-radius:11px;padding:11px 12px;display:flex;gap:10px;align-items:center;position:relative;width:100%}
+.node b{display:block;font-weight:600;line-height:1.2}.node small{color:var(--dim);font-size:13px;display:block}
+.node.kind{cursor:grab;padding-left:8px;touch-action:none}.node.kind.on{border-color:var(--blue);box-shadow:0 0 0 2px var(--pick)}.node.kind:hover{border-color:var(--dim)}
+.node.drag{opacity:.4}.node.over{border-top:3px solid var(--blue)}.node.drop{border-color:var(--blue);box-shadow:0 0 0 3px var(--pick)}
+.num{width:22px;height:22px;border-radius:6px;display:grid;place-items:center;font-size:12px;font-weight:700;color:#fff;flex:none}
+.port{position:absolute;right:-9px;top:50%;margin-top:-9px;width:18px;height:18px;border-radius:50%;background:var(--card);border:3px solid;cursor:crosshair;touch-action:none}
+.port:hover{transform:scale(1.25)}
+.when{margin-left:auto;color:var(--dim)}
+.add{border:1px dashed var(--dim);border-radius:11px;padding:9px;color:var(--dim);text-align:center;width:100%}.add:hover{color:var(--ink);border-color:var(--ink)}
+.seg{display:grid;grid-auto-flow:column;grid-auto-columns:1fr;background:var(--bg);border:1px solid var(--line);border-radius:9px;padding:3px}.seg button{text-align:center;padding:6px 4px;border-radius:6px;font-size:13px}.seg button.on{background:var(--card);box-shadow:0 1px 2px #0003;font-weight:600}
+.pick{display:grid;gap:5px}.pick button{display:flex;gap:9px;align-items:center;padding:8px 10px;border:1px solid var(--line);border-radius:9px}.pick button.on{border-color:var(--blue);background:var(--pick);font-weight:600}
+.sw{display:flex;align-items:center;gap:10px;padding:8px 0;cursor:pointer}
+.panel .chips{margin:0}.panel .chip{padding:4px 10px;font-size:13px}
+#toast{position:fixed;left:50%;bottom:22px;transform:translateX(-50%);background:var(--ink);color:var(--bg);border-radius:10px;padding:10px 16px;display:none;gap:16px;align-items:center;z-index:9;box-shadow:0 6px 24px #0004}#toast button{font-weight:650;text-decoration:underline}
+#tip{position:fixed;pointer-events:none;background:var(--ink);color:var(--bg);padding:5px 10px;border-radius:7px;font-size:13px;display:none;z-index:10;white-space:nowrap}
+@media(max-width:1020px){#app{grid-template-columns:62px minmax(0,1fr)}#side .t,#side .side-h,#side .place .bar,#side .place .tag{display:none}.place{grid-template-columns:18px}.queue{grid-template-columns:1fr 1fr}.split{grid-template-columns:minmax(0,1fr)}.panel{position:static}.top,#view{padding-inline:16px}}
+@media(max-width:680px){.hero,.two{grid-template-columns:minmax(0,1fr)}.ring{border-right:0;border-bottom:1px solid var(--line)}.queue{grid-template-columns:1fr}.next{padding:20px}.f{grid-template-columns:20px minmax(0,1fr) 62px;gap:9px}.f>:nth-child(3),.f>:nth-child(4){display:none}}
+.mapwrap{overflow-x:auto}
+.soon{border-top:1px solid var(--line);padding:16px 18px 18px;min-width:590px}.soon h3{margin:0 0 14px;font-size:13px;font-weight:500;color:var(--dim)}
+.line{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));position:relative}.line::before{content:"";position:absolute;left:17px;right:20%;top:17px;border-top:2px solid var(--line)}
+.line button{display:block;position:relative;padding-right:12px}.line i{display:grid;place-items:center;width:34px;height:34px;border-radius:50%;background:var(--card);border:2px solid var(--line);margin-bottom:8px}.line button:first-child i{background:var(--blue);border-color:var(--blue);color:var(--on)}.line button:hover i{border-color:var(--blue)}
+.line b{display:block;font-weight:600;line-height:1.25}.line small{color:var(--dim);font-size:13px}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<div id="app"><aside id="side"></aside><main><div class="top" id="top"></div><div id="view"></div></main></div>
+<div id="toast" role="status"></div><div id="tip"></div>
+<script>{
+const $=q=>document.querySelector(q),$$=q=>[...document.querySelectorAll(q)];
+const P={home:'M3 11 12 4l9 7v9h-6v-6H9v6H3z',files:'M3 6h6l2 2h10v11H3z',plan:'M4 6h5v4H4zM15 4h5v4h-5zM15 16h5v4h-5zM9 8h3v10h3M12 6h3',pc:'M3 5h18v11H3zM9 20h6M12 16v4',cam:'M3 8h4l2-3h6l2 3h4v11H3zM12 16a3 3 0 1 0 0-6 3 3 0 0 0 0 6',ph:'M7 3h10v18H7zM11 18h2',v:'M4 4h16v16H4zM12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6M17 8v.01',od:'M7 18a4 4 0 0 1 0-8 5 5 0 0 1 10-1 4.500 4.500 0 0 1 0 9z',skip:'M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18M6 6l12 12',gear:'M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6M12 3v3M12 18v3M3 12h3M18 12h3M6 6l2 2M16 16l2 2M18 6l-2 2M8 16l-2 2',log:'M12 21a9 9 0 1 0-9-9M3 5v7h7M12 8v5l3 2',find:'M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14M16 16l5 5',warn:'M12 4 2 20h20zM12 10v5M12 17.500v.01',two:'M8 8h12v12H8zM4 16V4h12',down:'M12 4v11M7 11l5 5 5-5M4 20h16',up:'M12 20V8M7 12l5-5 5 5M4 4h16',ok:'M4 12l5 5L20 6',folder:'M3 6h6l2 2h10v11H3z',eject:'M12 5l7 9H5zM5 18h14',open:'M14 4h6v6M20 4l-9 9M18 14v6H4V6h6',clock:'M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18M12 7v5l3 2',plug:'M9 3v5M15 3v5M6 8h12v4a6 6 0 0 1-12 0zM12 18v3',hand:'M12 3v11M7 9l5 5 5-5M5 20h14',swap:'M7 4v14M3 8l4-4 4 4M17 20V6M13 16l4 4 4-4',shield:'M12 3l8 3v6c0 5-4 8-8 9-4-1-8-4-8-9V6z',trash:'M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13',grip:'M9 6v.01M15 6v.01M9 12v.01M15 12v.01M9 18v.01M15 18v.01'};
+const I=n=>`<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="${P[n]}"/></svg>`;
+const places={pc:{n:'This computer',i:'pc',s:'PC',on:1,u:62,src:1},cam:{n:'Camera',i:'cam',s:'Ca',on:1,u:78,src:1,free:'28 GB free'},ph:{n:'Phone',i:'ph',s:'Ph',on:0,u:55,src:1,free:'seen 3 days ago'},v1:{n:'Vault One',i:'v',s:'V1',on:1,u:71,free:'1.1 TB free'},v2:{n:'Vault Two',i:'v',s:'V2',on:0,u:48,free:'seen 6 days ago'},od:{n:'OneDrive',i:'od',s:'OD',on:1,u:20,free:'800 GB free'},skip:{n:'Leave out',i:'skip'}};
+let kinds=[
+{id:'docs',n:'Documents',x:['docx','pdf','xlsx','pptx','txt'],off:[],to:'v1',two:1,when:'plug',ask:0,gb:{pc:9,cam:.4,ph:1},files:'25 now',safe:64,wait:.5,not:.4},
+{id:'photos',n:'Photos',x:['jpg','heic','png','raw'],off:[],to:'v1',two:0,when:'plug',ask:0,gb:{pc:3,cam:6.5,ph:8},files:'1,190 now',safe:812,wait:0,not:6.5},
+{id:'videos',n:'Videos',x:['mp4','mov','mkv'],off:[],to:'v2',two:0,when:'sun',ask:1,gb:{pc:6,cam:9,ph:12},files:'340 wait',safe:1540,wait:120,not:0},
+{id:'music',n:'Music',x:['mp3','flac','wav'],off:[],to:'v2',two:0,when:'sun',ask:0,gb:{pc:4},files:'0 now',safe:88,wait:0,not:0},
+{id:'rest',n:'Other',x:['any other'],off:[],to:'v1',two:0,when:'hand',ask:1,gb:{pc:12,cam:1,ph:2},files:'550 now',safe:210,wait:0,not:21}];
+const col=id=>`var(--${['docs','photos','videos','music'].includes(id)?id:'rest'})`;
+let S={page:'home',q:0,busy:0,filter:'all',place:null,sel:null,kind:'photos',text:'',ticks:new Set(),open:new Set(['Pictures']),undo:null};
+let queue=[
+{id:'cam',i:'cam',c:'var(--blue)',t:'1,215 new files on Camera',s:'6.9 GB',to:'v1',go:'Back up',see:['not','cam']},
+{id:'gone',i:'warn',c:'var(--gone)',t:'3 photos are gone from Camera',s:'No other copy is known',go:'Look',see:['gone','cam'],look:1},
+{id:'dl',i:'down',c:'var(--not)',t:'550 files are only on this computer',s:'21 GB in Downloads',to:'v1',go:'Back up',see:['not','pc']},
+{id:'dup',i:'two',c:'var(--music)',t:'612 files are there twice',s:'21.4 GB to win back',go:'Compare',see:['twice',null],look:1},
+{id:'wait',i:'clock',c:'var(--wait)',t:'340 files wait for Vault Two',s:'Plug it in to finish',go:'See them',see:['wait',null],look:1}];
+const gb=n=>n>=1000?(n/1000).toFixed(1)+' TB':(n<10&&n%1?n.toFixed(1):Math.round(n))+' GB';
+const tot=()=>kinds.reduce((a,k)=>({s:a.s+k.safe,w:a.w+k.wait,n:a.n+k.not}),{s:0,w:0,n:0});
+const bar=(s,w,n,g=0)=>{const t=s+w+n+g||1;return`<div class="bar">${[[s,'safe'],[w,'wait'],[n,'not'],[g,'gone']].filter(x=>x[0]).map(x=>`<i style="width:${Math.max(3,x[0]/t*100)}%;background:var(--${x[1]})"></i>`).join('')}</div>`};
+const dots=l=>`<div class="dots">${l.map(p=>`<span class="dot ${places[p].on?'':'off'}" data-tip="${places[p].n}${places[p].on?'':' (away)'}">${places[p].s}</span>`).join('')}</div>`;
+function toast(t,undo){S.undo=undo;$('#toast').innerHTML=`<span>${t}</span>${undo?'<button data-a="undo">Undo</button>':''}`;$('#toast').style.display='flex';clearTimeout(toast.t);toast.t=setTimeout(()=>$('#toast').style.display='none',5000)}
+
+/* ---------- side */
+function side(){$('#side').innerHTML=`<div class="brand"><svg width="28" height="28" viewBox="0 0 28 28"><rect width="28" height="28" rx="8" fill="var(--blue)"/><path d="M8 9l6 11 6-11" fill="none" stroke="var(--on)" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="t">Vault Backup</span></div>`+
+[['home','Home'],['files','Files'],['plan','Plan']].map(([p,n])=>`<button class="nav ${S.page===p&&!(p==='files'&&S.place)?'on':''}" data-a="page" data-v="${p}" title="${n}">${I(p)}<span class="t">${n}</span></button>`).join('')+
+`<div class="side-h">Places</div>`+Object.entries(places).filter(([k])=>k!=='skip').map(([k,p])=>`<button class="place ${p.on?'':'off'} ${S.page==='files'&&S.place===k?'on':''}" data-a="place" data-v="${k}" title="${p.n}">${I(p.i)}<span class="t">${p.n}</span><span class="tag">${p.on?'':'away'}</span><div class="bar"><i style="width:${p.u}%;background:var(--${p.on?'blue':'wait'})"></i></div></button>`).join('')+
+`<div class="push"><div class="side-h t" style="padding-top:0">Mock-up, invented data</div><button class="nav" data-a="soon" data-v="History: every change, with undo">${I('log')}<span class="t">History</span></button><button class="nav" data-a="soon" data-v="Settings: one short page">${I('gear')}<span class="t">Settings</span></button></div>`}
+const top=(h,x='')=>$('#top').innerHTML=`<h1>${h}</h1><div class="grow"></div>${x}<label class="find">${I('find')}<input id="find" placeholder="Find a file" value="${S.text.replace(/[&"<>]/g,'')}"></label>`;
+
+/* ---------- home */
+function home(){top('Home');const t=tot(),a=t.s+t.w+t.n,R=86,C=2*Math.PI*R,q=queue[S.q];let o=0;
+const seg=[[t.s,'safe'],[t.w,'wait'],[t.n,'not']].map(([v,c])=>{const l=v/a*C,r=`<circle cx="100" cy="100" r="${R}" fill="none" stroke="var(--${c})" stroke-width="17" stroke-dasharray="${Math.max(3,l-3)} ${C}" stroke-dashoffset="${-o}" data-tip="${{safe:'Safe on a vault',wait:'Waiting for a drive',not:'Not safe yet'}[c]}: ${gb(v)}" style="pointer-events:stroke"/>`;o+=l;return r}).join('');
+const wk=[3,12,0,41,8,22,5,0,64,18,30,S.done?41:34],mx=Math.max(...wk);
+$('#view').innerHTML=`<div class="card hero"><div class="ring"><svg viewBox="0 0 200 200" style="transform:rotate(-90deg)" role="img" aria-label="${(t.s/a*100).toFixed(1)} percent safe">${seg}</svg><div><b>${(t.s/a*100).toFixed(1)}%</b>safe</div></div><div class="next" id="next">${nextCard(q)}</div></div>
+<div class="queue">${queue.map((x,i)=>i===S.q?'':`<button class="card q" data-a="q" data-v="${i}"><span class="badge" style="background:${x.c}">${I(x.i)}</span><span><b>${x.t}</b><small>${x.s}</small></span></button>`).join('')}</div>
+<div class="two"><div class="card box"><h3>What you have <span>${gb(a)}</span></h3>${kinds.map(k=>{const v=k.safe+k.wait+k.not,m=Math.max(...kinds.map(k=>k.safe+k.wait+k.not));return`<button class="k" data-a="kindfiles" data-tip="${k.n}: ${gb(k.safe)} safe${k.wait?', '+gb(k.wait)+' waiting':''}${k.not?', '+gb(k.not)+' not yet':''}"><span>${k.n}</span><div class="bar" style="width:${Math.max(9,v/m*100)}%">${[[k.safe,'safe'],[k.wait,'wait'],[k.not,'not']].filter(x=>x[0]).map(x=>`<i style="flex:${x[0]} 0 5px;background:var(--${x[1]})"></i>`).join('')}</div><span>${gb(v)}</span></button>`}).join('')}<div class="key"><span><i style="background:var(--safe)"></i>Safe</span><span><i style="background:var(--wait)"></i>Waiting for a drive</span><span><i style="background:var(--not)"></i>Not yet</span></div></div>
+<div class="card box"><h3>Backed up each week <span>${wk[11]} GB this week</span></h3><div class="cols">${wk.map((v,i)=>`<button data-a="soon" data-v="Opens History at that week" aria-label="${v} GB" data-tip="${11-i?11-i+' weeks ago':'This week'}: ${v} GB"><i style="height:${v/mx*100}%"></i></button>`).join('')}</div><div class="axis"><span>12 weeks ago</span><span>now</span></div></div></div>`}
+function nextCard(q){if(!q)return`<h2>Everything is safe</h2><p>Nothing to do.</p>`;
+if(S.after)return`<h2>${S.after.t}</h2><p>${I('ok')}${S.after.s}</p><div class="row"><button class="btn go big" data-a="after" data-v="1">${S.after.b}</button><button class="btn big" data-a="after">Next</button></div>`;
+if(S.busy)return`<h2>${q.t.replace('new files on','files from')}</h2><p id="ptext">Copying and reading back</p><div class="prog"><i id="pbar"></i></div><div class="row"><button class="btn" data-a="stop">Pause</button></div>`;
+return`<h2>${q.t}</h2><p>${q.s}${q.to?`<span>→</span>${I(places[q.to].i)}${places[q.to].n}`:''}</p><div class="row"><button class="btn go big" data-a="${q.look?'see':'run'}">${q.go}</button>${q.look?'':'<button class="btn big" data-a="see">Look first</button>'}<button class="quiet" data-a="later">Later</button></div>`}
+function run(){const q=queue[S.q];S.busy=1;home();let p=0;clearInterval(run.t);run.t=setInterval(()=>{p+=7;const b=$('#pbar');if(b)b.style.width=Math.min(100,p)+'%';if(p>=105){clearInterval(run.t);S.busy=0;S.done=1;
+if(q.id==='cam'){kinds.forEach(k=>{if(k.id==='docs'||k.id==='photos'){k.safe+=k.not;k.not=0;k.files='0 now'}});for(const f of files)if(f.n==='Pictures'||f.n==='Documents')for(const x of[f,...f.kids])if(x.not){x.s+=x.not;x.not=0;x.c=x.gone?'3 gone':'Safe'}S.after={t:'Camera is safe',s:'1,215 files copied to Vault One and read back',b:'Eject Camera',m:'You can unplug Camera'}}
+else{const k=kinds.find(k=>k.id==='rest');k.safe+=k.not;k.not=0;k.files='0 now';const f=files.find(f=>f.n==='Downloads');f.s+=f.not;f.not=0;f.c='Safe';f.w.push('v1');S.after={t:'Downloads is safe',s:'550 files copied to Vault One and read back',b:'Free 21 GB here',m:'21 GB freed; the vault copies were read first'}}
+queue.splice(S.q,1);if(S.page==='home')home()}},130)}
+
+/* ---------- files */
+const files=[
+{n:'Pictures',w:['cam','v1'],g:819,s:812,wait:0,not:6.5,gone:1,to:'v1',c:'1,190 new',kids:[{n:'2025',w:['v1'],g:240,s:240,wait:0,not:0,c:'Safe'},{n:'2026',w:['cam','v1'],g:46,s:39.5,wait:0,not:6.5,to:'v1',c:'1,190 new'},{n:'Trip',w:['cam'],g:.1,s:0,wait:0,not:0,gone:1,c:'3 gone'}]},
+{n:'Movies',w:['v1','v2'],g:1660,s:1540,wait:120,not:0,to:'v2',c:'340 wait',kids:[{n:'Family',w:['v1','v2'],g:310,s:310,wait:0,not:0,c:'Safe'},{n:'Films',w:['v1'],g:120,s:0,wait:120,not:0,to:'v2',c:'340 wait'}]},
+{n:'Documents',w:['pc','v1','od'],g:65,s:64,wait:.5,not:.4,to:'v1',c:'25 changed',kids:[{n:'Work',w:['pc','v1','od'],g:40,s:40,wait:0,not:0,c:'Safe'},{n:'Letters',w:['pc','v1','od'],g:.9,s:.5,wait:0,not:.4,to:'v1',c:'25 changed'}]},
+{n:'Music',w:['v2'],g:88,s:88,wait:0,not:0,c:'Safe'},
+{n:'Downloads',w:['pc'],g:26,s:5,wait:0,not:21,to:'v1',c:'550 only here'},
+{n:'Projects',w:['pc','v1'],g:205,s:205,wait:0,not:0,c:'Safe'}];
+const dups=[{n:'Holiday 2024',a:'Pictures / 2024',b:'Unprocessed / phone',f:436,g:12.1,p:'v1'},{n:'Family videos',a:'Movies / Family',b:'Old laptop / Videos',f:96,g:8.4,p:'v1'},{n:'Scans',a:'Documents / Scans',b:'Documents / Scans, “(1)” files',f:80,g:.9,p:'v1'},{n:'contract signed.pdf',a:'Contracts',b:'as “scan 14.pdf” in Scans',f:1,g:.1,p:'v1',name:1},{n:'form May.docx',a:'Forms',b:'as “form June.docx”',f:1,g:.1,p:'v1',name:1}];
+const F=[['all','All'],['not','Not safe'],['wait','Waiting'],['twice','Twice'],['gone','Gone']];
+const hit=f=>(S.filter==='all'||(S.filter==='not'&&f.not)||(S.filter==='wait'&&f.wait)||(S.filter==='gone'&&f.gone))&&(!S.place||f.w.includes(S.place)||f.to===S.place&&f.wait)&&(!S.text||f.n.toLowerCase().includes(S.text.toLowerCase())||(f.kids||[]).some(k=>k.n.toLowerCase().includes(S.text.toLowerCase())));
+function filesPage(){const pl=S.place&&places[S.place];top(pl?pl.n:'Files');
+const cnt={not:((queue.some(q=>q.id==='cam')?1215:0)+(queue.some(q=>q.id==='dl')?550:0)).toLocaleString('en'),wait:'340',twice:'612',gone:'3'};
+let rows='';if(S.filter==='twice'){rows=dups.filter(d=>!S.text||d.n.toLowerCase().includes(S.text.toLowerCase())).map((d,i)=>`${d.name&&!dups[i-1]?.name?'<div class="note">Same content, other name. Only what you tick goes.</div>':''}<div class="f ${S.sel===d.n?'on':''}" data-a="row" data-v="${d.n}"><input type="checkbox" aria-label="${d.n}" data-t="${d.n}" ${S.ticks.has(d.n)?'checked':''}><div class="nm">${I('two')}<span>${d.n}</span></div><span class="tag">${d.f} file${d.f>1?'s':''} twice</span>${dots([d.p])}<span class="r">${gb(d.g)}</span></div>`).join('')}
+else{const line=(f,d,id)=>`<div class="f ${S.sel===id?'on':''}" data-a="row" data-v="${id}"><input type="checkbox" aria-label="${f.n}" data-t="${id}" ${S.ticks.has(id)?'checked':''}><div class="nm" style="padding-left:${d*22}px">${f.kids?`<button data-a="fold" data-v="${f.n}" aria-label="Open ${f.n}" style="width:14px;color:var(--dim)">${S.open.has(f.n)?'▾':'▸'}</button>`:'<span style="width:14px"></span>'}${I('folder')}<span>${f.n}</span></div><div data-tip="${f.c}">${bar(f.s,f.wait,f.not,f.gone?Math.max(.03*f.g,.1):0)}</div>${dots(f.w)}<span class="r">${gb(f.g)}</span></div>`;
+for(const f of files)if(hit(f)){rows+=line(f,0,f.n);if(f.kids&&(S.open.has(f.n)||S.filter!=='all'))for(const k of f.kids)if(hit({...k,n:k.n+f.n}))rows+=line(k,1,f.n+' / '+k.n)}}
+$('#view').innerHTML=`<div class="chips">${F.map(([k,n])=>`<button class="chip ${S.filter===k?'on':''}" data-a="filter" data-v="${k}">${n}${cnt[k]?`<span>${cnt[k]}</span>`:''}</button>`).join('')}</div><div class="split"><div class="card list"><div class="f h"><span></span><span>Name</span><span>${S.filter==='twice'?'':'Safe?'}</span><span>Where</span><span class="r">Size</span></div>${rows||'<div class="note">Nothing here.</div>'}</div><div class="card panel">${panel()}</div></div>`}
+const get=id=>{const[a,b]=(id||'').split(' / ');const f=files.find(f=>f.n===a);return b?f?.kids?.find(k=>k.n===b):f};
+function acts(l){return`<div class="acts">${l.map(([i,t,m])=>`<button data-a="soon" data-v="${m||t}">${I(i)}${t}</button>`).join('')}</div>`}
+function panel(){const ticks=[...S.ticks];
+if(S.filter==='twice'){const l=ticks.length?dups.filter(d=>S.ticks.has(d.n)):dups.filter(d=>d.n===S.sel);if(!l.length)return`<h2>21.4 GB to win back</h2><p>612 files are there twice.</p><button class="btn go" data-a="tickall">Tick the exact copies</button>`;
+const n=l.reduce((a,d)=>a+d.f,0),g=l.reduce((a,d)=>a+d.g,0);return`<h2>${l.length>1?l.length+' pairs':l[0].n}</h2><p>${n} file${n>1?'s':''}, ${gb(g)}</p>${l.length===1?`<h4>Stays</h4><div class="copy" style="color:var(--safe)">${I('ok')}<span style="color:var(--ink)">${l[0].a}</span></div><h4>Goes to the trash</h4><div class="copy" style="color:var(--gone)">${I('trash')}<span style="color:var(--ink)">${l[0].b}</span></div>`:''}<button class="btn go" data-a="clean" ${!ticks.length&&l[0].name?'disabled':''}>Clean up ${n}</button>${!ticks.length&&l[0].name?'<p style="margin:8px 0 0">Tick it first: its name goes too.</p>':''}${acts([['swap','Swap them'],['shield','Keep both'],['open','Open both']])}`}
+if(ticks.length>1){const l=ticks.map(get).filter(Boolean),n=l.reduce((a,f)=>a+f.not,0);return`<h2>${l.length} folders</h2><p>${gb(l.reduce((a,f)=>a+f.g,0))}</p><button class="btn go" data-a="one" ${n?'':'disabled'}>Back up ${gb(n)}</button>${acts([['folder','Move'],['skip','Leave out of backup']])}`}
+const f=get(ticks[0]||S.sel);
+if(!f){const p=places[S.place];if(!p)return`<h2>${gb(tot().s)} safe</h2><p>Pick a folder.</p>`;return`<h2>${p.n}</h2><p>${p.free||'Connected'}</p><div class="bar" style="height:10px"><i style="width:${p.u}%;background:var(--blue)"></i></div>${p.on?`<button class="btn go" data-a="soon" data-v="${p.n} can be unplugged">${p.src?'Back up and eject':'Eject'}</button>`:'<button class="btn" disabled>Plug it in</button>'}${acts([['shield','Check for damage'],['find','Scan again'],['trash','Trash, 2 GB'],['gear','Rename or format']])}`}
+const st=f.gone&&!f.not?'3 photos gone, no other copy':f.c;
+return`<h2>${f.n}</h2><p>${st}, ${gb(f.g)}</p>${f.not?`<button class="btn go" data-a="one">Back up to ${places[f.to].n}</button>`:f.wait?`<button class="btn" data-a="takeoff">Take off the plan</button>`:f.gone?'<button class="btn" data-a="soon" data-v="Marked as yours; no file is touched">That was me</button>':''}<h4>Copies</h4>${f.w.map(w=>`<div class="copy">${I(places[w].i)}<span>${places[w].n}</span><span class="st">${places[w].on?'':'away'}</span></div>`).join('')}${f.wait?`<div class="copy" style="color:var(--dim)">${I(places[f.to].i)}<span>${places[f.to].n}</span><span class="st">waiting</span></div>`:''}${acts([['open','Open in Explorer'],['folder','Move'],['plan','Change its plan'],['skip','Leave out of backup']])}`}
+
+/* ---------- plan */
+const W={plug:['plug','Plugged in'],sun:['clock','Sundays'],hand:['hand','By hand']};
+function plan(){top('Plan');const used=['v1','v2','od','skip'];
+$('#view').innerHTML=`<div class="split"><div class="card mapwrap"><div class="map" id="map"><svg class="wires" id="wires"></svg>
+<div class="colw"><h3>From</h3><div class="col ends">${['pc','cam','ph'].map(p=>`<div class="node" data-src="${p}">${I(places[p].i)}<span><b>${places[p].n}</b><small>${gb(kinds.reduce((a,k)=>a+(k.gb[p]||0),0))}</small></span></div>`).join('')}</div></div>
+<div class="colw"><h3>What, first match wins</h3><div class="col mid">${kinds.map((k,i)=>`<div class="node kind ${S.kind===k.id?'on':''}" tabindex="0" data-a="kind" data-v="${k.id}" data-k="${k.id}" ${k.id==='rest'?'style="cursor:pointer"':''}><span style="color:var(--dim);width:14px;display:flex;margin-right:-4px">${k.id==='rest'?'':I('grip')}</span><span class="num" style="background:${col(k.id)}">${k.id==='rest'?'∗':i+1}</span><span><b>${k.n}</b><small>${k.files}</small></span><span class="when" data-tip="${W[k.when][1]}${k.ask?', asks first':''}">${I(W[k.when][0])}</span><span class="port" data-port="${k.id}" style="border-color:${col(k.id)}" title="Drag to a drive"></span></div>`).join('')}<button class="add" data-a="add">+ Add a kind</button></div></div>
+<div class="colw"><h3>To</h3><div class="col ends">${used.map(p=>`<div class="node" data-dst="${p}">${I(places[p].i)}<span><b>${places[p].n}</b><small>${p==='skip'?'No backup':p==='v2'?'340 wait':places[p].free}</small></span></div>`).join('')}</div></div></div>
+<div class="soon"><h3>Coming up</h3><div class="line">${[['plug','Now',queue.some(q=>q.id==='cam')?'1,215 files':'Nothing left','Vault One','not'],['v','Vault Two plugged in','340 files','Vault Two','wait'],['clock','Sunday, 3 Jan',kinds.filter(k=>k.when==='sun').map(k=>k.n).join(', ')||'Nothing',"",'all'],['hand','When you say so',kinds.filter(k=>k.when==='hand').map(k=>k.n).join(', ')||'Nothing','','all']].map(([i,t,a,b,f])=>`<button data-a="stop2" data-v="${f}"><i>${I(i)}</i><b>${t}</b><small>${a}</small></button>`).join('')}</div></div></div><div class="card panel">${kindPanel()}</div></div>`;wires();dragSetup()}
+function kindPanel(){const k=kinds.find(k=>k.id===S.kind);return`<h2>${k.n}</h2><p>${k.files}</p><h4 style="margin-top:0">Types</h4><div class="chips">${k.x.map(x=>`<button class="chip ${k.off.includes(x)?'':'on'}" data-a="ext" data-v="${x}">${x}</button>`).join('')}${k.id==='rest'?'':'<button class="chip" data-a="soon" data-v="Also by folder, size, age or name">+</button>'}</div><h4>Goes to</h4><div class="pick">${['v1','v2','skip'].map(p=>`<button class="${k.to===p?'on':''}" data-a="to" data-v="${p}">${I(places[p].i)}${places[p].n}</button>`).join('')}</div><label class="sw" style="margin-top:6px"><input type="checkbox" data-c="two" ${k.two?'checked':''}>Second copy on OneDrive</label><h4 style="margin-top:8px">When</h4><div class="seg">${Object.entries(W).map(([w,[i,n]])=>`<button class="${k.when===w?'on':''}" data-a="when" data-v="${w}">${n}</button>`).join('')}</div><label class="sw" style="margin-top:6px"><input type="checkbox" data-c="ask" ${k.ask?'checked':''}>Ask me first</label>`}
+function wires(tmp){const m=$('#map');if(!m)return;const r=m.getBoundingClientRect(),at=(e,s)=>{const b=e.getBoundingClientRect();return[(s?b.right:b.left)-r.left,b.top+b.height/2-r.top]};let h='';
+const c=(a,b,col,w,x='')=>{const d=Math.max(30,(b[0]-a[0])/2);return`<path d="M${a[0]} ${a[1]}C${a[0]+d} ${a[1]} ${b[0]-d} ${b[1]} ${b[0]} ${b[1]}" fill="none" stroke="${col}" stroke-width="${w}" stroke-linecap="round" ${x}/>`};
+const thick=v=>Math.max(1.5,Math.min(13,v*.8));
+for(const k of kinds){const e=$(`[data-k=${k.id}]`);if(!e)continue;const on=S.kind===k.id,op=on?.85:.3;for(const s in k.gb){const n=$(`[data-src=${s}]`);h+=c(at(n,1),at(e,0),col(k.id),thick(k.gb[s]),`opacity="${op}"`)}
+const g=Object.values(k.gb).reduce((a,b)=>a+b,0);h+=c(at(e,1),at($(`[data-dst=${k.to}]`),0),col(k.id),thick(g/2.500),`opacity="${op}"${k.to==='skip'?' stroke-dasharray="2 9"':''}`);if(k.two&&k.to!=='skip')h+=c(at(e,1),at($('[data-dst=od]'),0),col(k.id),2.500,`opacity="${op}" stroke-dasharray="6 6"`)}
+if(tmp)h+=c(tmp.a,[tmp.x-r.left,tmp.y-r.top],'var(--blue)',3);$('#wires').innerHTML=h}
+const snap=()=>JSON.stringify(kinds);const undoTo=s=>()=>{kinds=JSON.parse(s);plan()};
+function dragSetup(){$$('[data-port]').forEach(p=>p.onpointerdown=e=>{e.preventDefault();e.stopPropagation();const k=kinds.find(k=>k.id===p.dataset.port),m=$('#map').getBoundingClientRect(),b=p.getBoundingClientRect(),a=[b.left+9-m.left,b.top+9-m.top];S.kind=k.id;let over=null;
+const mv=e=>{over=document.elementFromPoint(e.clientX,e.clientY)?.closest('[data-dst]');$$('[data-dst]').forEach(d=>d.classList.toggle('drop',d===over));wires({a,x:e.clientX,y:e.clientY})};
+const up=()=>{removeEventListener('pointermove',mv);removeEventListener('pointerup',up);if(over){const s=snap(),d=over.dataset.dst;if(d==='od')k.two=1;else k.to=d;plan();toast(d==='od'?`${k.n}: second copy on OneDrive`:d==='skip'?`${k.n} are left out`:`${k.n} go to ${places[d].n}`,undoTo(s))}else plan()};addEventListener('pointermove',mv);addEventListener('pointerup',up)});
+$$('.node.kind').forEach(n=>{const id=n.dataset.k;if(id==='rest')return;n.onpointerdown=e=>{if(e.target.closest('[data-port]'))return;const y0=e.clientY;let on=0,t=null;const mv=e=>{if(!on&&Math.abs(e.clientY-y0)<6)return;on=1;n.classList.add('drag');t=$$('.node.kind').find(o=>{const b=o.getBoundingClientRect();return e.clientY<b.top+b.height/2})||$('[data-k=rest]');$$('.node.kind').forEach(o=>o.classList.toggle('over',o===t))};
+const up=()=>{removeEventListener('pointermove',mv);removeEventListener('pointerup',up);if(!on||!t)return;S.moved=1;setTimeout(()=>S.moved=0);const s=snap();if(t!==n){const k=kinds.splice(kinds.findIndex(k=>k.id===id),1)[0];kinds.splice(kinds.findIndex(k=>k.id===t.dataset.k),0,k);S.kind=id}plan();if(snap()!==s)toast('Order changed',undoTo(s))};addEventListener('pointermove',mv);addEventListener('pointerup',up)};
+n.onkeydown=e=>{if(!e.altKey||!/Arrow(Up|Down)/.test(e.key))return;e.preventDefault();const i=kinds.findIndex(k=>k.id===id),j=i+(e.key==='ArrowUp'?-1:1);if(j<0||j>=kinds.length-1)return;[kinds[i],kinds[j]]=[kinds[j],kinds[i]];S.kind=id;plan();$(`[data-k=${id}]`).focus()}})}
+
+/* ---------- glue */
+function draw(){side();({home,files:filesPage,plan})[S.page]();}
+const A={page:v=>{S.page=v;S.place=null;S.sel=null;S.ticks.clear();if(v==='files')S.filter='all'},place:v=>{S.page='files';S.place=v;S.filter='all';S.sel=null;S.ticks.clear()},q:v=>{if(S.busy)return;S.after=null;S.q=+v},later:()=>{if(queue.length>1)queue.push(queue.splice(S.q,1)[0]);S.q=0},run:()=>{run();return 1},stop:()=>{clearInterval(run.t);S.busy=0;toast('Paused. What was copied stays.')},
+after:v=>{if(v)toast(S.after.m);S.after=null;S.q=0},see:()=>{const q=queue[S.q];S.page='files';S.filter=q.see[0];S.place=q.see[1];S.ticks.clear();S.sel=q.id==='cam'?'Pictures / 2026':q.id==='gone'?'Pictures / Trip':q.id==='dl'?'Downloads':q.id==='wait'?'Movies / Films':dups[0].n},
+filter:v=>{S.filter=v;S.sel=v==='twice'?dups[0]?.n:null;S.ticks.clear()},row:v=>{S.sel=v;S.ticks.clear()},fold:v=>{S.open.has(v)?S.open.delete(v):S.open.add(v)},kindfiles:()=>{A.page('files')},
+tickall:()=>dups.filter(d=>!d.name).forEach(d=>S.ticks.add(d.n)),clean:()=>{const l=S.ticks.size?[...S.ticks]:[S.sel],old=[...dups];l.forEach(n=>dups.splice(dups.findIndex(d=>d.n===n),1));S.ticks.clear();S.sel=dups[0]?.n;toast('Both copies read, extras in the trash',()=>{dups.splice(0,99,...old);draw()})},
+one:()=>toast('Back-up started. It shows on Home.'),takeoff:()=>toast('Taken off the plan',()=>{}),soon:v=>{toast(v);return 1},undo:()=>{$('#toast').style.display='none';S.undo?.();return 1},
+kind:v=>{if(S.moved)return 1;S.kind=v},to:v=>{const s=snap(),k=kinds.find(k=>k.id===S.kind);k.to=v;toast(v==='skip'?`${k.n} are left out`:`${k.n} go to ${places[v].n}`,undoTo(s))},when:v=>{kinds.find(k=>k.id===S.kind).when=v},ext:v=>{const k=kinds.find(k=>k.id===S.kind);k.off=k.off.includes(v)?k.off.filter(x=>x!==v):[...k.off,v]},
+stop2:v=>{A.page('files');S.filter=v},add:()=>{const s=snap(),id='k'+kinds.length;kinds.unshift({id,n:'Big files',x:['over 4 GB'],off:[],to:'v2',two:0,when:'hand',ask:1,gb:{pc:5,ph:3},files:'12 now',safe:0,wait:0,not:0});S.kind=id;toast('Added at the top',undoTo(s))}};
+addEventListener('click',e=>{const t=e.target.closest('[data-t]');if(t){S.ticks.has(t.dataset.t)?S.ticks.delete(t.dataset.t):S.ticks.add(t.dataset.t);filesPage();return}
+const c=e.target.closest('[data-c]');if(c){const k=kinds.find(k=>k.id===S.kind);k[c.dataset.c]=c.checked?1:0;plan();return}
+const b=e.target.closest('[data-a]');if(b&&!b.disabled&&!A[b.dataset.a](b.dataset.v))draw()});
+addEventListener('input',e=>{if(e.target.id!=='find')return;S.text=e.target.value;if(S.page!=='files'){S.page='files';S.filter='all';S.place=null;side()}filesPage();const f=$('#find');f.focus();f.setSelectionRange(99,99)});
+addEventListener('pointermove',e=>{const t=e.target.closest?.('[data-tip]'),p=$('#tip');if(!t){p.style.display='none';return}p.textContent=t.dataset.tip;p.style.display='block';p.style.left=Math.min(innerWidth-p.offsetWidth-8,e.clientX+14)+'px';p.style.top=(e.clientY+20>innerHeight-30?e.clientY-34:e.clientY+18)+'px'});
+addEventListener('resize',()=>wires());
+draw();
+}</script>
+</body>
+</html>

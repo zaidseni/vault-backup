@@ -907,8 +907,8 @@ fn scan_inner(
         crate::fresh::unmark(loc);
         crate::gone::keep(&conn, &loc.id, gone.as_ref())?;
         let next = match (&gone, agreed) {
-            (Some(_), Some(_)) => "Other files are missing than the ones you agreed to: look again under Drives.",
-            (Some(_), None) => "If you moved or erased them yourself, say so under Drives.",
+            (Some(_), Some(_)) => "Other files are missing than the ones you agreed to: click the drive to look again.",
+            (Some(_), None) => "If you moved or erased them yourself, say so in the app: click the drive.",
             (None, _) => "Check the drive and scan again.",
         };
         let msg = format!("{}: found {} files but the record had {}. The old record was kept. {next}", loc.name, prog.files, previous_count);
@@ -1015,6 +1015,12 @@ fn scan_inner(
         if verify {
             db::set_scan_verified(&conn, hash_id, prog.verified, prog.mismatches)?;
         }
+    }
+
+    // A file that seems to have a new name is read once: only then is it known
+    // to be the one that was backed up under the old name.
+    if news && loc.kind == crate::roles::VAULT {
+        crate::news::prove(&conn, loc, cancel)?;
     }
 
     // 4. Likely duplicates, from the start and end of files sharing a size.

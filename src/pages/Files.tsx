@@ -1,609 +1,400 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type MouseEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { confirm } from "@tauri-apps/plugin-dialog";
-import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { api, errorText, type ConflictPolicy, type DirEntry, type DirListing, type JobProgress, type Measure, CONFLICT_POLICIES } from "../api";
-import { formatBytes, formatCount, formatMtime } from "../format";
-import { type Store } from "../store";
-import { Help } from "../components/ui";
-import { placeOf } from "../components/Work";
-import { useContextMenu, useWindowed, type MenuItem } from "../components/desk";
+import { api, errorText, type FolderRow, type FolderView, type NewsRow } from "../api";
+import { formatBytes, formatCount, formatMtime, timeAgo } from "../format";
+import { mayStay } from "../components/folders";
+import { askDisconnect, canEject, historyOf, locationById, NEW_DRIVE, PC, type FileFilter, type Store } from "../store";
+import Copier from "../components/Copier";
+import FindBar, { activeCount, FAMILY_LABEL, NO_FILTERS, STANDARD, type Filters } from "../components/FindBar";
+import { nFiles, States, told, useFolders, useFolderSteps, useTwice, type FolderSteps, type Twice } from "../components/folders";
+import { FormatJob } from "../components/FormatDrive";
+import GoneNotice from "../components/GoneNotice";
+import Icon, { kindIcon } from "../components/icons";
+import News, { useNews } from "../components/News";
+import { Dots, ShareBar, Sheet, Top, usedShare, type Part } from "../components/parts";
+import Results, { sourcePath } from "../components/Results";
+import Space from "../components/Space";
+import Suggestions from "../components/Suggestions";
+import { Empty, HealthLight, Safe } from "../components/ui";
+import { scanWork, WorkBar } from "../components/Work";
+import Computer from "./Computer";
+import Duplicates, { openWith } from "./Duplicates";
+import AddDrive from "./Locations";
+import Scheduled from "./Scheduled";
 
-const DAY = new Intl.DateTimeFormat(undefined, { year: "numeric", month: "short", day: "numeric" });
+/* Files: the one list of every file the app knows, whichever drive it is on.
+   A place is the same list, narrowed; the chips narrow it by what is the
+   matter. One panel says how the chosen thing stands and what can be done. */
 
-const TRASH_DIR = ".vault-backup-trash";
+const parentOf = (p: string) => p.slice(0, Math.max(0, p.lastIndexOf("/")));
+const open = (r: FolderRow) => r.new + r.changed + r.older + r.damaged;
 
-type Side = "left" | "right";
-
-/** A place on a drive that is not connected, shown from the record. */
-const isAway = (path: string) => path.startsWith("vault://");
-
-/** What is in an opened folder: its entries, or how asking for them went. */
-type Inside = DirEntry[] | "loading" | { error: string };
-
-interface PaneState {
-  path: string;
-  listing: DirListing | null;
-  open: Record<string, Inside>;
-  selected: Set<string>;
-  anchor: string | null;
-  showHidden: boolean;
-  error: string | null;
+export function parts(r: FolderRow): Part[] {
+  return [
+    { n: r.safe, color: "safe", label: "safe" },
+    { n: r.going, color: "wait", label: "on the way" },
+    { n: r.new + r.changed + r.older, color: "not", label: "not safe" },
+    { n: r.gone + r.damaged, color: "gone", label: "gone or damaged" },
+    { n: r.here, color: "line", label: "only here, your choice" },
+  ];
 }
+const inWords = (r: FolderRow) => parts(r).filter((p) => p.n > 0).map((p) => `${formatCount(p.n)} ${p.label}`).join("\n");
 
-const empty = (path: string): PaneState => ({ path, listing: null, open: {}, selected: new Set(), anchor: null, showHidden: false, error: null });
+interface Line { r: FolderRow | null; depth: number; key: string; text?: string }
 
-/** One line of the tree. */
-type Row =
-  | { kind: "entry"; key: string; depth: number; e: DirEntry; open: boolean; coming?: string }
-  | { kind: "coming"; key: string; depth: number; name: string; isDir: boolean; coming: string }
-  | { kind: "note"; key: string; depth: number; text: string; bad: boolean };
-
-const sep = (path: string) => (isAway(path) ? "/" : "\\");
-const inside = (path: string, folder: string) => path.toLowerCase().startsWith((folder.endsWith(sep(folder)) ? folder : folder + sep(folder)).toLowerCase());
-/** A chosen folder brings what is in it: that is not copied twice. */
-const outermost = (paths: string[]) => paths.filter((p) => !paths.some((o) => o !== p && inside(p, o)));
-
-/** One spelling for a path, to compare by. */
-const same = (path: string) => path.replace(/\//g, "\\").replace(/(.)\\$/, "$1").toLowerCase();
-/** The deepest folder that holds all of these; the drives when there is none. */
-function commonFolder(paths: string[]): string {
-  const cut = (p: string) => p.slice(0, Math.max(p.lastIndexOf("\\"), p.lastIndexOf("/")));
-  let top = cut(paths[0]);
-  while (top && !paths.every((p) => same(p).startsWith(same(top) + "\\"))) top = cut(top);
-  return /^[A-Za-z]:$/.test(top) ? `${top}\\` : top === "\\" || top === "vault:" || top === "vault:/" ? "" : top;
-}
-
-/** How far each thing of a running copy into this folder is. */
-function comingInto(ops: JobProgress[], path: string): Map<string, { name: string; isDir: boolean; coming: string }> {
-  const out = new Map<string, { name: string; isDir: boolean; coming: string }>();
-  for (const p of ops) {
-    if (p.done || !path || p.to.replace(/\\$/, "").toLowerCase() !== path.replace(/\\$/, "").toLowerCase()) continue;
-    const at = p.phase === "scanning" ? -1 : p.items.findIndex((i) => i.name.toLowerCase() === p.current.split(/[\\/]/)[0].toLowerCase());
-    // Only the first 200 are listed: at something else, it is past them.
-    const past = at < 0 && p.phase !== "scanning" && !!p.current;
-    p.items.forEach((i, n) => out.set(i.name.toLowerCase(), { name: i.name, isDir: i.is_dir, coming: past || (at >= 0 && n < at) ? "arrived" : n === at ? "arriving" : "waiting" }));
-  }
-  return out;
-}
-
-function rowsOf(pane: PaneState, coming: Map<string, { name: string; isDir: boolean; coming: string }>): Row[] {
-  const rows: Row[] = [];
-  const add = (entries: DirEntry[], depth: number) => {
-    for (const e of entries) {
-      if (e.hidden && !pane.showHidden) continue;
-      const kid = e.is_dir ? pane.open[e.path] : undefined;
-      rows.push({ kind: "entry", key: e.path, depth, e, open: kid !== undefined, coming: depth === 0 ? coming.get(e.name.toLowerCase())?.coming : undefined });
-      if (kid === undefined) continue;
-      if (kid === "loading") rows.push({ kind: "note", key: `${e.path}?`, depth: depth + 1, text: "Looking…", bad: false });
-      else if (!Array.isArray(kid)) rows.push({ kind: "note", key: `${e.path}?`, depth: depth + 1, text: kid.error, bad: true });
-      else if (!kid.some((k) => !k.hidden || pane.showHidden)) rows.push({ kind: "note", key: `${e.path}?`, depth: depth + 1, text: "Empty", bad: false });
-      else add(kid, depth + 1);
-    }
-  };
-  const entries = pane.listing?.entries ?? [];
-  const here = new Set(entries.map((e) => e.name.toLowerCase()));
-  const ghosts = [...coming].filter(([k]) => !here.has(k)).map(([k, c]): Row => ({ kind: "coming", key: `+${k}`, depth: 0, name: c.name, isDir: c.isDir, coming: c.coming }));
-  add(entries, 0);
-  if (ghosts.length === 0) return rows;
-  // Where they will stand once they are there: folders first, by name.
-  const at = (r: Row): [boolean, string] => (r.kind === "entry" ? [r.e.is_dir, r.e.name.toLowerCase()] : r.kind === "coming" ? [r.isDir, r.name.toLowerCase()] : [false, ""]);
-  const before = (a: Row, b: Row) => { const [ad, an] = at(a), [bd, bn] = at(b); return ad !== bd ? ad : an < bn; };
-  ghosts.sort((a, b) => (before(a, b) ? -1 : 1));
-  const out: Row[] = [];
-  for (const r of rows) {
-    if (r.kind === "entry" && r.depth === 0) while (ghosts.length > 0 && before(ghosts[0], r)) out.push(ghosts.shift()!);
-    out.push(r);
-  }
-  return [...out, ...ghosts];
-}
-
-const ICON = {
-  folder: "M1.5 3.5h4.2l1.6 1.7h7.2v8h-13z",
-  file: "M3.5 1.5h5.6l3.4 3.4v9.6h-9zM9 1.6v3.5h3.4",
-  drive: "M2 4.5h12v7H2zM4 9.4h4M11.4 9.4h.6",
-};
-function Icon({ kind }: { kind: keyof typeof ICON }) {
-  return <svg className={`f-icon f-${kind}`} width="15" height="15" viewBox="0 0 16 16" aria-hidden="true"><path d={ICON[kind]} fill={kind === "folder" ? "currentColor" : "none"} stroke="currentColor" strokeWidth="1.1" strokeLinejoin="round" /></svg>;
-}
-
-interface PaneActions {
-  onSelect: (e: DirEntry, ev: MouseEvent) => void;
-  onOpen: (e: DirEntry) => void;
-  onToggle: (e: DirEntry) => void;
-  onMenu: (e: DirEntry | null, ev: MouseEvent) => void;
-  onDragStart: (e: DirEntry, ev: DragEvent) => void;
-}
-
-/** The tree of one pane; only the rows in view are drawn. */
-function Tree({ rows, selected, atRoot, error, dropOn, act }: { rows: Row[]; selected: Set<string>; atRoot: boolean; error: string | null; dropOn: string | null; act: PaneActions }) {
-  const w = useWindowed(rows.length);
-  const pad = (depth: number) => ({ paddingLeft: 8 + depth * 18 });
-  return (
-    <div className="pane-list" ref={w.box} onContextMenu={(ev) => act.onMenu(null, ev)}>
-      {error && <div className="callout warn" style={{ margin: 10 }}>{error}</div>}
-      <table>
-        <thead>
-          <tr><th className="f-name">Name</th><th className="right f-files">Files</th><th className="right f-size">Size</th><th className="f-date">Modified</th></tr>
-        </thead>
-        <tbody>
-          {w.before > 0 && <tr className="gap"><td colSpan={4} style={{ height: w.before }} /></tr>}
-          {rows.slice(w.from, w.to).map((r) => {
-            if (r.kind === "note") return <tr key={r.key} data-row><td colSpan={4} className={r.bad ? "warn" : "muted"} style={pad(r.depth)}><span className="f-twist" />{r.text}</td></tr>;
-            if (r.kind === "coming") {
-              return <tr key={r.key} data-row className="coming" title={r.coming}><td style={pad(r.depth)}><span className="f-twist" /><Icon kind={r.isDir ? "folder" : "file"} />{r.name}</td><td /><td /><td>{r.coming}</td></tr>;
-            }
-            const e = r.e;
-            return (
-              <tr key={r.key} data-row data-dir={e.is_dir ? e.path : undefined} className={`${selected.has(e.path) ? "sel" : ""} ${e.hidden || e.away ? "hid" : ""} ${dropOn === e.path ? "drop" : ""}`} draggable={!atRoot || r.depth > 0} aria-selected={selected.has(e.path)}
-                onClick={(ev) => act.onSelect(e, ev)} onDoubleClick={() => act.onOpen(e)} onContextMenu={(ev) => act.onMenu(e, ev)} onDragStart={(ev) => act.onDragStart(e, ev)}>
-                <td style={pad(r.depth)} title={e.away ? (atRoot && r.depth === 0 ? "Not connected: what the last scan found" : undefined) : e.path}>
-                  {e.is_dir ? <button className="f-twist" aria-label={`${r.open ? "Close" : "Open"} ${e.name}`} aria-expanded={r.open} onClick={(ev) => { ev.stopPropagation(); act.onToggle(e); }} onDoubleClick={(ev) => ev.stopPropagation()}>{r.open ? "▾" : "▸"}</button> : <span className="f-twist" />}
-                  <Icon kind={atRoot && r.depth === 0 ? "drive" : e.is_dir ? "folder" : "file"} />{e.name}
-                </td>
-                <td className="right muted">{e.files != null ? formatCount(e.files) : ""}</td>
-                <td className="right">{e.is_dir ? (e.size ? formatBytes(e.size) : "") : formatBytes(e.size)}</td>
-                <td className={r.coming ? "coming-tag" : "muted"} title={e.mtime ? formatMtime(e.mtime) : undefined}>{r.coming ?? (e.mtime ? DAY.format(e.mtime * 1000) : "")}</td>
-              </tr>
-            );
-          })}
-          {w.after > 0 && <tr className="gap"><td colSpan={4} style={{ height: w.after }} /></tr>}
-          {rows.length === 0 && !error && <tr><td colSpan={4} className="muted">Empty</td></tr>}
-        </tbody>
-      </table>
-    </div>
-  );
-}
-
-/** Where a pane is: every folder on the way is a click; a click beside them types. */
-function Crumbs({ store, path, away, go }: { store: Store; path: string; away: string | null; go: (path: string) => void }) {
-  const [typing, setTyping] = useState<string | null>(null);
-  if (typing !== null) {
-    return <input className="crumbs-edit" autoFocus aria-label="Folder" value={typing} onChange={(e) => setTyping(e.target.value)} onBlur={() => setTyping(null)}
-      onKeyDown={(e) => { if (e.key === "Enter") { go(typing); setTyping(null); } if (e.key === "Escape") { e.stopPropagation(); setTyping(null); } }} />;
-  }
-  const crumbs: { name: string; path: string }[] = [];
-  if (path) {
-    const place = isAway(path) ? undefined : placeOf(store.locations, path);
-    const root = isAway(path) ? path.split("/").slice(0, 3).join("/") : place?.root_path ?? /^(\\\\[^\\]+\\[^\\]+\\?|[A-Za-z]:\\?)/.exec(path)?.[0] ?? path;
-    crumbs.push({ name: away ?? place?.name ?? root.replace(/\\$/, ""), path: root });
-    let at = root.replace(/[\\/]$/, "");
-    for (const part of path.slice(root.length).split(/[\\/]/).filter(Boolean)) {
-      at += sep(path) + part;
-      crumbs.push({ name: part, path: at });
-    }
-  }
-  return (
-    <div className="crumbs" title={isAway(path) ? "Not connected: what the last scan found" : path || undefined} onClick={(e) => { if (e.target === e.currentTarget && !isAway(path)) setTyping(path); }}>
-      <button onClick={() => go("")}>Drives</button>
-      {crumbs.map((c, i) => <span key={c.path} className="crumb"><span className="muted">›</span><button className={i === crumbs.length - 1 ? "here" : ""} onClick={() => go(c.path)}>{c.name}</button></span>)}
-    </div>
-  );
-}
-
-/**
- * The copier: a two-pane file browser as a sheet over Find or Drives. Copy
- * and move go through the backup engine. `sources` are chosen in the left pane,
- * which opens as far as they are; without them it opens on `start`, or on the
- * drives.
- */
-export default function Files({ store, sources, start, onClose }: { store: Store; sources: string[]; start?: string; onClose: () => void }) {
-  const [panes, setPanes] = useState<Record<Side, PaneState>>({ left: empty(""), right: empty("") });
-  const [active, setActive] = useState<Side>("left");
-  const [policy, setPolicy] = useState<ConflictPolicy | "">("");
-  const [drop, setDrop] = useState<{ side: Side; dir: string | null } | null>(null);
-  const ctx = useContextMenu();
-  const [busy, setBusy] = useState(false);
-  const panesRef = useRef(panes);
-  panesRef.current = panes;
-  // Read through refs from the drag-drop listener, which is registered once.
-  const policyRef = useRef(policy);
-  policyRef.current = policy;
-  const leftPaneRef = useRef<HTMLElement | null>(null);
-
-  // A slow drive may answer after another folder was opened: only the last
-  // question of a pane counts, or a copy could go to the wrong place.
-  const asked = useRef<Record<Side, number>>({ left: 0, right: 0 });
-  const load = useCallback(async (side: Side, path: string, keepSelection = false) => {
-    const mine = ++asked.current[side];
+/** The folders as one tree. Opened ones are remembered while the app runs. */
+function useTree(store: Store, roots: FolderRow[] | undefined, reloadKey: string, path: string | null, only: (r: FolderRow) => boolean) {
+  const [opened, setOpened] = useState<string[]>(() => { try { const v = JSON.parse(sessionStorage.getItem("vb-home-open") ?? "[]"); return Array.isArray(v) ? v : []; } catch { return []; } });
+  const [kids, setKids] = useState<Record<string, { rows: FolderRow[]; truncated: boolean }>>({});
+  const turn = useRef(0);
+  const read = useCallback(async (p: string, mine: number) => {
     try {
-      // What was open stays open, with what is in it now.
-      const was = keepSelection ? Object.keys(panesRef.current[side].open) : [];
-      const [listing, ...kids] = await Promise.all([api.listDir(path), ...was.map((p) => api.listDir(p).then((l) => l.entries as Inside).catch(() => null))]);
-      if (mine !== asked.current[side]) return;
-      setPanes((p) => {
-        const open: PaneState["open"] = {};
-        was.forEach((k, i) => { const v = kids[i]; if (v && p[side].open[k] !== undefined) open[k] = v; });
-        const all = new Set([...listing.entries, ...Object.values(open).flatMap((v) => (Array.isArray(v) ? v : []))].map((e) => e.path));
-        const selected = keepSelection ? new Set([...p[side].selected].filter((s) => all.has(s))) : new Set<string>();
-        return { ...p, [side]: { ...p[side], path: listing.path, listing, open, selected, anchor: keepSelection ? p[side].anchor : null, error: null } };
-      });
-      return listing;
+      const t = await api.folderTree(p);
+      if (turn.current === mine) setKids((k) => ({ ...k, [p]: { rows: t.rows, truncated: t.truncated } }));
     } catch (e) {
-      if (mine !== asked.current[side]) return;
-      setPanes((p) => ({ ...p, [side]: { ...p[side], error: errorText(e) } }));
+      if (turn.current === mine) store.toast(errorText(e), "error");
     }
-  }, []);
-
-  const toggle = useCallback(async (side: Side, e: DirEntry) => {
-    if (panesRef.current[side].open[e.path] !== undefined) {
-      setPanes((p) => {
-        // What is closed is not chosen any more: nobody could see it.
-        const open = Object.fromEntries(Object.entries(p[side].open).filter(([k]) => k !== e.path && !inside(k, e.path)));
-        return { ...p, [side]: { ...p[side], open, selected: new Set([...p[side].selected].filter((s) => !inside(s, e.path))) } };
-      });
-      return;
-    }
-    const set = (v: Inside, first = false) => setPanes((p) => (!first && p[side].open[e.path] === undefined ? p : { ...p, [side]: { ...p[side], open: { ...p[side].open, [e.path]: v } } }));
-    set("loading", true);
-    try {
-      set((await api.listDir(e.path)).entries);
-    } catch (err) {
-      set({ error: errorText(err) });
-    }
-  }, []);
-
-  useEffect(() => {
-    void load("right", "");
-    if (sources.length === 0) {
-      void load("left", start ?? "");
-      return;
-    }
-    // Found in several folders: the one that holds them all, opened as far
-    // down as each of them. What cannot be shown is said, not left out.
-    const want = new Set(sources.map(same));
-    const top = commonFolder(sources);
-    void (async () => {
-      const first = await load("left", top);
-      const mine = asked.current.left;
-      if (!first) return;
-      const open: PaneState["open"] = {};
-      const seen: DirEntry[] = [...first.entries];
-      const holds = (e: DirEntry) => e.is_dir && !want.has(same(e.path)) && [...want].some((w) => w.startsWith(same(e.path).replace(/\\$/, "") + "\\"));
-      for (let i = 0; i < seen.length && Object.keys(open).length < 100; i++) {
-        const e = seen[i];
-        if (!holds(e)) continue;
-        try {
-          const kids = (await api.listDir(e.path)).entries;
-          open[e.path] = kids;
-          seen.push(...kids);
-        } catch (err) {
-          open[e.path] = { error: errorText(err) };
-        }
-      }
-      if (mine !== asked.current.left) return;
-      const found = seen.filter((e) => want.has(same(e.path)));
-      const selected = new Set(found.map((e) => e.path));
-      setPanes((p) => ({ ...p, left: { ...p.left, open: { ...p.left.open, ...open }, selected, anchor: found[0]?.path ?? null, showHidden: p.left.showHidden || found.some((e) => e.hidden) } }));
-      const missing = want.size - selected.size;
-      if (missing > 0) store.toast(`${formatCount(missing)} of ${formatCount(want.size)} could not be found and ${missing === 1 ? "is" : "are"} not chosen`, "error");
-    })();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [load]);
-
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape" && !document.querySelector(".modal")) onClose(); };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
-
-  // Refresh both panes when a copy finishes.
-  const ended = Object.entries(store.fileOps).filter(([, o]) => o.done).map(([id]) => id).join(" ");
-  const shown = useRef(ended);
-  useEffect(() => {
-    // Not on opening: that would put the drives in place of the folder asked for.
-    const news = ended.split(" ").some((id) => id && !shown.current.split(" ").includes(id));
-    shown.current = ended;
-    if (!news) return;
-    void load("left", panesRef.current.left.path, true);
-    void load("right", panesRef.current.right.path, true);
-  }, [ended, load]);
-
-  // Files dropped from Explorer land in the pane under the cursor.
-  useEffect(() => {
-    let unlisten: (() => void) | null = null;
-    let disposed = false;
-    // The position arrives in physical pixels; the panes are laid out in
-    // CSS pixels, so scale it. Over a folder, it goes into that folder.
-    const at = (p: { x: number; y: number }): { side: Side; dir: string | null } => {
-      const scale = window.devicePixelRatio || 1;
-      const x = p.x / scale;
-      const left = leftPaneRef.current?.getBoundingClientRect();
-      const row = document.elementFromPoint(x, p.y / scale)?.closest<HTMLElement>("[data-dir]");
-      return { side: left && x <= left.right ? "left" : "right", dir: row?.dataset.dir ?? null };
-    };
-    void getCurrentWebview().onDragDropEvent((event) => {
-      const payload = event.payload;
-      if (payload.type === "over" || payload.type === "enter") {
-        const to = at(payload.position);
-        setDrop((d) => (d?.side === to.side && d.dir === to.dir ? d : to));
-      } else if (payload.type === "leave") {
-        setDrop(null);
-      } else if (payload.type === "drop") {
-        const to = at(payload.position);
-        setDrop(null);
-        const dest = to.dir ?? panesRef.current[to.side].path;
-        if (!dest) {
-          store.toast("Open a folder in that pane first", "error");
-          return;
-        }
-        void transfer(payload.paths, dest, false);
-      }
-    }).then((u) => {
-      if (disposed) u(); else unlisten = u;
-    });
-    return () => { disposed = true; if (unlisten) unlisten(); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-
-  const transfer = async (chosen: string[], dest: string, isMove: boolean) => {
-    const sources = outermost(chosen);
-    if (sources.length === 0) return;
-    setBusy(true);
-    try {
-      if (isAway(dest) || sources.some(isAway)) {
-        const r = await api.planTransfer(sources, dest, isMove);
-        const parts = [
-          r.planned > 0 && `${isMove ? "Move" : "Copy"} of ${formatCount(r.planned)} file${r.planned === 1 ? "" : "s"} (${formatBytes(r.bytes)}) planned${r.needs.length ? `; connect ${r.needs.join(" and ")}` : ""}`,
-          r.conflicts > 0 && `${formatCount(r.conflicts)} would replace a different file: decide under Back up`,
-          r.already > 0 && `${formatCount(r.already)} already there`,
-          r.skipped.length > 0 && `${formatCount(r.skipped.length)} left out (${r.skipped[0]})`,
-          r.short && "there may not be enough room",
-        ].filter(Boolean);
-        store.toast(parts.length ? `${parts.join(". ")}.` : "Nothing to plan.", r.short || r.skipped.length > 0 ? "error" : "success");
-        await store.refreshPlan();
-        return;
-      }
-      await api.startTransfer(sources, dest, isMove, policyRef.current || undefined);
-    } catch (e) {
-      store.toast(errorText(e), "error");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const other = (side: Side): Side => (side === "left" ? "right" : "left");
-  const ops = Object.values(store.fileOps);
-  const rows: Record<Side, Row[]> = { left: rowsOf(panes.left, comingInto(ops, panes.left.path)), right: rowsOf(panes.right, comingInto(ops, panes.right.path)) };
-
-  const select = (side: Side, entry: DirEntry, ev: { shiftKey: boolean; ctrlKey: boolean }) => {
-    setActive(side);
-    const entries = rows[side].flatMap((r) => (r.kind === "entry" ? [r.e] : []));
-    setPanes((p) => {
-      const pane = p[side];
-      let selected = new Set(pane.selected);
-      let anchor = pane.anchor;
-      if (ev.shiftKey && anchor) {
-        const a = entries.findIndex((e) => e.path === anchor);
-        const b = entries.findIndex((e) => e.path === entry.path);
-        if (a >= 0 && b >= 0) {
-          const [lo, hi] = a < b ? [a, b] : [b, a];
-          if (!ev.ctrlKey) selected = new Set();
-          for (let i = lo; i <= hi; i++) selected.add(entries[i].path);
-        }
-      } else if (ev.ctrlKey) {
-        if (selected.has(entry.path)) selected.delete(entry.path); else selected.add(entry.path);
-        anchor = entry.path;
-      } else {
-        selected = new Set([entry.path]);
-        anchor = entry.path;
-      }
-      return { ...p, [side]: { ...pane, selected, anchor } };
-    });
-  };
-
-  const open = (side: Side, entry: DirEntry) => {
-    if (entry.is_dir) void load(side, entry.path);
-    else if (!entry.away) void api.revealPath(entry.path).catch((e) => store.toast(errorText(e), "error"));
-  };
-
-  const selectedEntries = (side: Side): DirEntry[] => rows[side].flatMap((r) => (r.kind === "entry" && panes[side].selected.has(r.e.path) ? [r.e] : []));
-
-  const newFolder = async (side: Side) => {
-    const name = window.prompt("Name of the new folder");
-    if (!name) return;
-    // Away: the folder comes with the first file planned into it.
-    if (isAway(panes[side].path)) return void load(side, `${panes[side].path}/${name}`);
-    try {
-      await api.makeDir(panes[side].path, name);
-      await load(side, panes[side].path, true);
-    } catch (e) {
-      store.toast(errorText(e), "error");
-    }
-  };
-
-  const renameOne = async (side: Side, e: DirEntry) => {
-    const name = window.prompt("New name", e.name);
-    if (!name || name === e.name) return;
-    try {
-      await api.renamePath(e.path, name);
-      await load(side, panes[side].path, true);
-    } catch (e) {
-      store.toast(errorText(e), "error");
-    }
-  };
-
-  const remove = async (side: Side, sel: DirEntry[]) => {
-    if (sel.length === 0) return;
-    const ok = await confirm(`Move ${sel.length === 1 ? `"${sel[0].name}"` : `${sel.length} items`} to the trash? On a registered drive the trash is listed under Drives until you empty it; on any other drive it is the ${TRASH_DIR} folder at the drive's root.`, { title: "Move to trash", kind: "warning", okLabel: "Move to trash", cancelLabel: "Keep" });
-    if (!ok) return;
-    try {
-      const r = await api.deleteToTrash(outermost(sel.map((e) => e.path)));
-      store.toast(`${formatCount(r.purged)} file${r.purged === 1 ? "" : "s"} moved to the trash${r.failed ? `, ${r.failed} failed: ${r.errors[0] ?? ""}` : ""}`, r.failed ? "error" : "success");
-      await load(side, panes[side].path, true);
-      await load(other(side), panes[other(side)].path, true);
-    } catch (e) {
-      store.toast(errorText(e), "error");
-    }
-  };
-
-  const checksum = async (e: DirEntry) => {
-    setBusy(true);
-    try {
-      const h = await api.fileChecksum(e.path);
-      store.toast(`BLAKE3 of ${e.name}: ${h}`, "info");
-    } catch (err) {
-      store.toast(errorText(err), "error");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const onDragStart = (side: Side, entry: DirEntry, ev: DragEvent) => {
-    const pane = panes[side];
-    const paths = pane.selected.has(entry.path) ? [...pane.selected] : [entry.path];
-    ev.dataTransfer.setData("application/x-vb-paths", JSON.stringify({ side, paths }));
-    ev.dataTransfer.effectAllowed = "copyMove";
-  };
-  /** The folder under the pointer, else the pane's own. */
-  const dirAt = (ev: DragEvent) => (ev.target as HTMLElement).closest<HTMLElement>("[data-dir]")?.dataset.dir ?? null;
-  const onDrop = (side: Side, ev: DragEvent) => {
-    ev.preventDefault();
-    setDrop(null);
-    const raw = ev.dataTransfer.getData("application/x-vb-paths");
-    if (!raw) return;
-    const { side: from, paths } = JSON.parse(raw) as { side: Side; paths: string[] };
-    const dest = dirAt(ev) ?? (from === side ? "" : panes[side].path);
-    if (!dest || paths.some((p) => p === dest || inside(dest, p))) return;
-    void transfer(paths, dest, ev.shiftKey);
-  };
-
-  // --- what goes where
-  const from: Side = panes[active].selected.size > 0 || panes[other(active)].selected.size === 0 ? active : other(active);
-  const to = other(from);
-  const chosen = selectedEntries(from);
-  const paths = outermost(chosen.map((e) => e.path));
-  const tops = chosen.filter((e) => paths.includes(e.path));
-  const dest = panes[to].path;
-  const plan = isAway(dest) || chosen.some((e) => e.away);
-  const ready = !busy && paths.length > 0 && !!dest && (!!panes[from].path || chosen.every((e) => !(panes[from].listing?.entries ?? []).includes(e)));
-  // Counted here when the lists say it, else asked for.
-  const known = tops.every((e) => !e.is_dir || e.files != null);
-  const [measured, setMeasured] = useState<{ key: string; m: Measure } | null>(null);
-  const key = known || !panes[from].path ? "" : paths.join("\n");
+  const keep = (l: string[]) => { sessionStorage.setItem("vb-home-open", JSON.stringify(l)); return l; };
+  // What is open is read again; the old rows stay until the new ones are there.
   useEffect(() => {
-    if (!key) return;
-    let live = true;
-    const t = window.setTimeout(() => {
-      api.measure(key.split("\n")).then((m) => { if (live) setMeasured({ key, m }); }).catch(() => {});
-    }, 250);
-    return () => { live = false; window.clearTimeout(t); };
-  }, [key]);
-  const amount: Measure | null = known ? { files: tops.reduce((a, e) => a + (e.is_dir ? e.files ?? 0 : 1), 0), bytes: tops.reduce((a, e) => a + e.size, 0), more: false } : measured?.key === key ? measured.m : null;
-  const destName = useMemo(() => {
-    if (!dest) return "";
-    const rest = dest.replace(/[\\/]+$/, "").split(/[\\/]/).pop() ?? "";
-    const place = isAway(dest) ? undefined : placeOf(store.locations, dest);
-    if (isAway(dest) && dest.split("/").length <= 3) return panes[to].listing?.away ?? "";
-    return place && place.root_path.replace(/\\$/, "").toLowerCase() === dest.replace(/\\$/, "").toLowerCase() ? place.name : rest;
-  }, [dest, store.locations, panes, to]);
-
-  const facts = (side: Side) => {
-    const pane = panes[side];
-    if (!pane.path) return null;
-    const media = isAway(pane.path) ? null : placeOf(store.locations, pane.path)?.disk_media?.toUpperCase() ?? "";
-    const free = pane.listing?.free;
-    const sameDrive = paths[0]?.slice(0, 2).toLowerCase() === pane.path.slice(0, 2).toLowerCase() && !isAway(pane.path);
-    const after = side === to && free != null && amount && amount.files > 0 && !sameDrive ? free - amount.bytes : null;
-    return (
-      <>
-        {pane.listing?.away != null && <span>Not connected</span>}
-        {media && /SSD|HDD/.test(media) && <span>{media.includes("SSD") ? "SSD" : "Hard disk"}</span>}
-        {free != null && <span>{formatBytes(free)} free{after !== null && (after < 0 ? <span className="danger">, not enough room</span> : <>, {formatBytes(after)} after</>)}</span>}
-      </>
-    );
+    const mine = ++turn.current;
+    for (const p of opened) void read(p, mine);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [reloadKey, read]);
+  // Something chosen on another page: open the way to it.
+  useEffect(() => {
+    if (!path) return;
+    const up: string[] = [];
+    for (let p = parentOf(path); p; p = parentOf(p)) up.push(p);
+    setOpened((o) => keep([...new Set([...o, ...up])]));
+    for (const p of up) if (!kids[p]) void read(p, turn.current);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [path]);
+  const toggle = (p: string) => {
+    const on = !opened.includes(p);
+    setOpened(keep(on ? [...opened, p] : opened.filter((x) => x !== p)));
+    if (on) void read(p, turn.current);
   };
-
-  const menuItems = (side: Side, chosen: DirEntry[], on: DirEntry | null): MenuItem[] => {
-    const pane = panes[side];
-    const atRoot = !pane.path;
-    const away = pane.listing?.away != null;
-    const there = panes[other(side)].path;
-    const drives = atRoot && chosen.some((e) => (pane.listing?.entries ?? []).includes(e));
-    const none = chosen.length === 0 || drives;
-    const theirs = outermost([...panes[other(side)].selected]);
-    const one = chosen.length === 1 ? chosen[0] : null;
-    const show = one ?? null;
-    return [
-      ...(on?.is_dir ? [{ label: "Go into this folder", primary: true, onClick: () => open(side, on) } as MenuItem] : []),
-      { label: "Copy to the other side", disabled: busy || none || !there, onClick: () => void transfer(chosen.map((e) => e.path), there, false) },
-      { label: "Move to the other side", disabled: busy || none || !there, onClick: () => void transfer(chosen.map((e) => e.path), there, true) },
-      ...(on?.is_dir && theirs.length > 0 && panes[other(side)].path ? [{ label: `Copy the other side's selection into ${on.name}`, disabled: busy, onClick: () => void transfer(theirs, on.path, false) } as MenuItem] : []),
-      "-",
-      { label: "New folder", disabled: atRoot, onClick: () => void newFolder(side) },
-      { label: "Rename", disabled: !one || drives || one.away, onClick: () => void renameOne(side, one!) },
-      { label: "Checksum", disabled: !one || one.is_dir || one.away, onClick: () => void checksum(one!) },
-      { label: "Show in Explorer", disabled: away || (show?.away ?? false) || (!show && atRoot), onClick: () => void api.revealPath(show?.path ?? pane.path).catch((e) => store.toast(errorText(e), "error")) },
-      "-",
-      { label: "Show hidden files", key: pane.showHidden ? "✓" : "", onClick: () => setPanes((p) => ({ ...p, [side]: { ...p[side], showHidden: !p[side].showHidden } })) },
-      { label: "Reload", onClick: () => void load(side, pane.path, true) },
-      "-",
-      { label: "Move to trash", danger: true, disabled: none || chosen.some((e) => e.away), onClick: () => void remove(side, chosen) },
-    ];
-  };
-  const menu = (side: Side, e: DirEntry | null, ev: MouseEvent) => {
-    let chosen = selectedEntries(side);
-    if (e && !panes[side].selected.has(e.path)) {
-      select(side, e, { shiftKey: false, ctrlKey: false });
-      chosen = [e];
+  const lines: Line[] = [];
+  const walk = (rows: FolderRow[], depth: number) => {
+    for (const r of rows) {
+      if (!only(r)) continue;
+      lines.push({ r, depth, key: `${r.is_dir ? "d" : "f"}:${r.path}` });
+      if (!r.is_dir || !opened.includes(r.path)) continue;
+      const k = kids[r.path];
+      if (!k) lines.push({ r: null, depth: depth + 1, key: `w:${r.path}`, text: "Reading…" });
+      else {
+        walk(k.rows, depth + 1);
+        if (k.truncated) lines.push({ r: null, depth: depth + 1, key: `t:${r.path}`, text: "Only the first 1,000 are shown." });
+      }
     }
-    ctx.open(ev, menuItems(side, chosen, e));
   };
+  walk(roots ?? [], 0);
+  const low = path?.toLowerCase();
+  const chosen = low ? [roots ?? [], ...Object.values(kids).map((k) => k.rows)].flat().find((r) => r.path.toLowerCase() === low) ?? null : null;
+  return { lines, opened, toggle, chosen };
+}
 
-  const arrow = from === "left" ? "→" : "←";
-  const go = (word: string) => (from === "left" ? `${word} ${arrow}` : `${arrow} ${word}`);
-  const why = !dest ? "Open the folder it should go to on the other side" : paths.length === 0 ? "Choose files or folders first" : plan ? `Into ${destName}. It waits until its drives are connected` : `Into ${destName}`;
+export default function Files({ store }: { store: Store }) {
+  const { filter, place, path, query } = store.view;
+  const filters = store.view.filters ?? NO_FILTERS;
+  const setFilters = (f: Filters) => store.show({ filters: f });
+  const [again, setAgain] = useState(0);
+  const { tree, failed, key } = useFolders(store, again);
+  const twice = useTwice(store);
+  const steps = useFolderSteps(store, () => setAgain((n) => n + 1));
+  const news = useNews(store, key);
+  const [ticks, setTicks] = useState<Map<string, FolderRow>>(new Map());
+  /** The copier: null closed, else what it opens with (nothing: any folder). */
+  const [copy, setCopy] = useState<string[] | null>(null);
+  const [space, setSpace] = useState(false);
+  const drive = place && place !== PC && place !== NEW_DRIVE ? locationById(store, place) : undefined;
+  // A drive that was removed meanwhile.
+  useEffect(() => { if (place && place !== PC && place !== NEW_DRIVE && !store.loading && !drive) store.show({ place: null }); }, [place, drive, store]);
 
-  return (
-    <div className="sheet-backdrop">
-    <div className="sheet sheet-files" role="dialog" aria-label="Copy files">
-      <header className="page-head row-between">
-        <div className="row"><h1>Copy files</h1><Help>Open the folder to copy from on one side and the folder to copy to on the other, choose, and press Copy. The arrow in front of a folder opens it in place; a double click goes into it. Drop something on a folder to put it in there, and hold Shift to move it. Everything else is on the right-click menu. Copies are checked, replaced files go to the trash first, and progress is at the bottom of the window. Drives that are not connected are listed too: what you do with them is planned and starts when you say so.</Help></div>
-        <div className="row">
-          <label className="row small muted" title="What happens when a file with that name is already there">
-            <span className="nowrap">Already there</span>
-            <select value={policy} onChange={(e) => setPolicy(e.target.value as ConflictPolicy | "")}>
-              <option value="">As in Settings</option>
-              {CONFLICT_POLICIES.map((p) => <option key={p.value} value={p.value}>{p.label}</option>)}
-            </select>
-          </label>
-          <button className="btn btn-ghost" title="Close (Esc). Running copies carry on" onClick={onClose}>Close</button>
-        </div>
-      </header>
+  const only = (r: FolderRow) => (!drive || r.holders.some((h) => h.location_id === drive.id) || r.goes_to.some((h) => h.location_id === drive.id)) && (filter !== "not" || open(r) > 0);
+  const { lines, opened, toggle, chosen } = useTree(store, tree?.rows, key, path, only);
+  useEffect(() => setTicks(new Map()), [filter, place]);
+  // The figures of what is ticked are those of now.
+  const now = useMemo(() => new Map(lines.flatMap((l) => (l.r ? [[l.r.path, l.r] as const] : []))), [lines]);
+  // One that does not show any more (its folder was closed) does not count.
+  const ticked = [...ticks.keys()].flatMap((p) => now.get(p) ?? []).filter((r) => ![...ticks.keys()].some((p) => p !== r.path && now.has(p) && r.path.toLowerCase().startsWith(`${p.toLowerCase()}/`)));
+  const tick = (r: FolderRow) => setTicks((t) => { const n = new Map(t); if (!n.delete(r.path)) n.set(r.path, r); return n; });
 
-      <div className="files">
-        {(["left", "right"] as Side[]).map((side) => {
-          const pane = panes[side];
-          const count = selectedEntries(side).length;
-          return (
-            <section key={side} ref={side === "left" ? leftPaneRef : undefined} className={`pane pane-${side} ${active === side ? "pane-active" : ""} ${drop?.side === side && !drop.dir ? "pane-drop" : ""}`} onMouseDown={() => setActive(side)}
-              onDragOver={(ev) => { ev.preventDefault(); const dir = dirAt(ev); setDrop((d) => (d?.side === side && d.dir === dir ? d : { side, dir })); }} onDragLeave={(ev) => { if (!ev.currentTarget.contains(ev.relatedTarget as Node | null)) setDrop(null); }} onDrop={(ev) => onDrop(side, ev)}>
-              <div className="pane-head">
-                <button className="btn btn-sm btn-ghost" title="Up one level" aria-label="Up one level" disabled={!pane.path} onClick={() => load(side, pane.listing?.parent ?? "")}>↑</button>
-                <Crumbs store={store} path={pane.path} away={pane.listing?.away ?? null} go={(p) => void load(side, p)} />
-                <button className="btn btn-sm btn-ghost" title="More" aria-label="More" aria-haspopup="menu" onClick={(ev) => ctx.open(ev, menuItems(side, selectedEntries(side), null), ev.currentTarget.getBoundingClientRect())}>⋯</button>
-              </div>
-              <Tree key={pane.path} rows={rows[side]} selected={pane.selected} atRoot={!pane.path} error={pane.error} dropOn={drop?.side === side ? drop.dir : null}
-                act={{ onSelect: (e, ev) => select(side, e, ev), onOpen: (e) => open(side, e), onToggle: (e) => void toggle(side, e), onMenu: (e, ev) => menu(side, e, ev), onDragStart: (e, ev) => onDragStart(side, e, ev) }} />
-              <div className="pane-foot">
-                <span className="pane-facts">{facts(side)}</span>
-                <span>{count > 0 ? `${formatCount(count)} selected` : `${formatCount((pane.listing?.entries ?? []).filter((e) => pane.showHidden || !e.hidden).length)} here`}</span>
-              </div>
-            </section>
-          );
-        })}
-        <div className="files-mid">
-          <button className="btn btn-primary" disabled={!ready} title={why} onClick={() => transfer(paths, dest, false)}>{go(plan ? "Plan copy" : "Copy")}</button>
-          <button className="btn" disabled={!ready} title={why} onClick={() => transfer(paths, dest, true)}>{go(plan ? "Plan move" : "Move")}</button>
-          {paths.length > 0 && (
-            <div className="small muted files-what">
-              {amount ? <><div>{amount.more ? "over " : ""}{formatCount(amount.files)} file{amount.files === 1 ? "" : "s"}</div><div>{formatBytes(amount.bytes)}</div></> : <div>counting…</div>}
-              {destName && <div className="ellipsis" title={dest}>to <b>{destName}</b></div>}
-            </div>
-          )}
-        </div>
+  const searching = query.trim() !== "" || activeCount(filters) > 0;
+  const setQuery = (q: string) => store.show({ query: q });
+  const sum = tree?.sum;
+  const gone = news.filter((r) => r.what === "gone");
+  const lost = store.locations.filter((l) => l.kind !== "ignored" && l.gone);
+  const nGone = gone.reduce((n, r) => n + r.open, 0) + lost.reduce((n, l) => n + l.gone!.files, 0);
+  const plan = store.plan;
+  const nWait = plan ? plan.approved + plan.scheduled + plan.void : 0;
+  const ideas = store.suggestions.filter((s) => s.status === "open").length;
+  const total = store.locations.reduce((a, l) => a + l.file_count, 0);
+  const known = store.locations.filter((l) => l.kind !== "ignored");
+
+  const chips: { k: FileFilter; label: string; n?: number; title?: string; always?: boolean }[] = [
+    { k: "all", label: "All", always: true },
+    { k: "not", label: "Not safe", n: sum && !drive ? open(sum) : undefined, title: "On no vault yet, or a vault has an older version", always: true },
+    { k: "wait", label: "Waiting", n: nWait, title: "What you decided and is not done yet. It can be taken off again", always: true },
+    { k: "twice", label: "Twice", n: twice("").files, title: "Files with a second copy that could go", always: true },
+    { k: "gone", label: "Gone", n: nGone, title: "On record, and not on their drive any more", always: true },
+    { k: "news", label: "Changed", n: news.filter((r) => r.what !== "gone").reduce((n, r) => n + r.files, 0), title: "What the last scans found new, changed or moved" },
+    { k: "ideas", label: "Suggested", n: ideas, title: "Files somebody suggests to erase, copy, move or rename. You decide" },
+  ];
+  const title = searching && !drive ? "Files" : place === PC ? "This computer" : place === NEW_DRIVE ? "Add a drive" : drive?.name ?? "Files";
+  const pick = (k: FileFilter) => { if (k === "twice" && filter !== "twice") openWith({}, twice("").scope); store.show({ filter: k, query: "", path: null, ...(k === "all" || k === "not" ? {} : { place: null }) }); };
+
+  let body;
+  if (searching) body = <Results store={store} query={query} filters={drive && filters.drives.length === 0 ? { ...filters, drives: [drive.id] } : filters} onOpen={(p) => store.show({ filter: "all", place: null, query: "", path: p || null })} onCopy={setCopy} />;
+  else if (place === PC) body = <Computer store={store} />;
+  else if (place === NEW_DRIVE) body = <AddDrive store={store} />;
+  else if (filter === "wait") body = <Scheduled store={store} />;
+  else if (filter === "twice") body = <Duplicates store={store} />;
+  else if (filter === "ideas") body = <div className="v-stack">{store.suggestions.length === 0 && <Empty title="No suggestions" />}<Suggestions store={store} /></div>;
+  else if (filter === "news") body = <News store={store} steps={steps} rows={news.filter((r) => r.what !== "gone")} clear />;
+  else if (filter === "gone") {
+    body = nGone + gone.length === 0 ? <Empty title="Nothing is gone">Every file on record was on its drive at the last scan.</Empty> : (
+      <div className="v-stack">
+        {lost.map((l) => <div key={l.id}><div className="group-head"><b>{l.name}</b></div><GoneNotice store={store} l={l} gone={l.gone!} /></div>)}
+        <News store={store} steps={steps} rows={gone} />
       </div>
-      {ctx.menu}
-    </div>
-    </div>
+    );
+  } else {
+    const mine = drive ? news.filter((r) => r.location_id === drive.id) : [];
+    body = (
+      <div className="v-split">
+        <div className="v-stack">
+          {drive && <FormatJob store={store} l={drive} />}
+          {drive?.gone && !(store.scans[drive.id] && !store.scans[drive.id].done) && <GoneNotice store={store} l={drive} gone={drive.gone} />}
+          {mine.length > 0 && filter === "all" && <News store={store} steps={steps} rows={mine} plain />}
+          {failed ? <div className="small warn">{failed}</div> : !tree ? <div className="small muted">Reading…</div>
+            : known.length === 0 && !store.loading ? <Empty title="No drives yet"><button className="btn btn-primary" onClick={() => store.show({ place: NEW_DRIVE })}>Add a drive</button></Empty>
+            : lines.length === 0 ? <Empty title={filter === "not" ? "Everything here is safe" : drive ? "Nothing on record" : "Nothing on record yet"}>{filter === "not" ? "No file waits for a vault." : "A drive is scanned by itself when it is connected."}</Empty>
+            : (
+              <div className="v-card v-list" role="table" aria-label="Files">
+                <div className="v-row h" role="row"><span /><span>Name</span><span>Safe?</span><span>Where</span><span className="r">Size</span></div>
+                {lines.map(({ r, depth, key: k, text }) => {
+                  if (!r) return <div key={k} className="v-note" style={{ paddingLeft: 60 + depth * 20 }}>{text}</div>;
+                  const isOpen = opened.includes(r.path);
+                  const at = drive && r.holders.find((h) => h.location_id === drive.id);
+                  const choose = () => { setTicks(new Map()); store.show({ path: r.path }); };
+                  return (
+                    <div
+                      key={k} role="row" tabIndex={0} aria-selected={path === r.path} className={`v-row ${path === r.path || ticks.has(r.path) ? "on" : ""}`}
+                      onClick={choose} onDoubleClick={() => r.is_dir && toggle(r.path)}
+                      onContextMenu={(e) => { choose(); steps.openMenu(e, r, twice(r.path, r.is_dir), more(store, r, setCopy)); }}
+                      onKeyDown={(e) => {
+                        if (e.target !== e.currentTarget) return;
+                        if (e.key === "Enter") choose();
+                        else if (e.key === " ") tick(r);
+                        else if (r.is_dir && ((e.key === "ArrowRight" && !isOpen) || (e.key === "ArrowLeft" && isOpen))) toggle(r.path);
+                        else if (e.key === "ArrowDown") (e.currentTarget.nextElementSibling as HTMLElement | null)?.focus();
+                        else if (e.key === "ArrowUp") (e.currentTarget.previousElementSibling as HTMLElement | null)?.focus();
+                        else return;
+                        e.preventDefault();
+                      }}
+                    >
+                      <input type="checkbox" aria-label={`Tick ${r.name}`} checked={ticks.has(r.path)} onClick={(e) => e.stopPropagation()} onChange={() => tick(r)} />
+                      <div className="nm" style={{ paddingLeft: depth * 20 }}>
+                        {r.is_dir ? <button className="v-plain fold" aria-expanded={isOpen} aria-label={`${isOpen ? "Close" : "Open"} ${r.name}`} onClick={(e) => { e.stopPropagation(); toggle(r.path); }}><span className={`chev ${isOpen ? "open" : ""}`}>▶</span></button> : <span className="fold" />}
+                        <Icon n={r.is_dir ? "files" : "file"} /><span title={r.name}>{r.name}</span>
+                      </div>
+                      <ShareBar parts={parts(r)} title={inWords(r)} />
+                      <Dots store={store} ids={r.holders.map((h) => h.location_id)} />
+                      <span className="r" title={nFiles(at?.files ?? r.files)}>{formatBytes(at?.bytes ?? r.bytes)}</span>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+        </div>
+        <aside className="v-card v-panel">
+          {ticked.length > 1 ? <Many store={store} rows={ticked} steps={steps} done={() => setTicks(new Map())} />
+            : ticked[0] ?? chosen ? <One key={(ticked[0] ?? chosen)!.path} store={store} r={(ticked[0] ?? chosen)!} two={twice((ticked[0] ?? chosen)!.path, (ticked[0] ?? chosen)!.is_dir)} steps={steps} copy={setCopy} />
+            : drive ? <Drive key={drive.id} store={store} id={drive.id} news={mine} steps={steps} copy={setCopy} />
+            : <All store={store} sum={sum} steps={steps} copy={() => setCopy([])} space={() => setSpace(true)} />}
+        </aside>
+      </div>
+    );
+  }
+
+  const listed = place !== PC && place !== NEW_DRIVE;
+  return (
+    <>
+      {steps.menu}
+      <Top title={title}>
+        <FindBar query={query} setQuery={setQuery} filters={filters} setFilters={setFilters} drives={known} total={drive ? drive.file_count : total} focus={query !== ""} />
+      </Top>
+      <div className="v-body">
+        {listed && !searching && (
+          <div className="v-chips">
+            {chips.filter((c) => c.always || c.n || filter === c.k || (c.k === "ideas" && store.suggestions.length > 0)).map((c) => (
+              <button key={c.k} className={`v-chip ${filter === c.k ? "on" : ""}`} aria-pressed={filter === c.k} title={c.title} onClick={() => pick(c.k)}>{c.label}{!!c.n && <span>{formatCount(c.n)}</span>}</button>
+            ))}
+          </div>
+        )}
+        <Safe key={`${filter}|${place}|${searching}`}>{body}</Safe>
+      </div>
+      {copy !== null && <Safe onClose={() => setCopy(null)}><Copier store={store} sources={copy} start={copy.length === 0 && drive?.online ? drive.root_path : undefined} onClose={() => setCopy(null)} /></Safe>}
+      {space && <Safe onClose={() => setSpace(false)}><Sheet title="What fills the vaults" onClose={() => setSpace(false)}><Space store={store} onTrash={(id) => { setSpace(false); store.details(id); }} onDups={(id) => { setSpace(false); openWith({ drives: [id] }, "within"); store.show({ filter: "twice", place: null }); }} onBrowse={(p) => { setSpace(false); store.show({ filter: "all", place: null, path: p || null }); }} /></Sheet></Safe>}
+    </>
+  );
+}
+
+const reveal = (store: Store, id: string, rel: string) => void api.revealIn(id, rel).catch((e) => store.toast(errorText(e), "error"));
+
+/** What only this page can do with a row, on top of its menu. */
+function more(store: Store, r: FolderRow, copy: (p: string[]) => void) {
+  const from = sourcePath(store, r);
+  return [
+    ...r.holders.filter((h) => locationById(store, h.location_id)?.online).slice(0, 4).map((h) => ({ label: `Open on ${locationById(store, h.location_id)!.name}`, title: "In Explorer", onClick: () => reveal(store, h.location_id, r.path) })),
+    { label: "Copy to…", disabled: !from, onClick: () => from && copy([from]) },
+  ];
+}
+
+function One({ store, r, two, steps, copy }: { store: Store; r: FolderRow; two: Twice; steps: FolderSteps; copy: (p: string[]) => void }) {
+  const [view, setView] = useState<FolderView | null>(null);
+  const [vault, setVault] = useState<string | null>(null);
+  const standard = r.is_dir ? STANDARD.find((f) => f.toLowerCase() === r.path.toLowerCase()) : undefined;
+  const vaults = store.locations.filter((l) => l.kind === "vault" && !l.retired_vault);
+  useEffect(() => {
+    let old = false;
+    api.libraryFolder(r.is_dir ? r.path : parentOf(r.path)).then((v) => { if (!old) setView(v); }).catch(() => {});
+    if (standard) api.folderVaults().then((fv) => { if (!old) setVault(fv.find((f) => f.folder === standard)?.location_id ?? ""); }).catch(() => {});
+    return () => { old = true; };
+  }, [r.path, r.is_dir, standard]);
+  const file = r.is_dir ? null : view?.children.find((n) => !n.is_dir && n.path.toLowerCase() === r.path.toLowerCase());
+  const next = steps.next(r, two);
+  const goes = r.goes_to.map((h) => locationById(store, h.location_id)).filter((l) => l && !r.holders.some((h) => h.location_id === l.id));
+  const from = sourcePath(store, r);
+  const canStay = mayStay(store, r);
+  const assign = (id: string) => void steps.step(async () => {
+    await api.setFolderVault(standard!, id || null);
+    setVault(id);
+    return id ? `New files in ${standard} go to ${locationById(store, id)?.name ?? "that vault"}.` : `The app chooses the vault for ${standard} by free space.`;
+  });
+  return (
+    <>
+      <h2>{r.name}</h2>
+      <p>{r.is_dir ? `${nFiles(r.files)}, ` : ""}{formatBytes(r.bytes)}{file && `, ${formatMtime(file.mtime).split(",")[0]}`}</p>
+      <States row={r} twice={two} />
+      {next && <button className="v-btn go" disabled={steps.busy} title={next.title} onClick={next.run}>{next.label}{next.label === "Back up" ? (r.goes_to.length === 1 ? ` to ${locationById(store, r.goes_to[0].location_id)?.name ?? "a vault"}` : ` ${formatCount(r.ready)}`) : next.label === "Clean up" ? ` ${formatBytes(two.bytes)}…` : ""}</button>}
+      {next?.label !== "Clean up" && two.files > 0 && <button className="v-btn" onClick={() => steps.cleanUp(r.path, two)}>Clean up {formatBytes(two.bytes)}…</button>}
+      {r.going > 0 && <button className="v-btn" title="See what waits, or take it off" onClick={() => store.show({ filter: "wait", place: null })}>See what waits</button>}
+      <h4>Copies</h4>
+      {r.holders.map((h) => {
+        const l = locationById(store, h.location_id);
+        return (
+          <div key={h.location_id} className="v-copy" title={`${nFiles(h.files)}, ${formatBytes(h.bytes)}`}>
+            <Icon n={kindIcon(l?.kind)} /><span className="ellipsis">{l?.name ?? "Removed drive"}</span>
+            <span className="st">{h.files < r.files ? `${formatCount(h.files)} of ${formatCount(r.files)}` : ""}{l && !l.online ? " away" : ""}</span>
+            {l?.online && <button className="v-plain" title={`Open on ${l.name}`} aria-label={`Open on ${l.name}`} onClick={() => reveal(store, l.id, r.path)}><Icon n="open" size={16} /></button>}
+          </div>
+        );
+      })}
+      {goes.map((l) => <div key={l!.id} className="v-copy muted" title="New files go there"><Icon n={kindIcon(l!.kind)} /><span className="ellipsis">{l!.name}</span><span className="st">{r.going > 0 ? "waiting" : "next"}</span></div>)}
+      {standard && vaults.length > 1 && vault !== null && (
+        <>
+          <h4 title="Files that are on another vault already are not moved">New files go to</h4>
+          <select value={vault} disabled={steps.busy} onChange={(e) => assign(e.target.value)}>
+            <option value="">The vault with the most room</option>
+            {vaults.map((v) => <option key={v.id} value={v.id}>{v.name}</option>)}
+          </select>
+        </>
+      )}
+      {r.is_dir && view && view.families.length > 1 && <div className="v-key" style={{ marginTop: 14 }}>{view.families.slice(0, 5).map((f) => <span key={f.family} title={nFiles(f.files)}>{FAMILY_LABEL[f.family]} {formatBytes(f.bytes)}</span>)}</div>}
+      {file && <div className="v-key" style={{ marginTop: 14 }}><span title="A checksum lets a later check find damage">{file.hashed > 0 ? "Checksum on record" : "No checksum yet"}</span></div>}
+      <div className="v-acts">
+        <button disabled={!from} title={from ? undefined : "No copy of it is on a drive the app knows"} onClick={() => from && copy([from])}><Icon n="files" />Copy to…</button>
+        {(canStay || r.kept_here) && <button disabled={steps.busy} title={r.kept_here ? "It counts as not backed up again" : "Never back it up. Copies already on a vault stay there"} onClick={() => steps.keepHere(r.path, !r.kept_here)}><Icon n="skip" />{r.kept_here ? "Back it up again" : "Leave out of backup"}</button>}
+        <button title={`What the app did in ${r.path}`} onClick={() => { historyOf.set(r.path); store.go("changes"); }}><Icon n="log" />History</button>
+      </div>
+    </>
+  );
+}
+
+function Many({ store, rows, steps, done }: { store: Store; rows: FolderRow[]; steps: FolderSteps; done: () => void }) {
+  const ready = rows.reduce((n, r) => n + r.ready, 0);
+  const dirs = rows.filter((r) => mayStay(store, r) && !r.kept_here);
+  const names = dirs.length === 1 ? dirs[0].name : `${dirs.length} folders`;
+  const backUp = () => void steps.step(async () => {
+    const all = { files: 0, bytes: 0, started: [] as string[], missing: [] as string[] };
+    for (const r of rows.filter((x) => x.ready > 0)) {
+      const c = await api.folderBackUp(r.path);
+      all.files += c.files; all.bytes += c.bytes;
+      all.started = [...new Set([...all.started, ...c.started])];
+      all.missing = [...new Set([...all.missing, ...c.missing])];
+    }
+    done();
+    return told(all, "Backing up");
+  });
+  const leave = async () => {
+    if (!(await confirm(`Never back up ${names}?\n\n${dirs.map((r) => r.path).slice(0, 12).join("\n")}${dirs.length > 12 ? "\n…" : ""}\n\nCopies already on a vault stay there. What waits to be copied from them is taken off.`, { title: "Leave out of backup", kind: "warning", okLabel: "Leave out", cancelLabel: "Cancel" }))) return;
+    void steps.step(async () => {
+      for (const r of dirs) await api.folderKeepHere(r.path, true);
+      done();
+      return `Not backed up any more: ${names}.`;
+    });
+  };
+  return (
+    <>
+      <h2>{formatCount(rows.length)} ticked</h2>
+      <p>{nFiles(rows.reduce((n, r) => n + r.files, 0))}, {formatBytes(rows.reduce((n, r) => n + r.bytes, 0))}</p>
+      <button className="v-btn go" disabled={steps.busy || ready === 0} title={ready === 0 ? "Nothing new in them to copy" : undefined} onClick={backUp}>{ready > 0 ? `Back up ${nFiles(ready)}` : "Nothing to back up"}</button>
+      <div className="v-acts">
+        {dirs.length > 0 && <button disabled={steps.busy} title={`Never back up:\n${dirs.map((r) => r.path).join("\n")}`} onClick={() => void leave()}><Icon n="skip" />Leave {names} out</button>}
+        <button onClick={done}><Icon n="ok" />Clear the ticks</button>
+      </div>
+    </>
+  );
+}
+
+function Drive({ store, id, news, steps, copy }: { store: Store; id: string; news: NewsRow[]; steps: FolderSteps; copy: (p: string[]) => void }) {
+  const l = locationById(store, id)!;
+  const live = store.scans[id];
+  const running = !!live && !live.done;
+  const h = store.health[id];
+  const used = usedShare(l);
+  const ready = news.filter((r) => r.what === "new" || r.what === "changed").reduce((n, r) => n + r.ready, 0);
+  const waits = store.plan?.targets.find((t) => t.location_id === id);
+  const scan = (deep: boolean, verify = false) => void api.startScan(id, deep, verify).catch((e) => store.toast(errorText(e), "error"));
+  const kind = { vault: "Vault", staging: "Staging drive", device: "Device", cloud: "Cloud folder", ignored: "", computer: "" }[l.kind];
+  return (
+    <>
+      <h2>{l.name}</h2>
+      <p>{kind}{l.online ? "" : `, away. Seen ${timeAgo(l.last_seen)}`}</p>
+      {used !== null && <><ShareBar height={10} parts={[{ n: used, color: "accent", label: "" }, { n: 100 - used, color: "line", label: "" }]} /><div className="v-axis"><span>{formatBytes(l.free_bytes)} free</span><span>{formatBytes(l.total_bytes)}</span></div></>}
+      {h && l.online && (h.light === "red" || h.light === "amber") && <div className="callout warn" style={{ marginTop: 10 }}><HealthLight health={h} online /> {h.reasons[0] ?? "This drive needs a look"}</div>}
+      {running && <div style={{ marginTop: 12 }}><WorkBar w={scanWork(store, id, live)} compact /><button className="link-btn small" onClick={() => void api.cancelOp(`scan:${id}`).catch((e) => store.toast(errorText(e), "error"))}>Stop the scan</button></div>}
+      {ready > 0 && <button className="v-btn go" disabled={steps.busy} onClick={() => void steps.step(async () => told(await api.folderBackUp("", id, "all"), "Backing up"))}>Back up {nFiles(ready)}</button>}
+      {waits && waits.approved + waits.scheduled > 0 && <button className={`v-btn ${ready === 0 && l.online ? "go" : ""}`} onClick={() => store.show({ filter: "wait", place: null })}>{l.online ? `See the ${formatCount(waits.approved + waits.scheduled)} that wait` : `${formatCount(waits.approved + waits.scheduled)} wait for it`}</button>}
+      {l.online ? canEject(l) && <button className="v-btn" title="Make it safe to unplug" disabled={store.opStates.some((o) => o.key === `disconnect:${id}`)} onClick={() => void askDisconnect(store, l)}><Icon n="eject" />Eject</button>
+        : <button className="v-btn" disabled><Icon n="plug" />Plug it in</button>}
+      <div className="v-acts">
+        <button disabled={!l.online || running} title={`${l.last_scan ? `Last ${timeAgo(l.last_scan)}` : "Never scanned"}. F5`} onClick={() => scan(false)}><Icon n="find" />Scan again</button>
+        <button disabled={!l.online || running} title={`Reads every file back and compares it with its checksum. Slow${h?.last_verify ? `. Last ${timeAgo(h.last_verify)}` : ""}`} onClick={() => scan(true, true)}><Icon n="shield" />Check for damage</button>
+        <button disabled={!l.online} title="Copy, move, rename or make folders on it" onClick={() => copy([])}><Icon n="files" />Browse and copy…</button>
+        <button title="Name, role, trash, health, history, format" onClick={() => store.details(id)}><Icon n="gear" />Details and tools…</button>
+      </div>
+    </>
+  );
+}
+
+function All({ store, sum, steps, copy, space }: { store: Store; sum: FolderRow | undefined; steps: FolderSteps; copy: () => void; space: () => void }) {
+  return (
+    <>
+      <h2>{sum ? nFiles(sum.files) : "…"}</h2>
+      <p>{sum ? `${formatBytes(sum.bytes)}. Pick a folder to see its copies.` : ""}</p>
+      {sum && <ShareBar height={10} parts={parts(sum)} title={inWords(sum)} />}
+      {sum && sum.ready > 0 && <button className="v-btn go" style={{ marginTop: 14 }} disabled={steps.busy} title={`${nFiles(sum.ready)}, new and changed`} onClick={() => void steps.step(async () => told(await api.folderBackUp(""), "Backing up"))}>Back up all {formatCount(sum.ready)}</button>}
+      <div className="v-acts">
+        <button title="Sort loose files into folders, with clear names" onClick={() => store.go("tidy")}><Icon n="tidy" />Tidy…</button>
+        <button title="What fills each vault, and what would free room" onClick={space}><Icon n="space" />Space…</button>
+        <button title="Two folders side by side, on any drive" onClick={copy}><Icon n="files" />Browse and copy…</button>
+      </div>
+    </>
   );
 }

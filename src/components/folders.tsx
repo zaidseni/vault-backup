@@ -1,10 +1,9 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
+import { useCallback, useEffect, useMemo, useState, type MouseEvent as ReactMouseEvent } from "react";
 import { api, errorText, type Cleaning, type DedupScope, type FolderRow, type Holder, type TwiceRow } from "../api";
-import { formatBytes, formatCount, formatDate, timeAgo } from "../format";
+import { formatBytes, formatCount } from "../format";
 import { openWith } from "../pages/Duplicates";
-import { askDisconnect, canEject, everyChange, findOn, historyOf, locationById, type Store } from "../store";
+import { historyOf, locationById, type Store } from "../store";
 import { useContextMenu, type MenuItem } from "./desk";
-import { HealthLight, whereNow } from "./ui";
 
 /* What every page says about a folder and offers for it: one state, one
    button, one menu (docs/DESIGN-v9-folders.md). */
@@ -19,7 +18,7 @@ const under = (path: string, top: string) => path.toLowerCase() === top.toLowerC
 /** What to say when some work was approved: under way, or waiting for a drive. */
 export function told(r: Cleaning, doing: string): string {
   if (r.files === 0) return "Nothing to do here any more.";
-  if (r.started.length === 0 && r.missing.length > 0) return `${nFiles(r.files)} noted. Connect ${list(r.missing)}, then press Do it now.`;
+  if (r.started.length === 0 && r.missing.length > 0) return `${nFiles(r.files)} noted. Connect ${list(r.missing)}: it starts from Files, Waiting.`;
   return `${doing} ${nFiles(r.files)} (${formatBytes(r.bytes)})${r.missing.length > 0 ? `; the rest needs ${list(r.missing)}` : ""}.`;
 }
 
@@ -48,7 +47,7 @@ export function states(r: FolderRow, twice?: Twice): Said[] {
 /** The part of the menu that only shows: every page has it for its folders. */
 export function folderLinks(store: Store, path: string, inside = false): MenuItem[] {
   return [
-    ...(inside ? [] : [{ label: "Find in it", title: path, onClick: () => { store.setFocusPath(path); store.go("library"); } }]),
+    ...(inside ? [] : [{ label: "Show in Files", title: path, onClick: () => { store.show({ filter: "all", place: null, query: "", path }); } }]),
     { label: "History", title: `What the app did in ${path || "all folders"}`, onClick: () => { historyOf.set(path); store.go("changes"); } },
   ];
 }
@@ -76,22 +75,23 @@ export function useFolderSteps(store: Store, again: () => void) {
       await api.folderKeepHere(path, on);
       return on ? "It stays where it is and is not backed up." : "It is backed up again when you say so.";
     });
-  const cleanUp = (path: string, twice?: Twice) => { openWith({ folder: path }, twice?.scope); findOn.set({ tab: "dups" }); store.go("library"); window.dispatchEvent(new Event("vb:find-on")); };
-  const look = (path: string) => { store.setFocusPath(path); store.go("library"); };
-  const review = () => { everyChange.set(true); store.go("pending"); window.dispatchEvent(new Event("vb:every")); };
+  const cleanUp = (path: string, twice?: Twice) => { openWith({ folder: path || null }, twice?.scope); store.show({ filter: "twice", place: null, query: "" }); };
+  /** The drive that read back something else has the list. */
+  const damaged = (r: FolderRow) => { const ids = r.holders.map((h) => h.location_id); store.details(ids.find((id) => (store.health[id]?.mismatches ?? 0) > 0) ?? ids[0]); };
+  const review = () => { store.planPage("changes"); };
 
   /** The one next step, if there is one. */
   const next = (r: FolderRow, twice?: Twice): { label: string; title: string; run: () => void } | null => {
     if (r.ready > 0) return { label: "Back up", title: `Copy ${nFiles(r.ready)}${r.goes_to.length > 0 ? ` to ${list(r.goes_to.map((h) => locationById(store, h.location_id)?.name ?? "a vault"))}` : ""}`, run: () => void backUp(r.path) };
-    if (r.new + r.changed > 0) return { label: "Look", title: "It has no place on a vault yet: see Back up", run: review };
+    if (r.new + r.changed > 0) return { label: "Look", title: "It has no place on a vault yet: see it under Plan", run: review };
     if (twice && twice.files > 0) return { label: "Clean up", title: "See the copies and choose which stays", run: () => cleanUp(r.path, twice) };
-    if (r.damaged > 0) return { label: "Look", title: "Find the copies of these files", run: () => look(r.path) };
+    if (r.damaged > 0) return { label: "Look", title: "See which files did not read back as they were", run: () => damaged(r) };
     if (r.older > 0) return { label: "Look", title: "Choose which version stays", run: review };
     return null;
   };
 
   const items = (r: FolderRow, twice?: Twice, more: MenuItem[] = []): MenuItem[] => {
-    const canStay = r.is_dir && r.path !== "" && r.holders.some((h) => { const l = locationById(store, h.location_id); return l?.kind === "device" || l?.kind === "cloud" || l?.retired_vault; });
+    const canStay = mayStay(store, r);
     return [
       ...more,
       ...(more.length > 0 ? ["-" as const] : []),
@@ -105,8 +105,11 @@ export function useFolderSteps(store: Store, again: () => void) {
     ];
   };
   const openMenu = (e: ReactMouseEvent, r: FolderRow, twice?: Twice, more?: MenuItem[], under?: DOMRect) => ctx.open(e, items(r, twice, more), under);
-  return { busy, step, backUp, next, openMenu, menu: ctx.menu };
+  return { busy, step, backUp, keepHere, cleanUp, next, openMenu, menu: ctx.menu };
 }
+/** Only what is on a device or in the cloud can be left out of the backup. */
+export const mayStay = (store: Store, r: FolderRow) => r.is_dir && r.path !== "" && r.holders.some((h) => { const l = locationById(store, h.location_id); return l?.kind === "device" || l?.kind === "cloud" || l?.retired_vault; });
+
 export type FolderSteps = ReturnType<typeof useFolderSteps>;
 
 export function States({ row, twice }: { row: FolderRow; twice?: Twice }) {
@@ -152,82 +155,6 @@ export function useTwice(store: Store): (path: string, isDir?: boolean) => Twice
 /** Something to do in it, or under way. */
 export const needsYou = (r: FolderRow, two?: Twice) => r.new + r.changed + r.gone + r.damaged + r.older + r.going > 0 || (!!two && two.files > 0);
 
-/** The folders of all drives as one tree; opened folders are remembered. */
-export function FolderTable({ store, roots, only, reloadKey, steps, twice }: {
-  store: Store; roots: FolderRow[]; only?: (r: FolderRow, twice: Twice) => boolean; reloadKey: string; steps: FolderSteps; twice: (path: string, isDir?: boolean) => Twice;
-}) {
-  const [open, setOpen] = useState<string[]>(() => { try { const v = JSON.parse(sessionStorage.getItem("vb-home-open") ?? "[]"); return Array.isArray(v) ? v : []; } catch { return []; } });
-  const [kids, setKids] = useState<Record<string, { rows: FolderRow[]; truncated: boolean }>>({});
-  const turn = useRef(0);
-  const read = useCallback(async (path: string, mine: number) => {
-    try {
-      const t = await api.folderTree(path);
-      if (turn.current === mine) setKids((k) => ({ ...k, [path]: { rows: t.rows, truncated: t.truncated } }));
-    } catch (e) {
-      if (turn.current === mine) store.toast(errorText(e), "error");
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-  // What is open is read again; the old rows stay until the new ones are there.
-  useEffect(() => {
-    const mine = ++turn.current;
-    for (const p of open) void read(p, mine);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [reloadKey, read]);
-  const toggle = (path: string) => {
-    const now = open.includes(path) ? open.filter((p) => p !== path) : [...open, path];
-    setOpen(now);
-    sessionStorage.setItem("vb-home-open", JSON.stringify(now));
-    if (now.includes(path)) void read(path, turn.current);
-  };
-
-  const lines: { r: FolderRow | null; depth: number; key: string; text?: string }[] = [];
-  const walk = (rows: FolderRow[], depth: number) => {
-    for (const r of rows) {
-      if (only && !only(r, twice(r.path, r.is_dir))) continue;
-      lines.push({ r, depth, key: `${r.is_dir ? "d" : "f"}:${r.path}` });
-      if (!r.is_dir || !open.includes(r.path)) continue;
-      const k = kids[r.path];
-      if (!k) lines.push({ r: null, depth: depth + 1, key: `w:${r.path}`, text: "Reading…" });
-      else {
-        walk(k.rows, depth + 1);
-        if (k.truncated) lines.push({ r: null, depth: depth + 1, key: `t:${r.path}`, text: "Only the first 1,000 are shown." });
-      }
-    }
-  };
-  walk(roots, 0);
-  if (lines.length === 0) return <div className="small muted">Nothing needs you.</div>;
-  return (
-    <table className="table compact fo-table">
-      <thead><tr><th>Folder</th><th>State</th><th>Kept on</th><th /></tr></thead>
-      <tbody>
-        {lines.map(({ r, depth, key, text }) => {
-          if (!r) return <tr key={key}><td colSpan={4} className="small muted" style={{ paddingLeft: 30 + depth * 18 }}>{text}</td></tr>;
-          const two = twice(r.path, r.is_dir);
-          const next = steps.next(r, two);
-          return (
-            <tr key={key} onContextMenu={(e) => steps.openMenu(e, r, two)}>
-              <td className="fo-name" style={{ paddingLeft: 8 + depth * 18 }}>
-                {r.is_dir ? (
-                  <button className="link-btn" aria-expanded={open.includes(r.path)} title={`${nFiles(r.files)}, ${formatBytes(r.bytes)}`} onClick={() => toggle(r.path)}>
-                    <span className={`chev ${open.includes(r.path) ? "open" : ""}`}>▶</span>{r.name}
-                  </button>
-                ) : <span className="fo-file" title={formatBytes(r.bytes)}>{r.name}</span>}
-              </td>
-              <td><States row={r} twice={two} /></td>
-              <td><Holders store={store} holders={r.holders} files={r.files} /></td>
-              <td className="fo-acts">
-                {next && <button className="btn btn-sm" disabled={steps.busy} title={next.title} onClick={next.run}>{next.label}</button>}
-                <button className="btn btn-sm btn-ghost fo-more" aria-label={`More for ${r.name}`} title="More" onClick={(e) => steps.openMenu(e, r, two, undefined, e.currentTarget.getBoundingClientRect())}>⋯</button>
-              </td>
-            </tr>
-          );
-        })}
-      </tbody>
-    </table>
-  );
-}
-
 /** The folders on top and the sum of everything. */
 export function useFolders(store: Store, extra = 0) {
   const [tree, setTree] = useState<{ rows: FolderRow[]; sum: FolderRow } | null>(null);
@@ -239,23 +166,4 @@ export function useFolders(store: Store, extra = 0) {
     return () => { old = true; };
   }, [key]);
   return useMemo(() => ({ tree, failed, key }), [tree, failed, key]);
-}
-
-/** The drives the files are on, small: health, whether they are here, eject. */
-export function KeptOn({ store }: { store: Store }) {
-  const drives = store.locations.filter((l) => l.kind !== "ignored");
-  if (drives.length === 0) return null;
-  return (
-    <div className="home-kept">
-      <span className="small muted">Kept on</span>
-      {drives.map((l) => (
-        <span key={l.id} className={`chip chip-drive ${l.online ? "" : "off"}`}>
-          <button className="link-btn" title={l.online ? `${whereNow(l)}${l.total_bytes ? ` · ${formatBytes(l.free_bytes)} free of ${formatBytes(l.total_bytes)}` : ""}` : `Last seen ${formatDate(l.last_seen)}`} onClick={() => { store.setFocusDrive(l.id); store.go("locations"); }}>
-            <HealthLight health={store.health[l.id]} online={l.online} /> <b>{l.name}</b> <span className="muted">{l.online ? "connected" : `away, seen ${timeAgo(l.last_seen)}`}</span>
-          </button>
-          {canEject(l) && <button className="link-btn small chip-eject" disabled={store.opStates.some((o) => o.key === `disconnect:${l.id}`)} title={`Make ${l.name} safe to unplug`} onClick={() => void askDisconnect(store, l)}>Eject</button>}
-        </span>
-      ))}
-    </div>
-  );
 }

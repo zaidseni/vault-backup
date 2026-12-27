@@ -592,6 +592,8 @@ export interface Suggestion {
   other: string[];
   /** Copy, move: the folder there that all of them go below. */
   folder: string;
+  /** The program's own rules, or Claude. */
+  maker: "app" | "claude";
 }
 
 export interface SuggestedFile {
@@ -1045,6 +1047,8 @@ export interface Match {
   checksum?: "verified" | "none" | null;
   include_hidden?: boolean;
   excludes?: string[];
+  /** Subfolders the app tells apart by itself: "screenshots", "series". */
+  sorts?: string[];
 }
 
 export type RoutineActionKind = "keep" | "skip" | "prefer" | "cloud" | "erase";
@@ -1085,10 +1089,10 @@ export interface Routine {
   scope_name: string;
   target_name: string | null;
   sentence: string;
-  shadowed_by: string | null;
   paused_reason: string | null;
   /** The next day a clock trigger opens (YYYY-MM-DD). */
   next_run: string | null;
+  maker: "you" | "app" | "claude";
 }
 
 export interface RoutineInput {
@@ -1410,7 +1414,31 @@ export interface JobProgress {
   items: { name: string; is_dir: boolean }[];
 }
 
+// ------------------------------------------------- Home, the map, Tidy
+
+export interface BoardPart { files: number; bytes: number }
+/** One family of files: safe, on its way, not safe yet, only here by choice. */
+export interface BoardKind { key: Family; safe: BoardPart; waiting: BoardPart; open: BoardPart; here: BoardPart }
+export interface BoardWeek { from: string; files: number; bytes: number }
+/** What waits now to go from one place to another; `routine_id` null: no card matched. */
+export interface BoardFlow { from: string; routine_id: string | null; to: string; files: number; bytes: number; approved: number }
+export interface Board { kinds: BoardKind[]; weeks: BoardWeek[]; flows: BoardFlow[] }
+
+export interface TidySettings { on: boolean; off: string[]; names_off: string[] }
+/** A subfolder: where it is, and an example of a name before and after. */
+export interface TidySort { key: string; folder: string; label: string; from: string; to: string }
+export interface TidyGroup { key: string; files: number; bytes: number; renamed: number; needs: string[] }
+export interface TidyFile { rel: string; to: string; size: number; on: string[] }
+export interface TidyPick { rel: string; to: string }
+export interface TidyView { settings: TidySettings; sorts: TidySort[]; groups: TidyGroup[]; unknown: number; left_out: string[] }
+
 export const api = {
+  board: () => invoke<Board>("board"),
+  tidyView: () => invoke<TidyView>("tidy_view"),
+  tidyFiles: (key: string) => invoke<TidyFile[]>("tidy_files", { key }),
+  tidySet: (settings: TidySettings) => invoke<TidyView>("tidy_set", { settings }),
+  tidyAnswer: (key: string, picks: TidyPick[], yes: boolean) => invoke<Cleaning>("tidy_answer", { key, picks, yes }),
+  acceptCard: (id: string) => invoke<void>("accept_card", { id }),
   listDisks: () => invoke<DiskInfo[]>("list_disks"),
   listLocations: () => invoke<Location[]>("list_locations"),
   addLocation: (name: string, kind: LocationKind, rootPath: string) =>

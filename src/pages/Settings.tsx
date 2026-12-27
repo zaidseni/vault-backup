@@ -140,7 +140,7 @@ export default function Settings({ store }: { store: Store }) {
 
       <div className="settings-cols">
       <div className="panel">
-        <div className="row"><h3 style={{ margin: 0 }}>Backing up</h3><Help>How copies are made. Backup days and routines live under <b>Back up → Routines</b>. Copies go through Windows' own copy routine; small files run several at a time, large files one at a time and without filling the system cache. Every copy is size-checked and flushed to the disk before the old file is moved to the trash.</Help></div>
+        <div className="row"><h3 style={{ margin: 0 }}>Backing up</h3><Help>How copies are made. Backup days and rules are under <b>Plan</b>, All rules. Copies go through Windows' own copy routine; small files run several at a time, large files one at a time and without filling the system cache. Every copy is size-checked and flushed to the disk before the old file is moved to the trash.</Help></div>
         <label className="field check" title="Reads both sides again after the copy; catches bad cables and failing drives">
           <input type="checkbox" disabled={busy} checked={settings.verify_copies} onChange={(e) => save({ ...settings, verify_copies: e.target.checked })} />
           <span>Verify every copy with a checksum</span>
@@ -166,7 +166,7 @@ export default function Settings({ store }: { store: Store }) {
             <span title="Back up always shows you a conflict instead">{CONFLICT_POLICIES.find((p) => p.value === settings.default_conflict)?.help}</span>
           </label>
         </div>
-        <label className="field check" title="The days are chosen under Back up → Routines">
+        <label className="field check" title="The days are chosen under Plan, All rules">
           <input type="checkbox" disabled={busy} checked={settings.notifications} onChange={(e) => save({ ...settings, notifications: e.target.checked })} />
           <span>Windows notifications on backup days</span>
         </label>
@@ -176,7 +176,7 @@ export default function Settings({ store }: { store: Store }) {
         </label>
       </div>
       <div className="panel">
-        <div className="row"><h3 style={{ margin: 0 }}>Drives</h3><Help>Health lights, SMART and the disk tools are on each drive's panel under <b>Drives</b>.</Help></div>
+        <div className="row"><h3 style={{ margin: 0 }}>Drives</h3><Help>Health lights, SMART and the disk tools are on each drive: pick it under <b>Places</b>, then Details and tools.</Help></div>
         <div className="form-grid">
           <label className="field" title="Checked each time a drive is connected. Batches the planner made by erasing duplicates are never purged automatically: they may hold the last copy.">
             <span>Changes can be undone for</span>
@@ -262,7 +262,7 @@ export default function Settings({ store }: { store: Store }) {
         <div className="maint-row">
           <div>
             <div>Rebuild the plan</div>
-            <div className="small muted" title="Drops every proposed (not yet approved) change and works them out again from the catalog">When the changes under Back up look stale.</div>
+            <div className="small muted" title="Drops every proposed (not yet approved) change and works them out again from the catalog">When the changes under Plan look stale.</div>
           </div>
           <button className="btn btn-sm" disabled={busy} onClick={() => run("plan")}>Rebuild plan</button>
         </div>

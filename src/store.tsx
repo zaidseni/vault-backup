@@ -1,7 +1,26 @@
+import type { Filters } from "./components/FindBar";
 import { api, errorText, type DriveHealth, type EjectProgress, type FinishAction, type FinishState, type Job, type JobProgress, type Location, type OpState, type PlanSummary, type Reformat, type ScanProgress, type Suggestion } from "./api";
 import type { PromptInput } from "./components/Prompts";
 
-export type Page = "dashboard" | "locations" | "pending" | "scheduled" | "routines" | "library" | "computer" | "sessions" | "changes" | "settings" | "activity";
+export type Page = "home" | "files" | "plan" | "tidy" | "activity" | "sessions" | "changes" | "settings";
+/** Names of earlier pages; `go` leads each to where its content is now. */
+export type OldPage = "dashboard" | "library" | "locations" | "computer" | "scheduled" | "pending" | "routines";
+
+/** What the one list of files shows. */
+export type FileFilter = "all" | "not" | "wait" | "twice" | "gone" | "news" | "ideas";
+export const PC = "pc";
+export const NEW_DRIVE = "new";
+export interface FilesView {
+  filter: FileFilter;
+  /** A drive's id, PC for this computer, NEW_DRIVE to add one, null for all. */
+  place: string | null;
+  /** The chosen folder or file. */
+  path: string | null;
+  query: string;
+  /** What the search is narrowed to; null: nothing. */
+  filters: Filters | null;
+}
+export type PlanTab = "map" | "rules" | "changes";
 
 export interface Toast {
   id: number;
@@ -45,16 +64,18 @@ export interface Store {
   /** Skip the rest of the countdown. */
   finishNow: () => Promise<void>;
   plan: PlanSummary | null;
-  /** Vault the Pending page should open on. */
+  /** Vault the list of every change should open on. */
   focusVault: string | null;
   setFocusVault: (id: string | null) => void;
-  /** Drive whose panel the Drives page should open. */
-  focusDrive: string | null;
-  setFocusDrive: (id: string | null) => void;
-  /** Folder the Library should open on (empty string for everything). */
-  focusPath: string | null;
-  setFocusPath: (path: string | null) => void;
-  /** Routine the Routines page should open in its editor. */
+  /** What Files shows; `show` changes only what is given, and opens the page. */
+  view: FilesView;
+  show: (v: Partial<FilesView>) => void;
+  /** Tab of the plan; `planPage` opens the page on it. */
+  planTab: PlanTab;
+  planPage: (tab: PlanTab) => void;
+  /** Opens the sheet with everything about a drive. */
+  details: (id: string) => void;
+  /** Card of the map to open in the full editor. */
   focusRoutine: string | null;
   setFocusRoutine: (id: string | null) => void;
   /** Last health reading per location (Windows' flag and the app's own evidence; SMART when read). */
@@ -67,7 +88,7 @@ export interface Store {
   toast: (text: string, kind?: Toast["kind"]) => void;
   /** Queue a question or notice in the prompt dialog. */
   prompt: (p: PromptInput) => void;
-  go: (page: Page) => void;
+  go: (page: Page | OldPage) => void;
 }
 
 /** Something handed to the page that opens next, taken once. */
@@ -75,10 +96,6 @@ function handOver<T>() {
   let value: T | null = null;
   return { set(v: T) { value = v; }, take(): T | null { const v = value; value = null; return v; } };
 }
-/** What Find opens on. */
-export const findOn = handOver<{ tab: "search" | "dups"; query?: string }>();
-/** Back up opens with the list of every change. */
-export const everyChange = handOver<true>();
 /** The folder the change log opens on. */
 export const historyOf = handOver<string>();
 

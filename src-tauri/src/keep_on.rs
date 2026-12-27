@@ -119,8 +119,8 @@ pub fn is_duplicate(a: &Action) -> bool {
 
 /// Would the planner itself propose to erase `other` for `keep`? (Compare
 /// `plan::vault_duplicates`.) What it does not see is asked for by name.
-fn planned(keep: &Copy, other: &Copy) -> bool {
-    keep.location_id != other.location_id && keep::same_name(&keep.rel, &other.rel) && (matches!((&keep.hash, &other.hash), (Some(a), Some(b)) if a == b) || keep.rel.to_lowercase() == other.rel.to_lowercase())
+fn planned(rule: &Keep, keep: &Copy, other: &Copy) -> bool {
+    keep.location_id != other.location_id && rule.same_name(keep, other) && (matches!((&keep.hash, &other.hash), (Some(a), Some(b)) if a == b) || keep.rel.to_lowercase() == other.rel.to_lowercase())
 }
 
 fn erase_for(keep: &Copy, other: &Copy, proof: Proof, keep_name: &str) -> NewAction {
@@ -218,7 +218,7 @@ pub fn keep_on(c: &Connection, locs: &[Location], groups: &[Group], to: To) -> R
                     } else {
                         choose(&tx, (&k.location_id, &k.rel), o, false)?;
                     }
-                    if asked && !planned(k, o) {
+                    if asked && !planned(&rule, k, o) {
                         ask.push(erase_for(k, o, proof, name(&k.location_id)));
                     }
                 }
@@ -381,7 +381,7 @@ pub fn arrived(c: &Connection) -> Result<Vec<i64>> {
             }
             choose(&tx, (&loc, &rel), &old, false)?;
             db::add_user_actions(&tx, &[erase_for(&new, &old, proof, &name)])?;
-            if !ours || !keep::same_name(&new.rel, &old.rel) {
+            if !ours || !rule.same_name(&new, &old) {
                 continue;
             }
             let id: i64 = tx

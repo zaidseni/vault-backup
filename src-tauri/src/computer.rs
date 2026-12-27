@@ -416,7 +416,10 @@ struct Other {
     location_id: String,
     vault: bool,
     rel: String,
-    name: String,
+    /// The name it has, and those it had.
+    names: Vec<String>,
+    /// Names it may have had.
+    guessed: Vec<String>,
     seen: Seen,
 }
 
@@ -431,6 +434,7 @@ fn stands(c: &Connection, loc: &Location, rel: &str) -> Result<Vec<Here>> {
     // Most of the record of such a drive is not on it any more, and the owner
     // has not said what became of it: what it lists may be there, no more.
     let in_doubt: HashSet<String> = c.prepare_cached("SELECT location_id FROM gone_reports")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    let was = crate::names::Was::load(c)?;
     let mut by_size: HashMap<i64, Vec<Other>> = HashMap::new();
     let mut st = c.prepare_cached(
         "SELECT f.location_id, l.kind, f.rel_path, f.size, f.mtime, f.hash FROM locations l CROSS JOIN files f
@@ -444,7 +448,11 @@ fn stands(c: &Connection, loc: &Location, rel: &str) -> Result<Vec<Here>> {
             continue;
         }
         let seen = Seen { size: r.get(3)?, mtime: r.get(4)?, hash: r.get(5)? };
-        by_size.entry(seen.size).or_default().push(Other { location_id, vault: r.get::<_, String>(1)? == roles::VAULT, name: name_of(&rel).to_lowercase(), rel, seen });
+        let (guessed, had): (Vec<&String>, Vec<&String>) = was.of(&location_id, &rel).iter().partition(|w| was.guessed(&location_id, &rel, w));
+        let named = |l: Vec<&String>| l.into_iter().map(|r| name_of(r).to_lowercase()).collect::<Vec<_>>();
+        let (mut names, guessed) = (named(had), named(guessed));
+        names.push(name_of(&rel).to_lowercase());
+        by_size.entry(seen.size).or_default().push(Other { vault: r.get::<_, String>(1)? == roles::VAULT, names, guessed, location_id, rel, seen });
     }
     let set = |sql: &str| -> Result<HashSet<String>> {
         let mut st = c.prepare_cached(sql)?;
@@ -465,10 +473,10 @@ fn stands(c: &Connection, loc: &Location, rel: &str) -> Result<Vec<Here>> {
             let same = by_size.get(&seen.size).unwrap_or(&none);
             let alike = |o: &&Other| match (&seen.hash, &o.seen.hash) {
                 (Some(a), Some(b)) => a == b,
-                _ => o.name == name && (o.seen.mtime - seen.mtime).abs() <= TOLERANCE,
+                _ => o.names.contains(&name) && (o.seen.mtime - seen.mtime).abs() <= TOLERANCE,
             };
             let is_it = |o: &&Other| alike(o) && !in_doubt.contains(&o.location_id);
-            let could_be = |o: &&Other| alike(o) || !matches!((&seen.hash, &o.seen.hash), (Some(_), Some(_))) && (o.name == name || (seen.size >= TELLING && (o.seen.mtime - seen.mtime).abs() <= TOLERANCE));
+            let could_be = |o: &&Other| alike(o) || !matches!((&seen.hash, &o.seen.hash), (Some(_), Some(_))) && (o.names.contains(&name) || o.guessed.contains(&name) || (seen.size >= TELLING && (o.seen.mtime - seen.mtime).abs() <= TOLERANCE));
             let places = |pick: &dyn Fn(&&Other) -> bool| same.iter().filter(|o| o.vault).filter(|o| pick(o)).map(|o| (o.location_id.clone(), o.rel.clone())).collect::<Vec<_>>();
             let key = rel.to_lowercase();
             let (sure, maybe) = (places(&is_it), places(&could_be));
@@ -760,6 +768,7 @@ pub fn free(c: &Connection, locs: &[Location], picks: &[ComputerPick]) -> Result
     let needed = spots("SELECT source_location_id, source_rel FROM actions WHERE status IN ('pending', 'approved', 'scheduled') AND source_location_id <> ''")?;
     let twins = db::twin_keys(c)?;
     let is_twin = |id: &str, rel: &str| twins.contains(&(id.to_string(), crate::twins::key(rel)));
+    let was = crate::names::Was::load(c)?;
     let mut out = PlannedReport { target_location_id: HOME.into(), ..Default::default() };
     let mut plan: Vec<NewAction> = Vec::new();
     let drives: Vec<&Location> = locs.iter().filter(|d| !matches!(d.kind.as_str(), roles::COMPUTER | roles::CLOUD | roles::IGNORED | roles::DEVICE)).collect();
@@ -778,14 +787,14 @@ pub fn free(c: &Connection, locs: &[Location], picks: &[ComputerPick]) -> Result
                 continue;
             }
             // Under another name there the file would lose the one it has here.
-            if let Some((_, there)) = h.on.first().filter(|_| !h.on.iter().any(|(_, r)| crate::keep::same_name(r, &h.rel))) {
+            if let Some((_, there)) = h.on.first().filter(|_| !h.on.iter().any(|(id, r)| was.same_name(id, r, &h.rel))) {
                 out.skipped.push(format!("{}: the copy on the vault has another name ({})", h.rel, there.rsplit('/').next().unwrap_or(there)));
                 continue;
             }
             let stays = h
                 .on
                 .iter()
-                .filter(|(_, rel)| crate::keep::same_name(rel, &h.rel))
+                .filter(|(id, rel)| was.same_name(id, rel, &h.rel))
                 .filter(|(id, rel)| !going.contains(&(id.clone(), rel.to_lowercase())) && !is_twin(id, rel))
                 .filter_map(|(id, rel)| locs.iter().find(|v| v.id == *id).map(|v| (v, rel)))
                 .max_by_key(|(v, _)| v.online);

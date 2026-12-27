@@ -1,46 +1,52 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { applyAppearance, applySavedAppearance } from "./theme";
 import { api, errorText, type DriveEvent, type DriveHealth, type EjectProgress, type FinishAction, type FinishState, type Job, type JobProgress, type Location, type OpState, type PlanSummary, type Reformat, type ScanProgress, type Suggestion } from "./api";
-import { askDisconnect, type Page, type Store, type Toast } from "./store";
-import { formatCount } from "./format";
+import { askDisconnect, NEW_DRIVE, PC, type FilesView, type OldPage, type Page, type PlanTab, type Store, type Toast } from "./store";
 import Prompts, { type Prompt, type PromptInput } from "./components/Prompts";
-import { FinishButton, FinishCountdown } from "./components/Finish";
-import Dashboard from "./pages/Dashboard";
-import Locations from "./pages/Locations";
-import Pending from "./pages/Pending";
-import Routines from "./pages/Routines";
-import Scheduled from "./pages/Scheduled";
-import Library from "./pages/Library";
-import Computer from "./pages/Computer";
+import { FinishCountdown } from "./components/Finish";
+import Side from "./components/Side";
+import { Sheet, Tips, Top } from "./components/parts";
+import Home from "./pages/Home";
+import Files from "./pages/Files";
+import Plan from "./pages/Plan";
+import Tidy from "./pages/Tidy";
+import { DrivePanel } from "./pages/Locations";
 import Settings from "./pages/Settings";
 import History from "./pages/History";
 import { Safe } from "./components/ui";
 import { Strip } from "./components/Work";
 import { checkForUpdate, useUpdateState } from "./updates";
 
-/// The sidebar follows the three jobs (Home, Back up, Find), then the
-/// supporting pages. A section may hold several pages, shown as tabs.
-interface Section {
-  id: string;
-  label: string;
-  icon: string;
-  pages: Page[];
-  tabs?: { page: Page; label: string }[];
-}
-const SECTIONS: Section[] = [
-  { id: "home", label: "Home", icon: "◫", pages: ["dashboard"] },
-  { id: "backup", label: "Back up", icon: "⇄", pages: ["pending", "scheduled", "routines"], tabs: [{ page: "pending", label: "Changes" }, { page: "scheduled", label: "Scheduled" }, { page: "routines", label: "Routines" }] },
-  { id: "find", label: "Find", icon: "⌕", pages: ["library"] },
-  { id: "drives", label: "Drives", icon: "⛁", pages: ["locations"] },
-  { id: "computer", label: "This computer", icon: "▭", pages: ["computer"] },
-  { id: "history", label: "History", icon: "◔", pages: ["activity", "sessions", "changes"], tabs: [{ page: "activity", label: "Running now" }, { page: "sessions", label: "Sessions" }, { page: "changes", label: "Change log" }] },
-  { id: "settings", label: "Settings", icon: "⚙", pages: ["settings"] },
-];
-const PAGES: Page[] = SECTIONS.flatMap((s) => s.pages);
-const sectionOf = (page: Page): Section => SECTIONS.find((s) => s.pages.includes(page)) ?? SECTIONS[0];
+/** What Ctrl+1 to Ctrl+5 open, in the order of the sidebar. */
+const KEYS: Page[] = ["home", "files", "plan", "sessions", "settings"];
+const HISTORY: { page: Page; label: string }[] = [{ page: "activity", label: "Running now" }, { page: "sessions", label: "Sessions" }, { page: "changes", label: "Change log" }];
+const TITLE: Record<Page, string> = { home: "Home", files: "Files", plan: "Plan", tidy: "Tidy", activity: "History", sessions: "History", changes: "History", settings: "Settings" };
 
 export default function App() {
-  const [page, setPage] = useState<Page>("dashboard");
+  const [page, setPage] = useState<Page>("home");
+  const [view, setView] = useState<FilesView>({ filter: "all", place: null, path: null, query: "", filters: null });
+  const show = useCallback((v: Partial<FilesView>) => {
+    // Another place starts without the choice made in the last one.
+    // So does the search: its filters would hide what was asked for.
+    setView((old) => ({ ...old, ...("place" in v && !("path" in v) ? { path: null } : {}), ...("place" in v || "filter" in v || "path" in v ? { filters: null } : {}), ...v }));
+    setPage("files");
+  }, []);
+  const [planTab, setPlanTab] = useState<PlanTab>("map");
+  const planPage = useCallback((tab: PlanTab) => { setPlanTab(tab); setPage("plan"); }, []);
+  const [details, setDetails] = useState<string | null>(null);
+  const go = useCallback((p: Page | OldPage) => {
+    const all: FilesView = { filter: "all", place: null, path: null, query: "", filters: null };
+    switch (p) {
+      case "dashboard": return setPage("home");
+      case "library": return show(all);
+      case "locations": return show({ ...all, place: NEW_DRIVE });
+      case "computer": return show({ ...all, place: PC });
+      case "scheduled": return show({ ...all, filter: "wait" });
+      case "pending": return planPage("changes");
+      case "routines": return planPage("map");
+      default: return setPage(p);
+    }
+  }, [show, planPage]);
   const [locations, setLocations] = useState<Location[]>([]);
   const [computers, setComputers] = useState<Location[]>([]);
   const [jobs, setJobs] = useState<Job[]>([]);
@@ -75,8 +81,6 @@ export default function App() {
     await refreshOps();
   }, [refreshOps]); // eslint-disable-line react-hooks/exhaustive-deps
   const [focusVault, setFocusVault] = useState<string | null>(null);
-  const [focusDrive, setFocusDrive] = useState<string | null>(null);
-  const [focusPath, setFocusPath] = useState<string | null>(null);
   const [focusRoutine, setFocusRoutine] = useState<string | null>(null);
   const [health, setHealth] = useState<Record<string, DriveHealth>>({});
   const checkHealth = useCallback(async (id: string, smart = false, deviceType?: string) => {
@@ -108,6 +112,8 @@ export default function App() {
     })();
     return () => { live = false; };
   }, [healthKey]);
+  /** F5 and F2 are about the drive that is open. */
+  const placeKey = useRef<(what: "scan" | "rename") => void>(() => {});
   const [collapsed, setCollapsed] = useState(() => localStorage.getItem("vb-sidebar") === "collapsed");
   const toggleSidebar = useCallback(() => setCollapsed((c) => {
     localStorage.setItem("vb-sidebar", c ? "open" : "collapsed");
@@ -122,13 +128,13 @@ export default function App() {
       if (e.ctrlKey && !e.shiftKey && !e.altKey) {
         const k = e.key.toLowerCase();
         if (k === "b") { e.preventDefault(); toggleSidebar(); return; }
-        if (k === "f") { e.preventDefault(); setPage("library"); window.dispatchEvent(new CustomEvent("vb:find")); return; }
+        if (k === "f") { e.preventDefault(); setPage((p) => (p === "home" || p === "plan" || p === "tidy" ? p : "files")); window.setTimeout(() => { window.dispatchEvent(new CustomEvent("vb:find")); }, 30); return; }
         const n = Number(e.key);
-        if (n >= 1 && n <= SECTIONS.length) { e.preventDefault(); setPage(SECTIONS[n - 1].pages[0]); return; }
+        if (n >= 1 && n <= KEYS.length) { e.preventDefault(); setPage(KEYS[n - 1]); return; }
         return;
       }
-      if (e.key === "F5") { e.preventDefault(); window.dispatchEvent(new CustomEvent("vb:rescan")); return; }
-      if (e.key === "F2" && !inField) { e.preventDefault(); window.dispatchEvent(new CustomEvent("vb:rename")); }
+      if (e.key === "F5") { e.preventDefault(); placeKey.current("scan"); return; }
+      if (e.key === "F2" && !inField) { e.preventDefault(); placeKey.current("rename"); }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -432,70 +438,59 @@ export default function App() {
       if (r.backup_day && r.targets.length > 0) pushPrompt({ kind: "backup-day", rec: r });
     }).catch(() => {});
     void api.onNavigate((p) => {
-      if ((PAGES as string[]).includes(p)) setPage(p as Page);
+      if (p in TITLE || p === "pending" || p === "scheduled") go(p as Page | OldPage);
     }).then(keep);
     return () => { disposed = true; unlisteners.forEach((u) => u()); };
-  }, [refresh, refreshReformats, refreshSuggestions, toast, pushPrompt, clearEject, showFinishReport, dismissFileOp]);
+  }, [refresh, refreshReformats, refreshSuggestions, toast, pushPrompt, clearEject, showFinishReport, dismissFileOp, go]);
 
-  const store: Store = { locations, computers, ejects, clearEject, jobs, scans, runs, applies, fileOps, fileErrors, dismissFileOp, reformats, refreshReformats, suggestions, refreshSuggestions, opStates, setPaused, finish, setFinish, finishNow, plan, focusVault, setFocusVault, focusDrive, setFocusDrive, focusPath, setFocusPath, focusRoutine, setFocusRoutine, health, checkHealth, loading, refresh, refreshPlan, toast, prompt: pushPrompt, go: setPage };
+  const store: Store = { locations, computers, ejects, clearEject, jobs, scans, runs, applies, fileOps, fileErrors, dismissFileOp, reformats, refreshReformats, suggestions, refreshSuggestions, opStates, setPaused, finish, setFinish, finishNow, plan, focusVault, setFocusVault, view, show, planTab, planPage, details: setDetails, focusRoutine, setFocusRoutine, health, checkHealth, loading, refresh, refreshPlan, toast, prompt: pushPrompt, go };
   const busy =
     Object.values(scans).filter((s) => !s.done).length +
     Object.values(runs).filter((r) => !r.done).length +
     Object.values(applies).filter((r) => !r.done).length +
     Object.values(fileOps).filter((r) => !r.done).length;
-  const decided = plan?.approved ?? 0;
-  const waiting = plan ? plan.pending + plan.approved : 0;
+  placeKey.current = (what) => {
+    const l = page === "files" ? locations.find((x) => x.id === view.place) : undefined;
+    if (!l) return;
+    if (what === "rename") { setDetails(l.id); window.setTimeout(() => window.dispatchEvent(new CustomEvent("vb:rename")), 60); return; }
+    if (!l.online) return toast(`Connect ${l.name} to scan it.`);
+    if (!scans[l.id] || scans[l.id].done) void api.startScan(l.id, false, false).catch((e) => toast(errorText(e), "error"));
+  };
+  // A narrow window leaves the room to the page.
+  const [tight, setTight] = useState(() => window.innerWidth < 1000);
+  useEffect(() => {
+    const size = () => setTight(window.innerWidth < 1000);
+    window.addEventListener("resize", size);
+    return () => window.removeEventListener("resize", size);
+  }, []);
+  const rail = collapsed || tight;
+  const shown = details ? locations.find((l) => l.id === details) : undefined;
+  const past = HISTORY.some((t) => t.page === page);
 
   return (
-    <div className={`shell ${collapsed ? "rail" : ""}`}>
-      <aside className={`sidebar ${collapsed ? "collapsed" : ""}`}>
-        <div className="brand">
-          <button className="brand-mark" title={collapsed ? "Expand the sidebar (Ctrl+B)" : "Collapse the sidebar (Ctrl+B)"} onClick={toggleSidebar}>V</button>
-          <div className="brand-text">
-            <div className="brand-name">Vault Backup</div>
-            <div className="brand-sub">{locations.filter((l) => l.online).length}/{locations.length} drives online</div>
-          </div>
-        </div>
-        <nav>
-          {SECTIONS.map((n, i) => (
-            <button key={n.id} className={`nav-item ${sectionOf(page).id === n.id ? "active" : ""} ${i === 3 ? "nav-gap" : ""}`} title={`${n.label} (Ctrl+${i + 1})`} onClick={() => setPage(n.pages[0])}>
-              <span className="nav-icon">{n.icon}</span>
-              <span className="nav-label">{n.label}</span>
-              {n.id === "backup" && waiting > 0 && <span className="nav-badge">{waiting > 999 ? "999+" : waiting}</span>}
-              {n.id === "history" && busy > 0 && <span className="nav-badge">{busy}</span>}
-            </button>
-          ))}
-        </nav>
-        <div className="sidebar-foot">
-          {busy > 0 ? <span className="pulse">{busy} operation{busy > 1 ? "s" : ""} running</span>
-            : update.phase === "available" ? <button className="link-btn" title="Open Settings to install it" onClick={() => setPage("settings")}>Update {update.version} is ready</button>
-            : <span className="muted">Watching for drives</span>}
-        </div>
-        <FinishButton store={store} compact={collapsed} />
-      </aside>
-      <main className="content">
-        {sectionOf(page).tabs && (
-          <div className="section-tabs">
-            {sectionOf(page).tabs!.map((t) => (
-              <button key={t.page} className={page === t.page ? "active" : ""} onClick={() => setPage(t.page)}>{t.label}{t.page === "scheduled" && decided > 0 ? ` (${formatCount(decided)})` : ""}</button>
-            ))}
-          </div>
-        )}
-        <Safe key={page}>
-        {page === "dashboard" && <Dashboard store={store} />}
-        {page === "locations" && <Locations store={store} />}
-        {page === "pending" && <Pending store={store} />}
-        {page === "scheduled" && <Scheduled store={store} />}
-        {page === "routines" && <Routines store={store} />}
-        {page === "library" && <Library store={store} />}
-        {page === "computer" && <Computer store={store} />}
-        {(page === "activity" || page === "sessions" || page === "changes") && <History store={store} page={page} />}
-        {page === "settings" && <Settings store={store} />}
+    <div className={`shell ${rail ? "rail" : ""}`}>
+      <Side store={store} page={page} rail={rail} toggle={toggleSidebar} busy={busy} update={update} />
+      <main className="v-main">
+        <Safe key={past ? "history" : page}>
+          {page === "home" && <Home store={store} />}
+          {page === "files" && <Files store={store} />}
+          {page === "plan" && <Plan store={store} />}
+          {page === "tidy" && <Tidy store={store} />}
+          {(past || page === "settings") && (
+            <>
+              <Top title={TITLE[page]} store={store}>
+                {past && <div className="segmented">{HISTORY.map((t) => <button key={t.page} className={page === t.page ? "active" : ""} onClick={() => setPage(t.page)}>{t.label}</button>)}</div>}
+              </Top>
+              <div className="v-body">{past ? <History store={store} page={page} /> : <Settings store={store} />}</div>
+            </>
+          )}
         </Safe>
       </main>
-      <Safe><Strip store={store} hidden={page === "activity"} /></Safe>
+      {shown && <Safe onClose={() => setDetails(null)}><Sheet title={shown.name} onClose={() => setDetails(null)}><DrivePanel key={shown.id} l={shown} store={store} /></Sheet></Safe>}
+      <Safe><Strip store={store} hidden={page === "activity" || page === "home"} /></Safe>
       <Safe><Prompts prompts={prompts} dismiss={dismiss} store={store} /></Safe>
       <FinishCountdown store={store} />
+      <Tips />
       <div className="toasts">
         {toasts.map((t) => (
           <div key={t.id} className={`toast toast-${t.kind}`} onClick={() => setToasts((x) => x.filter((y) => y.id !== t.id))}>

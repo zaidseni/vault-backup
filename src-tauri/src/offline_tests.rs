@@ -282,7 +282,7 @@ fn the_planner_and_the_library_keep_the_same_copy() {
     assert_eq!((kept("x.mp3"), kept("y.mp3")), ("b".into(), "b".into()), "the folder's vault comes first");
     // A choice for two folders; erases the other way round are withdrawn.
     let asked = library::dedup_pairs(&b.c(), &opts, &b.locs(), 100).unwrap().pairs.into_iter().find(|p| p.other_folder == "Music").unwrap();
-    library::dedup_erase(&b.c(), &opts, &b.locs(), &[DupPick { key: asked.key, files: None }]).unwrap();
+    library::dedup_erase(&b.c(), &opts, &b.locs(), &[DupPick { key: asked.key, files: None, stamp: None }]).unwrap();
     b.approve(&b.one("Music/x.mp3"));
     keep::set_pair(&b.c(), ("a", "Music"), ("b", "Music")).unwrap();
     assert_eq!((kept("x.mp3"), kept("y.mp3")), ("a".into(), "b".into()), "only for those two folders");
@@ -390,9 +390,9 @@ fn a_planned_move_copies_first_and_keeps_the_original_in_the_trash() {
     assert_eq!(fs::read(b.at("a", "Music/New/s.mp3")).unwrap(), b"song");
     assert!(!b.at("a", "Music/s.mp3").exists());
     let c = b.c();
-    let mut change = db::list_changes(&c, Some("a"), None, 1).unwrap().remove(0);
+    let mut change = db::list_changes(&c, Some("a"), None, None, 1).unwrap().remove(0);
     assert_eq!(change.kind, "move");
-    crate::undo::undo_one(&c, &b.loc("a"), &mut change, "undo").unwrap();
+    crate::undo::undo_one(&c, &b.locs(), &mut change, "undo").unwrap();
     assert_eq!(fs::read(b.at("a", "Music/s.mp3")).unwrap(), b"song");
 }
 
@@ -630,8 +630,8 @@ fn a_move_over_a_file_can_fail_and_be_undone_without_loss() {
     assert_eq!(fs::read(b.at("a", "Music/New/x.mp3")).unwrap(), b"mine");
     let c = b.c();
     assert_eq!(db::count_changes_in_trash(&c, "a", None).unwrap(), 1, "emptying the trash warns about it");
-    let mut change = db::list_changes(&c, Some("a"), None, 1).unwrap().remove(0);
-    crate::undo::undo_one(&c, &b.loc("a"), &mut change, "undo").unwrap();
+    let mut change = db::list_changes(&c, Some("a"), None, None, 1).unwrap().remove(0);
+    crate::undo::undo_one(&c, &b.locs(), &mut change, "undo").unwrap();
     assert_eq!(fs::read(b.at("a", "Music/x.mp3")).unwrap(), b"mine");
     assert_eq!(fs::read(b.at("a", "Music/New/x.mp3")).unwrap(), b"the other");
 }
@@ -692,7 +692,7 @@ fn keeping_on_a_third_drive_copies_first_and_then_lets_the_old_ones_go() {
     let opts = DedupOptions { scope: "vaults".into(), ..Default::default() };
     let pair = library::dedup_pairs(&b.c(), &opts, &b.locs(), 10).unwrap().pairs.remove(0);
     assert_eq!((pair.going_to.as_deref(), pair.files, pair.proposed), (Some("C"), 3, 3));
-    assert_eq!(library::dedup_erase(&b.c(), &opts, &b.locs(), &[DupPick { key: pair.key.clone(), files: None }]).unwrap(), 0);
+    assert_eq!(library::dedup_erase(&b.c(), &opts, &b.locs(), &[DupPick { key: pair.key.clone(), files: None, stamp: None }]).unwrap(), 0);
     assert_eq!(b.actions().iter().filter(|a| a.kind == "delete").count(), 1);
 
     // Back to a drive that has them, and to the third again.
@@ -789,7 +789,7 @@ fn find_chooses_the_drive_too() {
     let jpg = DedupOptions { filter: SearchFilter { extensions: vec!["jpg".into()], ..Default::default() }, ..opts.clone() };
     let pairs = |o: &DedupOptions| library::dedup_pairs(&b.c(), o, &b.locs(), 10).unwrap().pairs;
     let keep = |o: &DedupOptions, to: &str| {
-        let picks: Vec<DupPick> = pairs(o).into_iter().map(|p| DupPick { key: p.key, files: None }).collect();
+        let picks: Vec<DupPick> = pairs(o).into_iter().map(|p| DupPick { key: p.key, files: None, stamp: None }).collect();
         let r = library::dedup_keep(&b.c(), o, &b.locs(), &picks, to).unwrap();
         plan::rebuild(&b.db).unwrap();
         r

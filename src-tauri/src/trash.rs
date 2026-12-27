@@ -34,8 +34,34 @@ fn is_safe_segment(s: &str) -> bool {
 
 /// Every trash folder under `root`, as batches (one per dated folder).
 pub fn list(root: &Path) -> Result<Vec<TrashBatch>> {
+    list_to(root, MAX_DEPTH)
+}
+
+/// The trash of a registered place. The user's folder holds other places
+/// with a trash of their own; for this computer only its own one counts.
+pub fn of(l: &Location) -> Result<Vec<TrashBatch>> {
+    list_to(Path::new(&l.root_path), if l.kind == crate::roles::COMPUTER { 1 } else { MAX_DEPTH })
+}
+
+/// Delete a batch, or everything `of` lists, for good.
+pub fn purge_of(l: &Location, base: Option<&str>, stamp: Option<&str>) -> Result<TrashReport> {
+    let root = Path::new(&l.root_path);
+    if l.kind != crate::roles::COMPUTER || (base.is_some() && stamp.is_some()) {
+        return purge(root, base, stamp);
+    }
+    let mut all = TrashReport::default();
+    for b in of(l)? {
+        let r = purge(root, Some(&b.base), Some(&b.stamp))?;
+        all.purged += r.purged;
+        all.bytes += r.bytes;
+        all.failed += r.failed;
+    }
+    Ok(all)
+}
+
+fn list_to(root: &Path, depth: usize) -> Result<Vec<TrashBatch>> {
     let mut out = Vec::new();
-    for entry in WalkDir::new(root).min_depth(0).max_depth(MAX_DEPTH).into_iter().filter_entry(|e| {
+    for entry in WalkDir::new(root).min_depth(0).max_depth(depth).into_iter().filter_entry(|e| {
         // Do not descend into a trash folder (it is listed, not walked).
         // Nor into files that wait for their drive to be formatted.
         e.depth() == 0 || (e.file_name() != crate::reformat::HELD && e.path().parent().and_then(|p| p.file_name()).is_none_or(|n| n != TRASH_DIR))

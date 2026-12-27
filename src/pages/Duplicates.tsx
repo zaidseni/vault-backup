@@ -1,23 +1,29 @@
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
-import { api, errorText, type DedupOptions, type DedupScope, type DupPair, type DupPick, type DupReport, type DriveRoom, type DupSample, type KeepRule, type Location, type VersionPair } from "../api";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
+import { confirm } from "@tauri-apps/plugin-dialog";
+import { api, errorText, type DedupOptions, type DedupScope, type DriveRoom, type DupPair, type DupPick, type DupReport, type DupSample, type KeepRule, type LeftFolder, type Location, type VersionPair } from "../api";
 import { formatBytes, formatCount, formatMtime } from "../format";
-import { locationById, type Store } from "../store";
+import { historyOf, locationById, type Store } from "../store";
 import { Empty, Help } from "../components/ui";
-import { scanWork, workLine } from "../components/Work";
-import FindBar, { activeCount, NO_FILTERS, searchFilter, type Filters } from "../components/FindBar";
-import KeepSelect, { driveChoice, keptText, shortName, type Choice } from "../components/KeepOn";
-import { onControl, pickRows, sortBy, Th, useContextMenu, useSort } from "../components/desk";
+import { copyWork, scanWork, WorkBar, workLine } from "../components/Work";
+import FindBar, { activeCount, NO_FILTERS, searchFilter, STANDARD, type Filters } from "../components/FindBar";
+import { driveChoice, keptText } from "../components/KeepOn";
+import { onControl, useContextMenu, type MenuItem } from "../components/desk";
+import { askEmpty } from "../components/trash";
 
-/* Find → Duplicates: one short line per pair of folders. A click brings the
-   whole paths and the files; ticks (rows, or files inside them) say what the
-   bar on top acts on. An erase asked for here only becomes a pending change
-   under Back up, and never covers a file the filters hide. */
+/* Find → Duplicates: a card for each two folders that hold the same files,
+   with what stays and what goes. "Clean up" does it on the spot: both copies
+   are read in full, and the one that goes lands in the drive's trash.
+   Everything else is behind "More options". */
 
 type View = DedupScope | "versions";
 interface Prefs { scope: View; filters: Filters }
 const PREFS_KEY = "vb-dedup";
 const ROWS = 1000;
+const CARDS = 30;
 const FILES = 200;
+/** Cards below this size are drawn together in one line, from so many on. */
+const SMALL = 10_000_000;
+const SMALL_FROM = 5;
 
 function loadPrefs(): Prefs {
   try {
@@ -37,20 +43,39 @@ export function openWith(filters: Partial<Filters>, scope?: DedupScope) {
 }
 
 const leaf = (p: string) => p.slice(p.lastIndexOf("/") + 1);
-const oneFolder = (p: DupPair) => p.keep_location_id === p.other_location_id && p.keep_folder.toLowerCase() === p.other_folder.toLowerCase();
-const count = (p: DupPair) => p.files || p.rejected;
-const openFiles = (p: DupPair) => p.files - p.proposed;
 const plural = (n: number, one: string, many: string) => `${formatCount(n)} ${n === 1 ? one : many}`;
-
+const nFiles = (n: number) => plural(n, "file", "files");
 const day = (t: number) => formatMtime(t).split(",")[0];
+const low = (s: string) => s.toLowerCase();
+const sameDrive = (p: DupPair) => p.keep_location_id === p.other_location_id;
+const oneFolder = (p: DupPair) => sameDrive(p) && low(p.keep_folder) === low(p.other_folder);
+const count = (p: DupPair) => p.files || p.rejected;
+const within = (folder: string, top: string) => low(folder) === low(top) || low(folder).startsWith(`${low(top)}/`);
 
-/** A name cut in the middle when there is no room: its end tells copies apart. */
-function Cut({ text }: { text: string }) {
-  return text.length > 24 ? <span className="dup-cut"><span>{text.slice(0, -14)}</span><span>{text.slice(-14)}</span></span> : <>{text}</>;
+interface Top { location_id: string; folder: string; rows: number; files: number }
+/** Folders above a row that set its two sides apart ("Second copies"), with what else lies in them. */
+function tops(p: DupPair, pairs: DupPair[]): Top[] {
+  const x = p.keep_folder.split("/"), y = p.other_folder.split("/");
+  let i = 0;
+  while (i < x.length && i < y.length && low(x[i]) === low(y[i])) i++;
+  const out: Top[] = [];
+  for (const [location_id, path] of [[p.other_location_id, y], [p.keep_location_id, x]] as const) {
+    if (i >= path.length || !path[i] || (i === 0 && STANDARD.some((s) => low(s) === low(path[0])))) continue;
+    const folder = path.slice(0, i + 1).join("/");
+    const all = pairs.filter((q) => q.key !== p.key && ((q.keep_location_id === location_id && within(q.keep_folder, folder)) || (q.other_location_id === location_id && within(q.other_folder, folder))));
+    if (all.length > 0) out.push({ location_id, folder, rows: all.length, files: all.reduce((n, q) => n + q.files, 0) });
+  }
+  return out.sort((a, b) => b.files - a.files);
 }
 
-/** Ticked: a whole row (null), or some of its files with their sizes. */
-type Picked = Map<string, Map<string, number> | null>;
+const NONE: Set<string> = new Set();
+
+/** Drives a clean up from this page runs on, and the last session before it.
+    Kept while another page is open. */
+const cleaning = new Map<string, number>();
+
+/** What was just done, above the cards, with a way back. */
+interface Said { text: string; undo?: () => void; more?: { label: string; title: string; run: () => void } }
 
 export default function Duplicates({ store }: { store: Store }) {
   const [prefs, setPrefsState] = useState<Prefs>(loadPrefs);
@@ -60,16 +85,23 @@ export default function Duplicates({ store }: { store: Store }) {
   const [versions, setVersions] = useState<VersionPair[] | null>(null);
   const [rule, setRule] = useState<KeepRule | null>(null);
   const [rooms, setRooms] = useState<DriveRoom[]>([]);
+  const [left, setLeft] = useState<LeftFolder[]>([]);
+  const [trash, setTrash] = useState<Record<string, { files: number; bytes: number }>>({});
+  const [more, setMore] = useState(() => activeCount(loadPrefs().filters) > 0);
   const [busy, setBusy] = useState(false);
   const [open, setOpen] = useState<string | null>(null);
   const [files, setFiles] = useState<{ key: string; list: DupSample[] } | null>(null);
-  const [picked, setPicked] = useState<Picked>(new Map());
-  const [anchor, setAnchor] = useState<string | null>(null);
+  /** Per card, the files that were unticked, and all it had then: they stay
+      out of every clean up, with the card closed too. */
+  const [offs, setOffs] = useState<Record<string, { off: Set<string>; list: DupSample[] }>>({});
+  const [shown, setShown] = useState(CARDS);
+  const [small, setSmall] = useState(false);
+  const [said, setSaid] = useState<Said | null>(null);
   const ctx = useContextMenu();
-  const sorter = useSort("dups", { col: "size", dir: -1 });
   const turn = useRef(0);
   const { scope, filters } = prefs;
   const apart = scope === "versions";
+  const kept = filters.state === "kept";
   const vaults = store.locations.filter((l) => l.kind === "vault");
   const hashing = store.scans["candidates"];
   const hashingLive = hashing && !hashing.done;
@@ -84,84 +116,66 @@ export default function Duplicates({ store }: { store: Store }) {
     [scope, words, filters],
   );
 
+  const optsRef = useRef(opts);
+  optsRef.current = opts;
   const load = useCallback(async () => {
     const mine = ++turn.current;
+    const opts = optsRef.current; // those of now, also after a wait
     setBusy(true);
     try {
-      const [r, v, k, d] = await Promise.all([api.dedupPairs(opts, ROWS), api.versionPairs(opts), api.keepRule(), api.driveRooms()]);
+      const [r, v, k, d, l] = await Promise.all([api.dedupPairs(opts, ROWS), api.versionPairs(opts), api.keepRule(), api.driveRooms(), api.leftFolders()]);
       if (mine !== turn.current) return; // the filters changed meanwhile
       setReport(r);
       setVersions(v);
       setRule(k);
       setRooms(d);
-      const here = new Set(r.pairs.map((p) => p.key));
-      setPicked((s) => new Map([...s].filter(([key]) => here.has(key))));
+      setLeft(l);
     } catch (e) {
       if (mine === turn.current) store.toast(errorText(e), "error");
     } finally {
       if (mine === turn.current) setBusy(false);
     }
-  }, [opts, store]);
+  }, [store]);
   useEffect(() => {
     void load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [opts, hashing?.done, store.plan]);
-  // Ticks belong to what the filters showed when they were made.
-  useEffect(() => { setPicked(new Map()); setAnchor(null); }, [opts]);
+  useEffect(() => { setOpen(null); setShown(CARDS); setSmall(false); setOffs({}); }, [opts]);
 
-  // The files of the open row, all of them.
+  const online = vaults.filter((v) => v.online).map((v) => v.id).join("|");
+  const loadTrash = useCallback(async () => {
+    const ids = online.split("|").filter(Boolean);
+    const got = await Promise.all(ids.map(async (id) => [id, await api.listTrash(id).catch(() => [])] as const));
+    setTrash(Object.fromEntries(got.map(([id, b]) => [id, { files: b.reduce((n, x) => n + x.files, 0), bytes: b.reduce((n, x) => n + x.bytes, 0) }])));
+  }, [online]);
+  useEffect(() => { void loadTrash(); }, [loadTrash]);
+
+  // The files of the open card, all of them.
   useEffect(() => {
     if (!open || apart) return;
     let gone = false;
-    api.dedupFiles(opts, open).then((list) => { if (!gone) setFiles({ key: open, list }); }).catch((e) => store.toast(errorText(e), "error"));
+    api.dedupFiles(opts, open).then((list) => {
+      if (gone) return;
+      setFiles({ key: open, list });
+      setOffs((o) => (o[open] ? { ...o, [open]: { ...o[open], list } } : o));
+    }).catch((e) => store.toast(errorText(e), "error"));
     return () => { gone = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, opts, report]);
 
-  const pairs = useMemo(() => {
-    const list = (report?.pairs ?? []).filter((p) => p.files > 0 || filters.state === "kept");
-    return sortBy(list, sorter.sort, {
-      goes: (p) => (count(p) === 1 ? leaf(p.sample[0]?.other_rel ?? p.other_folder) : leaf(p.other_folder)),
-      stays: (p) => leaf(p.keep_folder),
-      files: count,
-      size: (p) => p.bytes,
-    });
-  }, [report, sorter.sort, filters.state]);
+  // Ctrl+F: the search box is behind "More options".
+  const moreRef = useRef(more);
+  moreRef.current = more;
+  useEffect(() => {
+    const onFind = () => {
+      if (moreRef.current) return; // it takes the focus itself
+      setMore(true);
+      setTimeout(() => window.dispatchEvent(new CustomEvent("vb:find")), 50);
+    };
+    window.addEventListener("vb:find", onFind);
+    return () => window.removeEventListener("vb:find", onFind);
+  }, []);
 
-  // ---- ticks
-  const rows = pairs.filter((p) => picked.has(p.key));
-  const filesIn = (p: DupPair) => { const f = picked.get(p.key); return f ? f.size : openFiles(p); };
-  const bytesIn = (p: DupPair) => { const f = picked.get(p.key); return f ? [...f.values()].reduce((a, b) => a + b, 0) : p.bytes - p.proposed_bytes; };
-  const nFiles = rows.reduce((a, p) => a + filesIn(p), 0);
-  const nBytes = rows.reduce((a, p) => a + bytesIn(p), 0);
-  const all = pairs.length > 0 && pairs.every((p) => picked.get(p.key) === null);
-  const pickKeys = (keys: Set<string>) => setPicked((s) => new Map([...keys].map((k) => [k, s.get(k) ?? null])));
-  const tick = (key: string, range: boolean) => {
-    if (range && anchor) { pickKeys(pickRows({ shiftKey: true, ctrlKey: true, metaKey: false }, pairs, (p) => p.key, key, new Set(picked.keys()), anchor).selected); return; }
-    const n = new Map(picked);
-    if (n.get(key) === null) n.delete(key); else n.set(key, null);
-    setPicked(n);
-    setAnchor(key);
-  };
-  const tickFile = (p: DupPair, f: DupSample) => {
-    const free = files?.key === p.key ? files.list.filter((x) => !x.asked) : [];
-    const now = picked.get(p.key);
-    const set = new Map(now ?? (now === null ? free.map((x) => [x.other_rel, x.size] as const) : []));
-    if (set.has(f.other_rel)) set.delete(f.other_rel); else set.set(f.other_rel, f.size);
-    const n = new Map(picked);
-    if (set.size === 0) n.delete(p.key); else n.set(p.key, set.size === free.length ? null : set);
-    setPicked(n);
-  };
-  const onRow = (e: ReactMouseEvent, key: string) => {
-    if (onControl(e)) return;
-    if (e.shiftKey || e.ctrlKey || e.metaKey) {
-      const r = pickRows(e, pairs, (p) => p.key, key, new Set(picked.keys()), anchor);
-      pickKeys(r.selected);
-      setAnchor(r.anchor);
-    } else setOpen(open === key ? null : key);
-  };
-
-  // ---- what the bar does
   const run = async (fn: () => Promise<unknown>) => {
     setBusy(true);
     try {
@@ -172,108 +186,214 @@ export default function Duplicates({ store }: { store: Store }) {
     }
     await load();
   };
-  const erase = (list: DupPair[], from: Picked) => run(async () => {
-    const picks: DupPick[] = list.map((p) => { const f = from.get(p.key); return { key: p.key, files: f ? [...f.keys()] : null }; });
-    const n = await api.dedupErase(opts, picks);
-    setPicked(new Map());
-    store.toast(n > 0 ? `${plural(n, "erase", "erases")} added to Back up. Approve there; the files go to the drive's trash.` : "Nothing new: already waiting under Back up.", n > 0 ? "success" : "info");
+
+  // ---- a clean up, and what became of it
+  const active = (id: string) => store.opStates.some((o) => o.key === `apply:${id}`) || (!!store.applies[id] && !store.applies[id].done);
+  const undo = (id: number) => run(async () => {
+    const r = await api.undoSession(id);
+    setSaid(null);
+    store.toast(`${nFiles(r.undone)} put back${r.skipped ? `, ${formatCount(r.skipped)} could not be` : ""}${r.failed ? `, ${formatCount(r.failed)} failed` : ""}.`, r.failed ? "error" : "success");
+    if (r.errors.length) store.toast(r.errors.slice(0, 3).join("\n"), "error");
+    await loadTrash();
   });
-  /** `to`: "other", "recommended" or a drive. */
-  const keep = (list: DupPair[], from: Picked, to: string) => run(async () => {
-    const picks: DupPick[] = list.map((p) => { const f = from.get(p.key); return { key: p.key, files: f ? [...f.keys()] : null }; });
-    const name = to === "other" ? "The other side" : to === "recommended" ? "The recommended side" : rooms.find((r) => r.location_id === to)?.name ?? "The drive";
-    const t = keptText(await api.dedupKeep(opts, picks, to), name, "Nothing is erased until you approve it under Back up.");
-    setPicked(new Map());
-    setOpen(null);
-    store.toast(t.text, t.kind);
-  });
-  /** Bytes a vault still has to get to keep all of these. */
-  const need = (list: DupPair[], from: Picked, drive: string) => list.filter((p) => p.keep_location_id !== drive && p.other_location_id !== drive)
-    .reduce((a, p) => { const f = from.get(p.key); return a + (f ? [...f.values()].reduce((x, y) => x + y, 0) : p.bytes); }, 0);
-  /** The choices for one row: the two sides, then the other vaults. */
-  const choices = (p: DupPair): Choice[] => {
-    const goes = shortName(p.other_folder, p.keep_folder), stays = shortName(p.keep_folder, p.other_folder);
-    const same = p.keep_location_id === p.other_location_id;
-    const side = (drive: string, s: { name: string; hint: string }) => (same ? `${s.name}${s.hint ? ` · ${s.hint}` : ""}` : `${drive} · ${s.name}`);
-    const from = picked.get(p.key) ? picked : new Map([[p.key, null]]);
-    const others = rooms.filter((r) => r.location_id !== p.keep_location_id && r.location_id !== p.other_location_id && r.name !== p.going_to).map((r) => driveChoice(r, need([p], from, r.location_id)));
-    if (p.going_to) return [
-      { value: "now", label: `${p.going_to} (copied first)` },
-      ...(same ? [] : [{ value: p.keep_location_id, label: side(p.keep_name, stays) }, { value: p.other_location_id, label: side(p.other_name, goes) }]),
-      { value: "recommended", label: "The recommended side" }, ...others];
-    return [
-      { value: "now", label: oneFolder(p) ? "the same folder" : side(p.keep_name, stays) },
-      { value: "other", label: oneFolder(p) ? "the other name in it" : side(p.other_name, goes) },
-      ...others,
-      ...(p.chosen ? [{ value: "recommended", label: "Follow the rule again" }] : [])];
+  const running = [...cleaning.keys()].filter(active).join("|");
+  const flags = Object.entries(store.applies).map(([id, p]) => `${id}${p.done}`).join("|");
+  useEffect(() => {
+    const over = [...cleaning.keys()].filter((id) => !active(id));
+    if (over.length === 0) return;
+    void api.listSessions(20).then((list) => {
+      for (const id of over) {
+        // By the record, not by the progress: that of the run before is still shown for a moment.
+        const s = list.find((x) => x.location_id === id && x.id > (cleaning.get(id) ?? Infinity) && x.finished_at);
+        if (!s) continue;
+        cleaning.delete(id);
+        const rest = s.waiting + s.failed;
+        const tail = rest > 0 ? ` ${nFiles(rest)} stayed: see Back up.` : "";
+        const alone = s.copied + s.replaced + s.released === 0; // else the undo would take back more than this
+        if (s.erased === 0) setSaid({ text: `Nothing was moved to the trash.${tail}`, more: rest > 0 ? { label: "Back up", title: "What is left there says why", run: () => store.go("pending") } : undefined });
+        else setSaid({ text: `${nFiles(s.erased)}${alone && rest === 0 ? ` (${formatBytes(s.bytes)})` : ""} moved to the trash of ${s.location_name}.${tail}`, undo: alone ? () => void undo(s.id) : undefined });
+        void loadTrash();
+        void load();
+      }
+    }).catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [running, flags, store.plan]);
+
+  /** The files of a card that are ticked; null when nothing was unticked. */
+  const ticked = (p: DupPair): DupSample[] | null => {
+    const o = offs[p.key];
+    return o && o.off.size > 0 ? o.list.filter((f) => !o.off.has(f.other_rel)) : null;
   };
-  /** For many rows at once. */
-  const many: Choice[] = [{ value: "recommended", label: "The recommended side" }, { value: "other", label: "The other side" }, ...rooms.map((r) => driveChoice(r, need(rows, picked, r.location_id)))];
-  const saveRule = (r: KeepRule) => { setRule(r); void run(() => api.setKeepRule(r)); };
-  const decide = (v: VersionPair, keep: "newer" | "a" | "b" | "both") => run(async () => {
-    const n = await api.decideVersions(opts, v.key, keep);
-    store.toast(keep === "both" ? "Both stay; not asked again." : n > 0 ? `${plural(n, "erase", "erases")} of the other version added to Back up. Each folder there takes its own click.` : "Same date on both: pick a drive.", n > 0 ? "success" : "info");
+  const clean = (list: DupPair[]) => run(async () => {
+    const last = (await api.listSessions(1))[0]?.id ?? 0;
+    const picks: DupPick[] = list.map((p) => ({ key: p.key, files: ticked(p)?.map((f) => f.other_rel) ?? null, stamp: p.stamp }));
+    const c = await api.dedupClean(opts, picks);
+    for (const id of c.started) if (!cleaning.has(id)) cleaning.set(id, last);
+    setSaid(null);
+    setOpen(null);
+    const names = c.missing.join(" and ");
+    if (c.files === 0) store.toast("Nothing to clean up here any more.", "info");
+    else if (c.missing.length) store.toast(`${names} ${c.missing.length === 1 ? "is" : "are"} not connected. It waits: when ${c.missing.length === 1 ? "it is" : "they are"} plugged in, the app shows it and you start it.`, "info");
   });
-  const reveal = (id: string, rel: string) => api.revealIn(id, rel).catch((e) => store.toast(errorText(e), "error"));
-  const menu = (e: ReactMouseEvent, p: DupPair) => {
-    const inSel = picked.has(p.key);
-    const list = inSel ? rows : [p];
-    const from: Picked = inSel ? picked : new Map([[p.key, null]]);
-    if (!inSel) { setPicked(from); setAnchor(p.key); }
-    const n = inSel ? nFiles : openFiles(p);
-    ctx.open(e, [
-      { label: `Erase ${plural(n, "extra copy", "extra copies")}`, primary: true, disabled: busy || n === 0, onClick: () => void erase(list, from) },
-      { label: "Keep the other side", disabled: busy, onClick: () => void keep(list, from, "other") },
-      "-",
-      { label: "Open the extra copy's folder", disabled: !locationById(store, p.other_location_id)?.online, onClick: () => void reveal(p.other_location_id, p.other_folder) },
-      { label: "Open the kept folder", disabled: !locationById(store, p.keep_location_id)?.online, onClick: () => void reveal(p.keep_location_id, p.keep_folder) },
-      "-",
-      { label: "Select all shown", onClick: () => setPicked(new Map(pairs.map((x) => [x.key, null]))) },
-    ]);
+  const cleanAll = async (list: DupPair[], what: string) => {
+    const of = (p: DupPair) => ticked(p)?.reduce((a, f) => ({ n: a.n + 1, b: a.b + f.size }), { n: 0, b: 0 }) ?? { n: p.files, b: p.bytes };
+    const n = list.reduce((a, p) => a + of(p).n, 0), b = list.reduce((a, p) => a + of(p).b, 0);
+    const ok = await confirm(`${nFiles(n)} (${formatBytes(b)}) ${what} go to the trash of their drive. One copy of each stays, on the side marked "Stays".\n\nBoth copies are read in full first; one that differs stays where it is.`, { title: "Clean up", kind: "warning", okLabel: `Clean up ${nFiles(n)}`, cancelLabel: "Cancel" });
+    if (ok) await clean(list);
   };
 
-  const drives = new Set(pairs.map((p) => p.other_location_id)).size > 1; // else its name on every row says nothing
+  // ---- the other choices
+  const leave = (t: Top, on: boolean) => run(async () => {
+    await api.leaveFolder(t.location_id, t.folder, on);
+    setSaid(on ? { text: `Copies in “${leaf(t.folder)}” are left alone.`, undo: () => void leave(t, false) } : null);
+  });
+  const both = (p: DupPair) => {
+    const t = tops(p, all)[0];
+    return run(async () => {
+      await api.dedupBoth(opts, [{ key: p.key, files: null }]);
+      setOpen(null);
+      setSaid({
+        text: `Both stay: ${nFiles(p.files)}.`,
+        undo: () => void run(async () => { await api.dedupAgain({ ...opts, state: "kept" }, [{ key: p.key, files: null }]); setSaid(null); }),
+        more: t && { label: `The same for all of “${leaf(t.folder)}”`, title: `${t.folder}: ${plural(t.rows, "more row", "more rows")}, ${nFiles(t.files)}. The app stops asking about copies in it`, run: () => void leave(t, true) },
+      });
+    });
+  };
+  const again = (p: DupPair) => run(() => api.dedupAgain(opts, [{ key: p.key, files: null }]));
+  /** `to`: "other", "recommended" or a drive. */
+  const keep = (p: DupPair, to: string) => run(async () => {
+    const r = await api.dedupKeep(opts, [{ key: p.key, files: null }], to);
+    if (to === "other") return; // the card shows it
+    const t = keptText(r, to === "recommended" ? "The recommended side" : rooms.find((x) => x.location_id === to)?.name ?? "The drive", r.copies > 0 ? "Start it under Back up." : "");
+    store.toast(t.text, t.kind);
+  });
+  const saveRule = (r: KeepRule) => { setRule(r); void run(() => api.setKeepRule(r)); };
+  const decide = (v: VersionPair, k: "newer" | "a" | "b" | "both") => run(async () => {
+    const n = await api.decideVersions(opts, v.key, k);
+    store.toast(k === "both" ? "Both stay; not asked again." : n > 0 ? `${plural(n, "erase", "erases")} of the other version added to Back up. Each folder there takes its own click.` : "Same date on both: pick a drive.", n > 0 ? "success" : "info");
+  });
+  const reveal = (id: string, rel: string) => void api.revealIn(id, rel).catch((e) => store.toast(errorText(e), "error"));
+  const empty = async (v: Location) => {
+    const t = trash[v.id];
+    if (!t || !(await askEmpty([v.id], `${nFiles(t.files)} (${formatBytes(t.bytes)}) in the trash of ${v.name}`))) return;
+    setBusy(true);
+    try {
+      const r = await api.purgeTrash(v.id);
+      setSaid(null);
+      store.toast(`${v.name}: ${formatBytes(r.bytes)} free again${r.failed ? `; ${nFiles(r.failed)} could not be deleted` : ""}.`, r.failed ? "error" : "success");
+    } catch (e) {
+      store.toast(errorText(e), "error");
+    } finally {
+      setBusy(false);
+      void loadTrash();
+    }
+  };
+
+  // ---- what is shown
+  const all = useMemo(() => (report?.pairs ?? []).filter((p) => (kept ? p.rejected > 0 : p.files > 0)).sort((a, b) => b.bytes - a.bytes), [report, kept]);
+  const can = (p: DupPair) => p.files > 0 && !p.going_to && !(p.approved >= p.files && active(p.other_location_id));
+  const tiny = all.filter((p) => p.bytes < SMALL && can(p) && p.approved === 0);
+  const bundle = !small && !kept && tiny.length >= SMALL_FROM ? tiny : [];
+  const cards = bundle.length ? all.filter((p) => !bundle.includes(p)) : all;
+  const drives = vaults.length > 1; // else its name on every card says nothing
   const filtering = activeCount(filters) > 0 || words !== "";
   const nVersions = versions?.reduce((n, v) => n + v.files, 0) ?? 0;
+  const free = all.filter(can);
+  const full = vaults.filter((v) => (trash[v.id]?.files ?? 0) > 0);
+
+  const menu = (e: ReactMouseEvent, p: DupPair, under?: DOMRect) => {
+    const here = (id: string) => !!locationById(store, id)?.online;
+    const others = p.going_to || kept ? [] : rooms.filter((r) => r.location_id !== p.keep_location_id && r.location_id !== p.other_location_id).map((r) => driveChoice(r, p.bytes));
+    const items: MenuItem[] = [
+      ...others.map((c) => ({ label: `Keep on ${c.label}`, title: "Copied there and read back first; then both of these go to the trash", disabled: busy || c.disabled, onClick: () => void keep(p, c.value) })),
+      ...(p.chosen || p.going_to ? [{ label: "Let the app choose again", title: "Follow “Which copy stays”", disabled: busy, onClick: () => void keep(p, "recommended") }] : []),
+      ...(kept ? [] : tops(p, all).map((t) => ({ label: `Leave all of “${leaf(t.folder)}” alone`, title: `${t.folder}: the app stops asking about copies in it`, disabled: busy, onClick: () => void leave(t, true) }))),
+    ];
+    if (items.length) items.push("-");
+    items.push(
+      { label: "Show what stays in Explorer", disabled: !here(p.keep_location_id), onClick: () => reveal(p.keep_location_id, p.files === 1 && p.sample[0] ? p.sample[0].keep_rel : p.keep_folder) },
+      { label: "Show what goes in Explorer", disabled: !here(p.other_location_id), onClick: () => reveal(p.other_location_id, p.files === 1 && p.sample[0] ? p.sample[0].other_rel : p.other_folder) },
+      "-",
+      { label: "History", title: `What the app did in ${p.other_folder}`, onClick: () => { historyOf.set(p.other_folder); store.go("changes"); } },
+    );
+    ctx.open(e, items, under);
+  };
+
+  /** One card's buttons, or what it waits for. */
+  const acts = (p: DupPair) => {
+    const some = ticked(p);
+    const dots = <button className="btn btn-sm btn-ghost" aria-label="More" title="More" onClick={(e) => menu(e, p, e.currentTarget.getBoundingClientRect())}>⋯</button>;
+    const see = !oneFile(p) && <button className="btn btn-sm btn-ghost" aria-expanded={open === p.key} onClick={() => setOpen(open === p.key ? null : p.key)}>{open === p.key ? "Hide the files" : "See the files"}</button>;
+    if (kept) return <>{see}{dots}<button className="btn btn-sm" disabled={busy} title="Show it with the other duplicates again" onClick={() => void again(p)}>Ask again</button></>;
+    if (p.going_to) return <>{see}{dots}<button className="btn btn-sm" title="The copy waits there for your approval" onClick={() => store.go("pending")}>Start it in Back up →</button></>;
+    if (p.approved > 0 && active(p.other_location_id)) {
+      const w = store.applies[p.other_location_id];
+      return <>
+        {w && !w.done ? <WorkBar w={copyWork(store, `apply:${p.other_location_id}`, "", w)} compact className="dc-work" /> : <span className="small accent">Starting…</span>}
+        <button className="btn btn-sm btn-ghost" title="What was not done yet stays where it is, and waits under Back up" onClick={() => void api.cancelOp(`apply:${p.other_location_id}`).catch((e) => store.toast(errorText(e), "error"))}>Stop</button>
+      </>;
+    }
+    const away = [...new Set([p.other_location_id, p.keep_location_id])].filter((id) => !locationById(store, id)?.online).map((id) => locationById(store, id)?.name ?? "a drive");
+    const waits = p.approved >= p.files && away.length > 0;
+    return <>
+      {see}{dots}
+      <span className="dc-gap" />
+      <button className="btn btn-sm" disabled={busy} title="Keep the other one instead" onClick={() => void keep(p, "other")}>⇅ Swap</button>
+      <button className="btn btn-sm" disabled={busy} title="They are there on purpose; the app does not ask again" onClick={() => void both(p)}>Keep both</button>
+      {waits ? <span className="small muted" title="The app shows it when it is plugged in, and you start it there or under Back up">Waits for {away.join(" and ")}</span>
+        : <button className="btn btn-sm btn-primary" disabled={busy || some?.length === 0} title={`Both copies are read in full, then the red one goes to the trash${away.length ? `. ${away.join(" and ")} ${away.length === 1 ? "is" : "are"} not connected: it waits until you start it then` : ""}`} onClick={() => void clean([p])}>{some ? `Clean up ${nFiles(some.length)}` : "Clean up"}</button>}
+    </>;
+  };
 
   return (
     <div className="find">
       {ctx.menu}
       <div className="dup-top">
         <div className="segmented">
-          <button className={scope === "within" ? "active" : ""} onClick={() => setPrefs({ ...prefs, scope: "within" })} title="The same content twice inside one vault: wasted space">Inside one vault</button>
-          <button className={scope === "vaults" ? "active" : ""} onClick={() => setPrefs({ ...prefs, scope: "vaults" })} title="The same content on two vaults: a leftover of an old copy">On two vaults</button>
-          <button className={apart ? "active" : ""} onClick={() => setPrefs({ scope: "versions", filters: { ...filters, proof: null, state: null } })} title="The same name and folder on two vaults, but not the same file. Never erased as duplicates">Different versions{nVersions > 0 ? ` (${formatCount(nVersions)})` : ""}</button>
+          <button className={scope === "within" ? "active" : ""} onClick={() => setPrefs({ ...prefs, scope: "within" })} title="The same file twice inside one vault">Inside one vault</button>
+          <button className={scope === "vaults" ? "active" : ""} onClick={() => setPrefs({ ...prefs, scope: "vaults" })} title="The same file on two vaults">On two vaults</button>
+          <button className={apart ? "active" : ""} onClick={() => setPrefs({ scope: "versions", filters: { ...filters, proof: null, state: null } })} title="The same name and folder on two vaults, but not the same file. Never cleaned up as duplicates">Different versions{nVersions > 0 ? ` (${formatCount(nVersions)})` : ""}</button>
         </div>
-        <FindBar query={query} setQuery={setQuery} filters={filters} setFilters={(f) => setPrefs({ ...prefs, filters: f })} drives={vaults} total={0} dups={{ types: apart ? [] : report?.types ?? [], versions: apart }} />
+        <Explain rule={rule} />
+        <button className={`btn btn-sm btn-ghost dc-more ${more ? "on" : ""}`} aria-expanded={more} onClick={() => setMore(!more)}>More options {more ? "▴" : "▾"}</button>
       </div>
 
-      <div className={`rv-bar ${rows.length > 0 && !apart ? "on" : ""}`}>
-        {apart ? (
-          <span className="small muted">{versions ? `${plural(nVersions, "file", "files")} in ${plural(versions.length, "folder", "folders")}` : ""}</span>
-        ) : rows.length > 0 ? (
-          <>
-            <span className="small">{nFiles > 0 ? `${plural(nFiles, "extra copy", "extra copies")} · ${formatBytes(nBytes)}` : "Already in Back up"}</span>
-            <span className="rv-bulk">
-              <button className="btn btn-sm btn-primary" disabled={busy || nFiles === 0} title="Adds the erases to Back up, where you approve them. The files go to the drive's trash" onClick={() => void erase(rows, picked)}>Erase {formatCount(nFiles)}</button>
-              <KeepSelect value="" placeholder="Keep on…" choices={many} disabled={busy} title="Where the ticked files are kept. Nothing is erased here" onPick={(v) => void keep(rows, picked, v)} />
-              <button className="btn btn-sm btn-ghost" onClick={() => setPicked(new Map())}>Clear</button>
-            </span>
-          </>
-        ) : (
-          <>
-            <span className="row small muted">
-              {report && <span title={report.truncated ? `The ${formatCount(ROWS)} largest rows are listed` : "Keeping one copy of each"}>{plural(report.total_files, "extra copy", "extra copies")} · {formatBytes(report.total_wasted)}{report.truncated ? " · largest shown" : ""}</span>}
-              {hashingLive ? (
-                <span className="accent">{workLine(scanWork(store, "candidates", hashing))} <button className="link-btn" onClick={() => void api.cancelOp("hash-candidates")}>Stop</button></span>
-              ) : report && report.likely_here > 0 ? (
-                <button className="link-btn" title={`${formatCount(report.likely)} files only look the same so far. Reads ${formatCount(report.likely_here)} of them in full (${formatBytes(report.likely_here_bytes)}). Stop and go on any time.`} onClick={() => api.startHashCandidates().catch((e) => store.toast(errorText(e), "error"))}>Confirm {formatCount(report.likely_here)} likely</button>
-              ) : null}
-            </span>
-            {rule && <KeepRuleButton rule={rule} vaults={vaults} busy={busy} save={saveRule} />}
-          </>
-        )}
-        {(apart || rows.length === 0) && <Explain rule={rule} />}
+      {more && (
+        <div className="dc-options">
+          <FindBar query={query} setQuery={setQuery} filters={filters} setFilters={(f) => setPrefs({ ...prefs, filters: f })} drives={vaults} total={0} dups={{ types: apart ? [] : report?.types ?? [], versions: apart }} />
+          {!apart && (
+            <>
+              {rule && <RuleLine rule={rule} vaults={vaults} busy={busy} save={saveRule} />}
+              {left.length > 0 && (
+                <div className="row"><span className="muted">Left alone</span>
+                  {left.map((f) => <button key={`${f.location_id}|${f.folder}`} className="chip" disabled={busy} title={`${f.name}: ${f.folder}\nClick to ask about copies in it again`} onClick={() => void leave({ location_id: f.location_id, folder: f.folder, rows: 0, files: 0 }, false)}>{leaf(f.folder)} ✕</button>)}
+                </div>
+              )}
+              <div className="row">
+                <button className="btn btn-sm" disabled={busy || kept || free.length === 0} onClick={() => void cleanAll(free, filtering ? "that the filters show" : scope === "within" ? "in the list" : "on two vaults")}>Clean up everything shown…</button>
+                <button className="btn btn-sm btn-ghost" onClick={() => setPrefs({ ...prefs, filters: { ...filters, state: kept ? null : "kept" } })}>{kept ? "Back to the duplicates" : "Show where both stay"}</button>
+                {report && report.likely_here > 0 && !hashingLive && <button className="btn btn-sm btn-ghost" title={`${formatCount(report.likely)} files only look the same so far. This reads ${formatCount(report.likely_here)} of them in full (${formatBytes(report.likely_here_bytes)}). Clean up does it anyway for what it takes`} onClick={() => api.startHashCandidates().catch((e) => store.toast(errorText(e), "error"))}>Read all in full now</button>}
+              </div>
+            </>
+          )}
+        </div>
+      )}
+      {hashingLive && <div className="small accent">{workLine(scanWork(store, "candidates", hashing))} <button className="link-btn" onClick={() => void api.cancelOp("hash-candidates")}>Stop</button></div>}
+
+      {!apart && said && (
+        <div className="callout dc-said">
+          <span>{said.text}</span>
+          {said.undo && <button className="btn btn-sm" disabled={busy} onClick={said.undo}>Undo</button>}
+          {said.more && <button className="btn btn-sm btn-ghost" disabled={busy} title={said.more.title} onClick={said.more.run}>{said.more.label}</button>}
+          <button className="btn btn-sm btn-ghost dc-close" aria-label="Close" title="Close" onClick={() => setSaid(null)}>✕</button>
+        </div>
+      )}
+
+      <div className="dc-line">
+        {apart ? <span className="muted small">{versions ? `${nFiles(nVersions)} in ${plural(versions.length, "folder", "folders")}` : ""}</span>
+          : report && all.length > 0 && !kept ? <span title="Keeping one copy of each">{nFiles(report.total_files)} {report.total_files === 1 ? "is" : "are"} there twice · <b>{formatBytes(report.total_wasted)}</b> to gain</span>
+          : kept ? <span>Here both copies stay.</span> : <span />}
+        {!apart && full.map((v) => <button key={v.id} className="btn btn-sm btn-ghost" disabled={busy || active(v.id)} title={`${nFiles(trash[v.id].files)} wait there and can still be put back. Emptying gives the room back`} onClick={() => void empty(v)}>Trash of {v.name}: {formatBytes(trash[v.id].bytes)} · Empty…</button>)}
       </div>
 
       {busy && !report ? (
@@ -282,169 +402,122 @@ export default function Duplicates({ store }: { store: Store }) {
         versions?.length ? <Versions list={versions} open={open} setOpen={setOpen} busy={busy} decide={(v, k) => void decide(v, k)} />
           : filtering ? <Empty title="Nothing matches">Clear a filter to see more.</Empty>
           : <Empty title="No different versions">Every file that shares its name and folder on two vaults is the same file.</Empty>
-      ) : report && pairs.length === 0 ? (
+      ) : report && all.length === 0 ? (
         filtering ? <Empty title="Nothing matches">Clear a filter to see more.</Empty>
-          : <Empty title="No duplicates found">{scope === "within" ? "No vault holds the same content twice." : "No file sits on two vaults."}</Empty>
+          : <Empty title="No duplicates">{scope === "within" ? "No vault holds the same file twice." : "No file is on two vaults."}</Empty>
       ) : (
-        <table className="table compact dup-table">
-          <thead>
-            <tr>
-              <th className="sel-col"><input type="checkbox" checked={all} ref={(el) => { if (el) el.indeterminate = !all && rows.length > 0; }} title="Select everything shown" onChange={() => setPicked(all ? new Map() : new Map(pairs.map((p) => [p.key, null])))} /></th>
-              <Th col="goes" s={sorter} title="The extra copy, which an erase would take">Extra copy</Th>
-              <Th col="stays" s={sorter} title="The copy that stays; pick another one, or another drive">Keep on</Th>
-              <th />
-              <Th col="files" s={sorter} className="right">Files</Th>
-              <Th col="size" s={sorter} className="right">Size</Th>
-            </tr>
-          </thead>
-          <tbody>
-            {pairs.map((p) => {
-              const on = picked.get(p.key);
-              const isOpen = open === p.key;
-              return (
-                <Fragment key={p.key}>
-                  <PairRow p={p} open={isOpen} on={on} drives={drives} onClick={(e) => onRow(e, p.key)} onMenu={(e) => menu(e, p)} tick={(range) => tick(p.key, range)} keeper={<KeepSelect value="now" placeholder="" choices={choices(p)} disabled={busy || p.files === 0} title={`${p.going_to ? `${p.going_to}: copied there and read back first` : `${p.keep_name}: ${p.keep_folder || "(root)"}`}${p.chosen ? "\nYour choice" : ""}`} onPick={(v) => { const f: Picked = picked.get(p.key) ? picked : new Map([[p.key, null]]); void keep([p], f, v); }} />} />
-                  {isOpen && (
-                    <tr className="dup-more">
-                      <td colSpan={6}>
-                        <Details p={p} store={store} busy={busy} files={files?.key === p.key ? files.list : null} on={on} tickFile={(f) => tickFile(p, f)} reveal={reveal} swap={() => void keep([p], new Map([[p.key, null]]), "other")} unchoose={() => void keep([p], new Map([[p.key, null]]), "recommended")} />
-                      </td>
-                    </tr>
-                  )}
-                </Fragment>
-              );
-            })}
-          </tbody>
-        </table>
+        <div className="dc-list">
+          {cards.slice(0, shown).map((p) => (
+            <article key={p.key} className="card dc" onContextMenu={(e) => menu(e, p)}>
+              <div className="dc-title"><b>{title(p)}</b>{p.bytes > 0 && <span className="muted"> · {formatBytes(p.bytes)}</span>}</div>
+              {p.going_to && <Side kind="stays" drive={p.going_to} path="copied there first" />}
+              <Side kind={kept ? "both" : p.going_to ? "goes" : "stays"} drive={drives ? p.keep_name : null} path={oneFile(p)?.keep_rel ?? p.keep_folder} why={p.chosen ? "Your choice" : undefined} />
+              {oneFolder(p) && !oneFile(p) ? (kept ? null : <Side kind="goes" drive={null} path="the second name of each, in the same folder" />) : <Side kind={kept ? "both" : "goes"} drive={drives ? p.other_name : null} path={oneFile(p)?.other_rel ?? p.other_folder} />}
+              {open === p.key && <FileList p={p} drives={drives} list={files?.key === p.key ? files.list : null} off={offs[p.key]?.off ?? NONE} setOff={kept || p.going_to ? null : (s) => setOffs((o) => ({ ...o, [p.key]: { off: s, list: files?.key === p.key ? files.list : [] } }))} reveal={reveal} />}
+              <div className="dc-acts">{acts(p)}</div>
+            </article>
+          ))}
+          {cards.length > shown && <button className="btn btn-ghost" onClick={() => setShown(shown + 100)}>Show more ({formatCount(cards.length - shown)})</button>}
+          {bundle.length > 0 && cards.length <= shown && (
+            <div className="card dc dc-small">
+              <span><b>{formatCount(bundle.length)} small ones</b><span className="muted"> · {nFiles(bundle.reduce((n, p) => n + p.files, 0))} · {formatBytes(bundle.reduce((n, p) => n + p.bytes, 0))}</span></span>
+              <span className="dc-gap" />
+              <button className="btn btn-sm btn-ghost" onClick={() => { setSmall(true); setShown(cards.length + CARDS); }}>Show them</button>
+              <button className="btn btn-sm" disabled={busy} onClick={() => void cleanAll(bundle, `in ${formatCount(bundle.length)} small ones`)}>Clean up all…</button>
+            </div>
+          )}
+          {report?.truncated && cards.length <= shown && <div className="small muted">The {formatCount(ROWS)} largest are listed. More come up as these are cleaned up.</div>}
+        </div>
       )}
     </div>
   );
 }
 
-function PairRow({ p, open, on, drives, onClick, onMenu, tick, keeper }: { p: DupPair; open: boolean; on: Map<string, number> | null | undefined; drives: boolean; onClick: (e: ReactMouseEvent) => void; onMenu: (e: ReactMouseEvent) => void; tick: (range: boolean) => void; keeper: ReactNode }) {
-  const goes = shortName(p.other_folder, p.keep_folder);
-  const same = p.keep_location_id === p.other_location_id;
-  const file = count(p) === 1 && p.sample[0] ? leaf(p.sample[0].other_rel) : null;
-  const status = p.files === 0 ? "kept by you" : p.proposed >= p.files ? "in Back up" : p.proposed > 0 ? `${formatCount(p.proposed)} in Back up` : p.likely > 0 ? "likely" : "";
-  const why = p.files === 0 ? "You refused the erase earlier; left alone" : p.proposed > 0 ? "An erase waits there for your approval" : p.likely > 0 ? `${p.likely < p.files ? `${formatCount(p.likely)} of them: same` : "Same"} size, start and end. Read in full before anything is erased` : undefined;
-  return (
-    <tr className={`dup-row ${on !== undefined ? "sel" : ""}`} aria-expanded={open} onClick={onClick} onContextMenu={onMenu}>
-      <td className="sel-col"><input type="checkbox" aria-label="Select" checked={on === null} ref={(el) => { if (el) el.indeterminate = !!on; }} onChange={(e) => tick((e.nativeEvent as MouseEvent).shiftKey)} /></td>
-      <td title={`${p.other_name}: ${file ? p.sample[0].other_rel : p.other_folder || "(root)"}`}>
-        <span className="dup-cell"><span className={`chev ${open ? "open" : ""}`}>▶</span><b><Cut text={file ?? goes.name} /></b><span className="muted">{[file ? goes.name : same ? goes.hint : "", !same || drives ? p.other_name : ""].filter(Boolean).join(" · ")}</span></span>
-      </td>
-      <td>{keeper}</td>
-      <td className="small muted nowrap" title={why}>{status}</td>
-      <td className="right nowrap small muted">{formatCount(count(p))}</td>
-      <td className="right nowrap">{p.bytes > 0 ? formatBytes(p.bytes) : ""}</td>
-    </tr>
-  );
+/** The file of a card that is about one only. */
+function oneFile(p: DupPair): DupSample | null {
+  return count(p) === 1 ? p.sample[0] ?? null : null;
 }
 
-/** The whole paths, what can be done with them, and the files. */
-function Details({ p, store, busy, files, on, tickFile, reveal, swap, unchoose }: { p: DupPair; store: Store; busy: boolean; files: DupSample[] | null; on: Map<string, number> | null | undefined; tickFile: (f: DupSample) => void; reveal: (id: string, rel: string) => void; swap: () => void; unchoose: () => void }) {
+function title(p: DupPair): string {
+  const f = oneFile(p), n = count(p);
+  if (f) return `${leaf(f.other_rel)} is there twice`;
+  if (oneFolder(p)) return `${nFiles(n)} ${n === 1 ? "is" : "are"} in one folder twice`;
+  return `${nFiles(n)} ${n === 1 ? "is" : "are"} ${sameDrive(p) ? "in two folders" : "on two vaults"}`;
+}
+
+const SIDE = { stays: "Stays", goes: "Goes to the trash", both: "Stays" };
+function Side({ kind, drive, path, why }: { kind: "stays" | "goes" | "both"; drive: string | null; path: string; why?: string }) {
+  return <div className={`dc-side ${kind === "goes" ? "goes" : "stays"}`}><span className="dc-tag">{SIDE[kind]}</span><span className="dup-path">{drive && <><b>{drive}</b> › </>}{path || "(root)"}{why && <span className="muted small"> · {why}</span>}</span></div>;
+}
+
+/** The files of a card; what is not ticked is left out of the clean up. */
+function FileList({ p, drives, list, off, setOff, reveal }: { p: DupPair; drives: boolean; list: DupSample[] | null; off: Set<string>; setOff: ((s: Set<string>) => void) | null; reveal: (id: string, rel: string) => void }) {
   const [shown, setShown] = useState(FILES);
   const [full, setFull] = useState<string | null>(null);
-  const list = files ?? p.sample;
-  const single = count(p) === 1 && p.sample[0] ? p.sample[0] : null;
-  const online = (id: string) => !!locationById(store, id)?.online;
-  const openBtn = (id: string, name: string, rel: string) => <button className="btn btn-sm btn-ghost" disabled={!online(id)} title={online(id) ? "Show it in Explorer" : `${name} is not connected`} onClick={() => reveal(id, rel)}>Open</button>;
+  if (!list) return <div className="small muted">Loading…</div>;
+  const flip = (rel: string) => { const n = new Set(off); if (!n.delete(rel)) n.add(rel); setOff?.(n); };
+  const line = (what: string, name: string, id: string, rel: string, t: number) => <><span className="muted">{what}</span><span className="dup-path">{drives && <><b>{name}</b> › </>}{rel}<span className="muted small"> · {formatMtime(t)}</span></span><button className="btn btn-sm btn-ghost" title="Show it in Explorer" onClick={() => reveal(id, rel)}>Open</button></>;
   return (
-    <>
-      <div className="dup-paths">
-        <span className="muted">Extra</span>
-        <span className="dup-path"><b>{p.other_name}</b> › {single ? single.other_rel : p.other_folder || "(root)"}{single && <span className="muted small"> · {formatMtime(single.other_mtime)}</span>}</span>
-        <span className="dup-acts">
-          {!p.going_to && p.files > 0 && <button className="btn btn-sm btn-ghost" disabled={busy} title="Keep this one and let the other go" onClick={swap}>Keep this</button>}
-          {openBtn(p.other_location_id, p.other_name, single ? single.other_rel : p.other_folder)}
-        </span>
-        <span className="muted">{p.going_to ? "Too" : "Kept"}</span>
-        <span className="dup-path"><b>{p.keep_name}</b> › {single ? single.keep_rel : p.keep_folder || "(root)"}{single && <span className="muted small"> · {formatMtime(single.keep_mtime)}</span>}</span>
-        <span className="dup-acts">
-          {p.chosen && <button className="btn btn-sm btn-ghost" disabled={busy} title="You chose this side. Click to follow the rule again" onClick={unchoose}>Your choice ✕</button>}
-          {openBtn(p.keep_location_id, p.keep_name, single ? single.keep_rel : p.keep_folder)}
-        </span>
-      </div>
-      {p.files > 0 && p.rejected > 0 && <div className="small muted">{formatCount(p.rejected)} more kept by you.</div>}
-      {!single && (
-        <table className="dup-files">
-          <tbody>
-            {list.slice(0, shown).map((f) => (
-              <Fragment key={f.other_rel}>
-                <tr className="dup-file" title={full === f.other_rel ? undefined : f.other_rel} onClick={(e) => { if (!onControl(e)) setFull(full === f.other_rel ? null : f.other_rel); }}>
-                  <td><input type="checkbox" aria-label="Select file" disabled={!files || f.asked || p.files === 0} checked={!f.asked && p.files > 0 && (on === null || !!on?.has(f.other_rel))} onChange={() => tickFile(f)} /></td>
-                  <td className="ellipsis"><Cut text={leaf(f.other_rel)} /></td>
-                  <td className="small muted nowrap">{f.asked ? "in Back up" : f.proof === "likely" ? "likely" : ""}</td>
-                  <td className="small muted nowrap" title={formatMtime(f.other_mtime)}>{day(f.other_mtime)}</td>
-                  <td className="right nowrap">{formatBytes(f.size)}</td>
-                </tr>
-                {full === f.other_rel && (
-                  <tr><td /><td colSpan={4}>
-                    <div className="dup-paths">
-                      <span className="muted">Extra</span><span className="dup-path"><b>{p.other_name}</b> › {f.other_rel}<span className="muted small"> · {formatMtime(f.other_mtime)}</span></span>{openBtn(p.other_location_id, p.other_name, f.other_rel)}
-                      <span className="muted">Kept</span><span className="dup-path"><b>{p.keep_name}</b> › {f.keep_rel}<span className="muted small"> · {formatMtime(f.keep_mtime)}</span></span>{openBtn(p.keep_location_id, p.keep_name, f.keep_rel)}
-                    </div>
-                  </td></tr>
-                )}
-              </Fragment>
-            ))}
-          </tbody>
-        </table>
-      )}
-      {!single && list.length > shown && <button className="link-btn small" onClick={() => setShown(shown + 1000)}>{formatCount(list.length - shown)} more files</button>}
-    </>
+    <div className="dc-files">
+      <table className="dup-files">
+        <thead>
+          <tr>
+            <th>{setOff && <input type="checkbox" aria-label="All files" checked={off.size === 0} ref={(el) => { if (el) el.indeterminate = off.size > 0 && off.size < list.length; }} onChange={() => setOff(off.size === 0 ? new Set(list.map((f) => f.other_rel)) : new Set())} />}</th>
+            <th>{setOff ? "Ticked files are cleaned up" : ""}</th><th /><th />
+          </tr>
+        </thead>
+        <tbody>
+          {list.slice(0, shown).map((f) => (
+            <Fragment key={f.other_rel}>
+              <tr className="dup-file" title={full === f.other_rel ? undefined : f.other_rel} onClick={(e) => { if (!onControl(e)) setFull(full === f.other_rel ? null : f.other_rel); }}>
+                <td>{setOff && <input type="checkbox" aria-label={leaf(f.other_rel)} checked={!off.has(f.other_rel)} onChange={() => flip(f.other_rel)} />}</td>
+                <td className="ellipsis">{leaf(f.other_rel)}</td>
+                <td className="small muted nowrap" title={formatMtime(f.other_mtime)}>{day(f.other_mtime)}</td>
+                <td className="right nowrap">{formatBytes(f.size)}</td>
+              </tr>
+              {full === f.other_rel && (
+                <tr><td /><td colSpan={3}>
+                  <div className="dup-paths">
+                    {line(p.going_to || !setOff ? "One" : "Stays", p.keep_name, p.keep_location_id, f.keep_rel, f.keep_mtime)}
+                    {line(p.going_to || !setOff ? "Other" : "Goes", p.other_name, p.other_location_id, f.other_rel, f.other_mtime)}
+                  </div>
+                </td></tr>
+              )}
+            </Fragment>
+          ))}
+        </tbody>
+      </table>
+      {list.length > shown && <button className="link-btn small" onClick={() => setShown(shown + 1000)}>{formatCount(list.length - shown)} more files</button>}
+    </div>
   );
 }
 
-/** Which copy stays, behind one button. */
-function KeepRuleButton({ rule, vaults, busy, save }: { rule: KeepRule; vaults: Location[]; busy: boolean; save: (r: KeepRule) => void }) {
-  const [open, setOpen] = useState(false);
-  const ref = useRef<HTMLSpanElement>(null);
-  useEffect(() => {
-    if (!open) return;
-    const down = (e: MouseEvent) => { if (!ref.current?.contains(e.target as Node)) setOpen(false); };
-    const key = (e: KeyboardEvent) => { if (e.key === "Escape") { e.stopPropagation(); setOpen(false); } };
-    document.addEventListener("mousedown", down);
-    document.addEventListener("keydown", key, true);
-    return () => { document.removeEventListener("mousedown", down); document.removeEventListener("keydown", key, true); };
-  }, [open]);
+/** Which copy stays, for all that was not chosen on a card. */
+function RuleLine({ rule, vaults, busy, save }: { rule: KeepRule; vaults: Location[]; busy: boolean; save: (r: KeepRule) => void }) {
   const order = [...rule.order.flatMap((id) => vaults.filter((v) => v.id === id)), ...vaults.filter((v) => !rule.order.includes(v.id))];
   return (
-    <span ref={ref} style={{ position: "relative", marginLeft: "auto" }}>
-      <button className="btn btn-sm btn-ghost" aria-expanded={open} title="Which copy stays when you have not chosen for the two folders" onClick={() => setOpen(!open)}>Which copy stays ▾</button>
-      {open && (
-        <div className="keep-pop" role="dialog" aria-label="Which copy stays">
-          {vaults.length > 1 && (
-            <div className="row">
-              <span className="muted" title="A folder assigned to a vault stays on that one">Keep on</span>
-              {order.map((v) => {
-                const at = rule.order.indexOf(v.id);
-                return <button key={v.id} className={`chip ${at >= 0 ? "chip-active" : ""}`} disabled={busy} title={at === 0 ? "Comes first. Click to take it off" : "Click to put it first"} onClick={() => save({ ...rule, order: at === 0 ? rule.order.slice(1) : [v.id, ...rule.order.filter((x) => x !== v.id)] })}>{at >= 0 ? `${at + 1}. ` : ""}{v.name}</button>;
-              })}
-            </div>
-          )}
-          <label className="row"><span className="muted">{vaults.length > 1 ? "If tied, keep" : "Keep"}</span>
-            <select value={rule.newest ? "newest" : "oldest"} disabled={busy} onChange={(e) => save({ ...rule, newest: e.target.value === "newest" })}>
-              <option value="oldest">the oldest</option>
-              <option value="newest">the newest</option>
-            </select>
-          </label>
-        </div>
-      )}
-    </span>
+    <div className="row">
+      <span className="muted">Which copy stays</span>
+      {vaults.length > 1 && order.map((v) => {
+        const at = rule.order.indexOf(v.id);
+        return <button key={v.id} className={`chip ${at >= 0 ? "chip-active" : ""}`} disabled={busy} title={at === 0 ? "Comes first. Click to take it off" : "Click to put it first. A folder assigned to a vault stays on that one"} onClick={() => save({ ...rule, order: at === 0 ? rule.order.slice(1) : [v.id, ...rule.order.filter((x) => x !== v.id)] })}>{at >= 0 ? `${at + 1}. ` : ""}{v.name}</button>;
+      })}
+      <select value={rule.newest ? "newest" : "oldest"} disabled={busy} title="When nothing else decides" onChange={(e) => save({ ...rule, newest: e.target.value === "newest" })}>
+        <option value="oldest">else the oldest</option>
+        <option value="newest">else the newest</option>
+      </select>
+    </div>
   );
 }
 
 function Explain({ rule }: { rule: KeepRule | null }) {
   return (
     <Help wide>
-      <b>Click</b> a row for the whole paths and its files. <b>Tick</b> rows or single files, or Ctrl+click and Shift+click, then use the bar. Only what the filters show is erased.
+      Each card is one set of files that is there twice. <b>Clean up</b> reads both copies in full and moves the red one to the trash of its drive; one that turns out different stays. Until you empty that trash, <b>Undo</b> or the change log brings it back.
       <br /><br />
-      <b>Nothing is erased here.</b> Each request waits under Back up for your approval; both copies must then match byte for byte, with both drives connected, and the file goes to the drive's trash. <b>Likely</b>: size, start and end match, the rest is not read yet. <b>Different versions</b> share a name but not their content; you decide per folder. Devices and the staging drive are left out.
+      <b>Swap</b> keeps the other one. <b>Keep both</b> is for copies made on purpose: the app does not ask again. The ⋯ menu does that for a whole folder, or keeps the files on another vault.
       <br /><br />
-      <b>Which copy stays:</b> what you pick under <b>Keep on</b>. Until then the app recommends: the folder's assigned vault, your order of drives, a copy outside Unprocessed, the fuller folder, the fuller vault that still has 15% free, the shortest path, and the {rule?.newest ? "newest" : "oldest"}. Back up follows the same rule.
-      <br /><br />
-      <b>A drive without a copy</b> gets one first. It is read back, and only then do the old copies go to their drive's trash.
+      The app suggests which copy stays: the folder's own vault, your order of vaults, a copy outside Unprocessed, the fuller folder, the fuller vault that still has 15% free, the shortest path, and the {rule?.newest ? "newest" : "oldest"}. Devices, the staging drive and this computer are left out.
     </Help>
   );
 }

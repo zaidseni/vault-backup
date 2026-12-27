@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 /// A physical disk or mounted volume as reported by the OS.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DiskInfo {
     pub mount_point: String,
     pub name: String,
@@ -568,6 +568,109 @@ pub struct DupPick {
     /// Paths of the copies that go; all that the filters show when missing.
     #[serde(default)]
     pub files: Option<Vec<String>>,
+    /// `DupPair::stamp` as it was shown: another row now is refused.
+    #[serde(default)]
+    pub stamp: Option<String>,
+}
+
+/// What a "clean up" of duplicates set going.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Cleaning {
+    pub files: i64,
+    pub bytes: i64,
+    /// Drives it is under way on.
+    pub started: Vec<String>,
+    /// Names of drives that have to be connected first.
+    pub missing: Vec<String>,
+}
+
+/// A folder (or file) as Home shows it: one state per file, added up
+/// (docs/DESIGN-v9-folders.md).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FolderRow {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub files: i64,
+    pub bytes: i64,
+    pub safe: i64,
+    /// On a device or the staging drive, on no vault.
+    pub new: i64,
+    /// A vault has an older version.
+    pub changed: i64,
+    /// Bytes of the new and the changed ones.
+    pub open_bytes: i64,
+    /// The vault's version is the newer one.
+    pub older: i64,
+    /// Approved: under way, or waiting for a drive.
+    pub going: i64,
+    /// Not backed up because the owner said so.
+    pub here: i64,
+    /// Missing since the last scan, with no other copy on record.
+    pub gone: i64,
+    /// A vault's copy no longer matches its checksum.
+    pub damaged: i64,
+    /// Of the new and changed ones, those "Back up" can start.
+    pub ready: i64,
+    /// This very folder was set to stay where it is.
+    pub kept_here: bool,
+    pub holders: Vec<Holder>,
+    /// Where the new and changed ones go.
+    pub goes_to: Vec<Holder>,
+    /// Drives to connect for them, and for those under way.
+    pub needs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FolderTree {
+    pub path: String,
+    pub sum: FolderRow,
+    pub rows: Vec<FolderRow>,
+    pub truncated: bool,
+}
+
+/// Files with a second copy that could go, by the folder of that copy.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TwiceRow {
+    pub folder: String,
+    /// "within" one vault | on two "vaults": where Clean up shows them.
+    pub scope: String,
+    pub files: i64,
+    pub bytes: i64,
+}
+
+/// What a scan found in one folder of one drive since last time.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct NewsRow {
+    pub location_id: String,
+    pub folder: String,
+    /// "new" | "changed" | "gone" | "moved"
+    pub what: String,
+    pub files: i64,
+    pub bytes: i64,
+    /// Gone: with no other copy on record. New and changed: on no vault yet.
+    pub open: i64,
+    /// New and changed: those "Back up" can start.
+    pub ready: i64,
+    /// Approved already: under way, or waiting for a drive.
+    pub going: i64,
+    /// Moved: the folder they were in, when it is one.
+    pub from: String,
+    /// Moved: files a vault still has in the old folder.
+    pub follow: i64,
+    /// Drives that have them, or that they go to.
+    pub places: Vec<String>,
+    pub names: Vec<String>,
+    /// The scan before the one that found it.
+    pub since: Option<String>,
+}
+
+/// A folder whose copies are there on purpose.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LeftFolder {
+    pub location_id: String,
+    pub name: String,
+    pub folder: String,
 }
 
 /// What a "keep on" choice did.
@@ -674,8 +777,12 @@ pub struct DupPair {
     /// Of those, erases already waiting or approved in Pending.
     pub proposed: i64,
     pub proposed_bytes: i64,
+    /// Of those, the ones approved: under way, or waiting for a drive.
+    pub approved: i64,
     /// Copies the owner refused to erase earlier (left alone).
     pub rejected: i64,
+    /// Stands for exactly these files.
+    pub stamp: String,
     pub sample: Vec<DupSample>,
 }
 
@@ -1724,4 +1831,78 @@ pub struct RoutineTemplate {
     pub name: String,
     pub why: String,
     pub input: RoutineInput,
+}
+
+// ------------------------------------------------------------ this computer
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct FileSum {
+    pub files: i64,
+    pub bytes: i64,
+}
+
+/// Files by where they stand (see `computer::Stand`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ComputerSums {
+    pub all: FileSum,
+    pub new: FileSum,
+    pub maybe: FileSum,
+    pub planned: FileSum,
+    pub left: FileSum,
+    pub vault: FileSum,
+    /// Only in the cloud, whatever they are besides.
+    pub cloud: FileSum,
+    /// On a vault and taking room here.
+    pub can_free: FileSum,
+}
+
+/// A folder of this computer that is looked at.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ComputerFolder {
+    pub location_id: String,
+    pub rel: String,
+    pub name: String,
+    pub path: String,
+    pub missing: bool,
+    /// Claude may see it.
+    pub claude: bool,
+    pub left: bool,
+    /// The other chosen folder it is in.
+    pub inside: Option<String>,
+    /// The standard folder its files usually belong in.
+    pub goes_to: String,
+    pub sums: ComputerSums,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ComputerView {
+    pub folders: Vec<ComputerFolder>,
+    pub location_ids: Vec<String>,
+    /// Every file once, however many of the folders it is in.
+    pub sums: ComputerSums,
+    pub looked_at: Option<String>,
+    /// Some of it was never looked at.
+    pub never: bool,
+    pub trouble: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ComputerRow {
+    pub rel: String,
+    pub name: String,
+    pub is_dir: bool,
+    pub mtime: i64,
+    /// Of a file: "new" | "maybe" | "planned" | "left" | "vault".
+    pub stand: String,
+    /// Where the copies are, or what may be one.
+    pub on: Vec<String>,
+    /// Said to stay here, itself or with a folder above it.
+    pub left: bool,
+    pub sums: ComputerSums,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ComputerPick {
+    pub location_id: String,
+    pub rel: String,
 }

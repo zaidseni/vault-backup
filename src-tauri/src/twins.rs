@@ -335,7 +335,7 @@ mod tests {
         let c = b.db.conn().unwrap();
         let id = db::insert_change(&c, None, "v", "replace", A, "p", A, 5, "", Some("stamp"), None).unwrap();
         let mut ch = db::get_change(&c, id).unwrap().unwrap();
-        assert!(crate::undo::undo_one(&c, b.loc("v"), &mut ch, "undo").is_err());
+        assert!(crate::undo::undo_one(&c, std::slice::from_ref(b.loc("v")), &mut ch, "undo").is_err());
         b.twins_whole("v");
         assert_eq!(fs::read(b.at("v", &old)).unwrap(), b"before");
     }

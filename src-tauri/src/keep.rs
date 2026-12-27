@@ -100,6 +100,12 @@ pub struct Keep {
     counts: HashMap<Spot, i64>,
     /// See `room_score`.
     room: HashMap<String, i64>,
+    /// Two folders the owner keeps both of, either way round.
+    both: HashSet<Pair>,
+    /// The same for two files.
+    both_files: HashSet<(Spot, Spot)>,
+    /// Folders whose copies are there on purpose, with all that is in them.
+    left: Vec<Spot>,
 }
 
 /// The fullest vault that still has its headroom comes first, then those
@@ -137,6 +143,12 @@ impl Keep {
             .prepare("SELECT other_location_id, other_rel, keep_location_id FROM keep_files WHERE fetch = 1")?
             .query_map([], |r| Ok(((r.get::<_, String>(0)?, r.get::<_, String>(1)?.to_lowercase()), r.get::<_, String>(2)?)))?
             .collect::<rusqlite::Result<_>>()?;
+        let (left, both): (Vec<Pair>, Vec<Pair>) = c
+            .prepare("SELECT a_location_id, a_folder, b_location_id, b_folder FROM keep_both")?
+            .query_map([], |r| Ok(pair((&r.get::<_, String>(0)?, &r.get::<_, String>(1)?), (&r.get::<_, String>(2)?, &r.get::<_, String>(3)?))))?
+            .collect::<rusqlite::Result<Vec<Pair>>>()?
+            .into_iter()
+            .partition(|p| p.2.is_empty());
         Ok(Keep {
             assigned: db::folder_vaults(c)?,
             order: settings.get(ORDER).and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default(),
@@ -147,6 +159,9 @@ impl Keep {
             held,
             counts,
             room,
+            both: both.into_iter().flat_map(|(a, x, b, y)| [(b.clone(), y.clone(), a.clone(), x.clone()), (a, x, b, y)]).collect(),
+            both_files: spots(c, "SELECT keep_location_id, keep_rel, other_location_id, other_rel FROM keep_files WHERE fetch = 2")?.into_iter().flat_map(|(a, b)| [(b.clone(), a.clone()), (a, b)]).collect(),
+            left: left.into_iter().map(|p| (p.0, p.1)).collect(),
         })
     }
 
@@ -173,6 +188,38 @@ impl Keep {
         if self.held.is_empty() { None } else { self.held.get(&spot(c)).map(String::as_str) }
     }
 
+    /// The owner keeps the copies in both folders, or these two.
+    pub fn both(&self, a: &Copy, b: &Copy) -> bool {
+        self.both_files(a, b) || self.both_folders(a, b)
+    }
+
+    pub fn both_files(&self, a: &Copy, b: &Copy) -> bool {
+        !self.both_files.is_empty() && self.both_files.contains(&(spot(a), spot(b)))
+    }
+
+    pub fn both_folders(&self, a: &Copy, b: &Copy) -> bool {
+        !self.both.is_empty() && self.both.contains(&pair((&a.location_id, parent(&a.rel)), (&b.location_id, parent(&b.rel))))
+    }
+
+    /// Is this one of two that both stay? Then it does not go for a third,
+    /// unless the owner chose just that.
+    pub fn stays_beside(&self, c: &Copy, keep: &Copy, copies: &[Copy]) -> bool {
+        !self.chosen(keep, c) && copies.iter().any(|o| spot(o) != spot(c) && self.both(o, c))
+    }
+
+    /// Is it kept beside another copy, by name or with its folder? (A routine
+    /// asks this of one file, without looking for the other.)
+    pub fn has_partner(&self, c: &Copy) -> bool {
+        let folder = (c.location_id.clone(), parent(&c.rel).to_lowercase());
+        self.both.iter().any(|p| p.0 == folder.0 && p.1 == folder.1) || self.both_files.iter().any(|p| p.0 == spot(c))
+    }
+
+    /// In a folder of copies made on purpose: neither goes, nor lets another
+    /// copy go for its sake.
+    pub fn left(&self, c: &Copy) -> bool {
+        !self.left.is_empty() && self.left.iter().any(|(id, folder)| *id == c.location_id && under(&c.rel.to_lowercase(), folder))
+    }
+
     #[allow(clippy::type_complexity)]
     fn rank<'a>(&self, c: &'a Copy) -> (bool, Reverse<usize>, bool, i64, i64, Reverse<usize>, i64, Reverse<(&'a str, &'a str)>) {
         let assigned = self.assigned.get(&top_folder(&c.rel)).is_some_and(|id| *id == c.location_id);
@@ -191,6 +238,11 @@ impl Keep {
     /// The copy that stays, by its place in `copies`.
     pub fn choose(&self, copies: &[Copy]) -> Option<usize> {
         let mut best = self.recommend(copies)?;
+        // Of two that both stay, one is what a third copy is a copy of.
+        let pair: Vec<usize> = (0..copies.len()).filter(|i| (0..copies.len()).any(|j| i != &j && self.both(&copies[*i], &copies[j]))).collect();
+        if !pair.is_empty() && !pair.contains(&best) {
+            best = pair.into_iter().max_by(|a, b| self.rank(&copies[*a]).cmp(&self.rank(&copies[*b])))?;
+        }
         // A choice beats the rest; following choices from copy to copy ends
         // at the latest after one round.
         for _ in 0..copies.len() {
@@ -201,6 +253,56 @@ impl Keep {
         }
         Some(best)
     }
+}
+
+/// Is this path in the folder? Both in the same case.
+fn under(rel: &str, folder: &str) -> bool {
+    rel.strip_prefix(folder).is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Keep the copies in both folders from now on, or ask about them again.
+pub fn set_both(c: &Connection, a: (&str, &str), b: (&str, &str), on: bool) -> Result<()> {
+    for (x, y) in [(a, b), (b, a)] {
+        c.execute("DELETE FROM keep_both WHERE a_location_id = ?1 AND a_folder = ?2 AND b_location_id = ?3 AND b_folder = ?4", params![x.0, x.1, y.0, y.1])?;
+    }
+    if on {
+        c.execute("INSERT INTO keep_both(a_location_id, a_folder, b_location_id, b_folder) VALUES(?1, ?2, ?3, ?4)", params![a.0, a.1, b.0, b.1])?;
+    }
+    Ok(())
+}
+
+/// Leave a folder's copies alone, or ask about them again. Erases that were
+/// asked for or proposed there, or for the sake of a copy there, are withdrawn.
+pub fn leave_folder(c: &Connection, location_id: &str, folder: &str, on: bool) -> Result<()> {
+    let folder = folder.replace('\\', "/");
+    let folder = folder.trim_matches('/');
+    anyhow::ensure!(!folder.is_empty(), "Choose a folder, not the whole drive.");
+    let tx = c.unchecked_transaction()?;
+    tx.execute("DELETE FROM keep_both WHERE a_location_id = ?1 AND a_folder = ?2 AND b_location_id = ''", params![location_id, folder])?;
+    if on {
+        tx.execute("INSERT INTO keep_both(a_location_id, a_folder) VALUES(?1, ?2)", params![location_id, folder])?;
+        let low = folder.to_lowercase();
+        let rows: Vec<(i64, String, String, String, String)> = tx
+            .prepare("SELECT id, target_location_id, target_rel, source_location_id, source_rel FROM actions WHERE kind = 'delete' AND routine_id IS NULL AND proof <> 'different' AND status IN ('pending', 'scheduled', 'approved', 'failed') AND (target_location_id = ?1 OR source_location_id = ?1)")?
+            .query_map(params![location_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (id, target, target_rel, source, source_rel) in rows {
+            let there = |at: &str, rel: &str| at == location_id && under(&rel.replace('\\', "/").to_lowercase(), &low);
+            if there(&target, &target_rel) || there(&source, &source_rel) {
+                tx.execute("DELETE FROM actions WHERE id = ?1", params![id])?;
+            }
+        }
+        crate::keep_on::forget_fetches(&tx, |at, rel| at == location_id && under(&rel.replace('\\', "/").to_lowercase(), &low))?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// The folders that are left alone: drive and path.
+pub fn left_folders(c: &Connection) -> Result<Vec<(String, String)>> {
+    let mut st = c.prepare("SELECT a_location_id, a_folder FROM keep_both WHERE b_location_id = '' ORDER BY a_folder")?;
+    let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 /// The drives in the order they are kept, and which copy wins a tie.

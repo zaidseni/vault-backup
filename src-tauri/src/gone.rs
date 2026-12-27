@@ -44,7 +44,7 @@ pub fn look(c: &Connection, loc: &Location, ex: &Excluder, index: &HashMap<Strin
     let here: HashSet<(String, i64, i64)> = seen.values().map(|t| (name(&t.rel_path), t.size, t.mtime)).collect();
     let mut hashes: HashSet<String> = HashSet::new();
     let mut names: HashSet<(String, i64)> = HashSet::new();
-    let mut st = c.prepare("SELECT rel_path, size, hash FROM files WHERE location_id<>?1")?;
+    let mut st = c.prepare("SELECT rel_path, size, hash FROM files WHERE location_id<>?1 AND location_id NOT IN (SELECT id FROM locations WHERE kind = 'computer')")?;
     let rows = st.query_map(params![loc.id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<String>>(2)?)))?;
     for row in rows {
         let (rel, size, hash) = row?;

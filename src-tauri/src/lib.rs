@@ -3,12 +3,24 @@ mod approvals;
 mod claude;
 mod commands;
 mod compare;
+mod computer;
+#[cfg(test)]
+mod computer_tests;
+#[cfg(test)]
+mod dups_tests;
 mod db;
 mod drives;
 mod eject;
 mod engine;
 mod files;
 mod finish;
+mod folders;
+#[cfg(test)]
+mod folders_tests;
+#[cfg(test)]
+mod review_tests;
+#[cfg(test)]
+mod speed_tests;
 mod fresh;
 mod gone;
 mod health;
@@ -20,6 +32,7 @@ mod library;
 mod locations;
 mod meter;
 mod models;
+mod news;
 #[cfg(test)]
 mod offline_tests;
 mod ops;
@@ -141,6 +154,16 @@ pub fn run() {
             commands::suggested_files,
             commands::answer_suggestion,
             commands::claude_state,
+            commands::computer_view,
+            commands::computer_list,
+            commands::computer_look,
+            commands::computer_add_folder,
+            commands::computer_remove_folder,
+            commands::computer_let_claude,
+            commands::computer_leave,
+            commands::computer_usual_vault,
+            commands::computer_back_up,
+            commands::computer_free,
             commands::cancel_op,
             commands::pause_op,
             commands::op_states,
@@ -177,6 +200,19 @@ pub fn run() {
             commands::keep_rule,
             commands::set_keep_rule,
             commands::dedup_keep,
+            commands::dedup_clean,
+            commands::dedup_both,
+            commands::folder_tree,
+            commands::folder_twice,
+            commands::folder_news,
+            commands::news_seen,
+            commands::folder_back_up,
+            commands::folder_follow,
+            commands::folder_put_back,
+            commands::folder_keep_here,
+            commands::dedup_again,
+            commands::left_folders,
+            commands::leave_folder,
             commands::drive_rooms,
             commands::clear_void,
             commands::list_routines,
@@ -189,7 +225,6 @@ pub fn run() {
             commands::routine_stats,
             commands::dismiss_suggestion,
             commands::run_routine,
-            commands::approve_device,
             commands::device_report,
             commands::drive_history,
             commands::start_hash_candidates,
@@ -215,6 +250,7 @@ pub fn run() {
             commands::undo_session_plan,
             commands::undo_session,
             commands::changes_in_trash,
+            commands::last_in_trash,
             commands::list_mismatches,
             commands::list_twins,
             commands::start_self_test,

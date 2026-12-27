@@ -8,7 +8,7 @@ use crate::approvals::Seen;
 use crate::db;
 use crate::keep::parent;
 use crate::models::*;
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, ensure, Result};
 use rusqlite::{params, Connection};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Component, Path};
@@ -139,13 +139,13 @@ pub fn plan(conn: &Connection, locs: &[Location], sources: &[String], dest: &str
     if to.kind == crate::roles::IGNORED {
         bail!("{} is set to be ignored; give it a role first.", to.name);
     }
-    let twins = db::twin_keys(conn)?;
-    let is_twin = |id: &str, rel: &str| twins.contains(&(id.to_string(), crate::twins::key(rel)));
+    ensure!(to.kind != crate::roles::COMPUTER, "A copy to this computer cannot wait for a drive; connect the drive and copy then.");
     let mut out = PlannedReport::default();
-    let mut taken: HashSet<String> = HashSet::new();
-    let mut plan: Vec<NewAction> = Vec::new();
+    let mut wanted: Vec<Wanted> = Vec::new();
     for s in sources {
         let (from, rel) = place(locs, s)?;
+        let computer = from.kind == crate::roles::COMPUTER;
+        ensure!(!(computer && is_move), "Plan a copy instead; once it is on the vault, free the space under This computer.");
         if rel.is_empty() {
             bail!("Open {} and choose what to {}, not the whole drive.", from.name, if is_move { "move" } else { "copy" });
         }
@@ -164,53 +164,73 @@ pub fn plan(conn: &Connection, locs: &[Location], sources: &[String], dest: &str
             }
         };
         if files.is_empty() {
-            out.skipped.push(format!("{name}: not in the catalog; scan {} first", from.name));
+            out.skipped.push(if computer { format!("{name}: not in a folder that is looked at under This computer") } else { format!("{name}: not in the catalog; scan {} first", from.name) });
         }
-        for (source_rel, seen, target_rel) in files {
-            if is_twin(&from.id, &source_rel) || is_twin(&to.id, &target_rel) {
-                out.skipped.push(format!("{source_rel}: another file has this name in other capitals; rename one first"));
-                continue;
-            }
-            if from.id == to.id && source_rel.to_lowercase() == target_rel.to_lowercase() {
-                out.already += 1;
-                continue;
-            }
-            if !taken.insert(target_rel.to_lowercase()) {
-                out.skipped.push(format!("{source_rel}: another file of the selection has the same name"));
-                continue;
-            }
-            let there = file(conn, &to.id, &target_rel)?.map(|(_, t)| t);
-            let same = there.as_ref().is_some_and(|t| t.same_as(&seen));
-            if same && !is_move {
-                out.already += 1;
-                continue;
-            }
-            let in_way = there.filter(|_| !same);
-            let what = if is_move { "move" } else { "copy" };
-            plan.push(NewAction {
-                kind: what.into(),
-                target_location_id: to.id.clone(),
-                target_rel,
-                source_location_id: from.id.clone(),
-                source_rel,
-                size: seen.size,
-                reason: match &in_way {
-                    Some(t) => format!("Another file is there ({}); it goes to the trash if you approve this {what}", crate::format_bytes(t.size.max(0) as u64)),
-                    None => format!("You planned this {what}"),
-                },
-                proof: if in_way.is_some() { "in_way".into() } else { String::new() },
-                ..Default::default()
-            });
-            if in_way.is_some() {
-                out.conflicts += 1;
-            } else {
-                out.planned += 1;
-            }
-            out.bytes += seen.size;
-            for l in [from, to] {
-                if !l.online && !out.needs.contains(&l.name) {
-                    out.needs.push(l.name.clone());
-                }
+        wanted.extend(files.into_iter().map(|(rel, seen, target_rel)| Wanted { from, rel, seen, target_rel }));
+    }
+    plan_files(conn, to, wanted, is_move, &mut out)?;
+    Ok(out)
+}
+
+/// One file and the place it is to go to.
+pub struct Wanted<'a> {
+    pub from: &'a Location,
+    pub rel: String,
+    pub seen: Seen,
+    pub target_rel: String,
+}
+
+/// Turn the files into changes: approved, but for those another file is in
+/// the way of. `out` gets the counts and what was left out.
+pub fn plan_files(conn: &Connection, to: &Location, wanted: Vec<Wanted>, is_move: bool, out: &mut PlannedReport) -> Result<()> {
+    let twins = db::twin_keys(conn)?;
+    let is_twin = |id: &str, rel: &str| twins.contains(&(id.to_string(), crate::twins::key(rel)));
+    let mut taken: HashSet<String> = HashSet::new();
+    let mut plan: Vec<NewAction> = Vec::new();
+    for Wanted { from, rel: source_rel, seen, target_rel } in wanted {
+        if is_twin(&from.id, &source_rel) || is_twin(&to.id, &target_rel) {
+            out.skipped.push(format!("{source_rel}: another file has this name in other capitals; rename one first"));
+            continue;
+        }
+        if from.id == to.id && source_rel.to_lowercase() == target_rel.to_lowercase() {
+            out.already += 1;
+            continue;
+        }
+        if !taken.insert(target_rel.to_lowercase()) {
+            out.skipped.push(format!("{source_rel}: another file of the selection has the same name"));
+            continue;
+        }
+        let there = file(conn, &to.id, &target_rel)?.map(|(_, t)| t);
+        let same = there.as_ref().is_some_and(|t| t.same_as(&seen));
+        if same && !is_move {
+            out.already += 1;
+            continue;
+        }
+        let in_way = there.filter(|_| !same);
+        let what = if is_move { "move" } else { "copy" };
+        plan.push(NewAction {
+            kind: what.into(),
+            target_location_id: to.id.clone(),
+            target_rel,
+            source_location_id: from.id.clone(),
+            source_rel,
+            size: seen.size,
+            reason: match &in_way {
+                Some(t) => format!("Another file is there ({}); it goes to the trash if you approve this {what}", crate::format_bytes(t.size.max(0) as u64)),
+                None => format!("You planned this {what}"),
+            },
+            proof: if in_way.is_some() { "in_way".into() } else { String::new() },
+            ..Default::default()
+        });
+        if in_way.is_some() {
+            out.conflicts += 1;
+        } else {
+            out.planned += 1;
+        }
+        out.bytes += seen.size;
+        for l in [from, to] {
+            if !l.online && !out.needs.contains(&l.name) {
+                out.needs.push(l.name.clone());
             }
         }
     }
@@ -235,7 +255,7 @@ pub fn plan(conn: &Connection, locs: &[Location], sources: &[String], dest: &str
         }
     }
     tx.commit()?;
-    Ok(out)
+    Ok(())
 }
 
 fn from_other_drive(plan: &[NewAction]) -> bool {

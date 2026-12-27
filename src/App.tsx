@@ -9,6 +9,7 @@ import Locations from "./pages/Locations";
 import Pending from "./pages/Pending";
 import Routines from "./pages/Routines";
 import Library from "./pages/Library";
+import Computer from "./pages/Computer";
 import Settings from "./pages/Settings";
 import History from "./pages/History";
 import { Safe } from "./components/ui";
@@ -29,6 +30,7 @@ const SECTIONS: Section[] = [
   { id: "backup", label: "Back up", icon: "⇄", pages: ["pending", "routines"], tabs: [{ page: "pending", label: "Changes" }, { page: "routines", label: "Routines" }] },
   { id: "find", label: "Find", icon: "⌕", pages: ["library"] },
   { id: "drives", label: "Drives", icon: "⛁", pages: ["locations"] },
+  { id: "computer", label: "This computer", icon: "▭", pages: ["computer"] },
   { id: "history", label: "History", icon: "◔", pages: ["activity", "sessions", "changes"], tabs: [{ page: "activity", label: "Running now" }, { page: "sessions", label: "Sessions" }, { page: "changes", label: "Change log" }] },
   { id: "settings", label: "Settings", icon: "⚙", pages: ["settings"] },
 ];
@@ -38,6 +40,7 @@ const sectionOf = (page: Page): Section => SECTIONS.find((s) => s.pages.includes
 export default function App() {
   const [page, setPage] = useState<Page>("dashboard");
   const [locations, setLocations] = useState<Location[]>([]);
+  const [computers, setComputers] = useState<Location[]>([]);
   const [jobs, setJobs] = useState<Job[]>([]);
   const [scans, setScans] = useState<Record<string, ScanProgress>>({});
   const [runs, setRuns] = useState<Record<string, JobProgress>>({});
@@ -161,7 +164,6 @@ export default function App() {
     setPrompts((q) => {
       const dupe = q.some((x) =>
         (x.kind === "unknown-drive" && p.kind === "unknown-drive" && x.mount === p.mount) ||
-        (x.kind === "scan-device" && p.kind === "scan-device" && x.location.id === p.location.id) ||
         (x.kind === "backup-day" && p.kind === "backup-day") ||
         (x.kind === "conflict" && p.kind === "conflict" && x.q.id === p.q.id) ||
         (x.kind === "denied" && p.kind === "denied" && x.d.op_id === p.d.op_id) ||
@@ -170,8 +172,7 @@ export default function App() {
       if (dupe) return q;
       // The notice after a scan is the only word about those drives.
       const rest = p.kind !== "work-ready" ? q : q.filter((x) => !(
-        (x.kind === "work-ready" && x.report.drives.some((d) => p.report.drives.some((n) => n.location_id === d.location_id))) ||
-        (x.kind === "scan-device" && p.report.drives.some((d) => d.location_id === x.location.id))
+        (x.kind === "work-ready" && x.report.drives.some((d) => p.report.drives.some((n) => n.location_id === d.location_id)))
       ));
       return [...rest, { ...p, id: ++nextId.current } as Prompt];
     });
@@ -214,7 +215,8 @@ export default function App() {
     asking.current.all++;
     try {
       const [locs, jbs, pl] = await Promise.all([api.listLocations(), api.listJobs(), api.planSummary()]);
-      setLocations(locs);
+      setLocations(locs.filter((l) => l.kind !== "computer"));
+      setComputers(locs.filter((l) => l.kind === "computer"));
       setJobs(jbs);
       setPlan(pl);
       void refreshReformats();
@@ -315,7 +317,9 @@ export default function App() {
           if (e.location) {
             clearEject(e.location.id);
             const back = e.location.id;
-            setPrompts((q) => q.filter((p) => !(p.kind === "disconnect" && p.locationId === back)));
+            const at = e.location.root_path.toLowerCase();
+            // Known after all: the question what it is goes away too.
+            setPrompts((q) => q.filter((p) => !(p.kind === "disconnect" && p.locationId === back) && !((p.kind === "unknown-drive" || p.kind === "formatted-drive") && at.startsWith(p.mount.toLowerCase()))));
             const extra = e.message ? ` (${e.message})` : "";
             switch (e.location.kind) {
               case "vault":
@@ -327,16 +331,10 @@ export default function App() {
               case "cloud":
                 toast(`Cloud folder ${e.location.name} is reachable. Scanning it.${extra}`);
                 break;
-              case "device": {
-                // One with approved work is being scanned already.
-                const l = e.location;
-                const ask = () => pushPrompt({ kind: "scan-device", location: l, message: e.message });
-                void Promise.all([api.opStates(), api.listLocations()]).then(([ops, locs]) => {
-                  if (ops.some((o) => o.key === `scan:${l.id}`)) toast(`${l.name} connected. Scanning it.${extra}`, "success");
-                  else if (locs.some((x) => x.id === l.id && x.online && !x.checked)) ask();
-                }).catch(ask);
+              case "device":
+                // What changed on it since last time is on Home when it is read.
+                toast(`${e.location.name} connected.${extra}`, "success");
                 break;
-              }
               default:
                 break; // ignored drives: nothing to say
             }
@@ -347,8 +345,8 @@ export default function App() {
           if (e.location) {
             // Questions about a drive that is gone go with it.
             const gone = e.location.id;
-            setPrompts((q) => q.filter((p) => !(p.kind === "scan-device" && p.location.id === gone) && !(p.kind === "work-ready" && (p.report.drives.some((d) => d.location_id === gone) || p.report.targets.includes(gone)))));
-            if (e.location.kind !== "ignored" && ejectsRef.current[e.location.id]?.phase !== "ejected") toast(`${e.location.name} disconnected`);
+            setPrompts((q) => q.filter((p) => !(p.kind === "work-ready" && (p.report.drives.some((d) => d.location_id === gone) || p.report.targets.includes(gone)))));
+            if (e.location.kind !== "ignored" && e.location.kind !== "computer" && ejectsRef.current[e.location.id]?.phase !== "ejected") toast(`${e.location.name} disconnected`);
           }
           void refresh();
           break;
@@ -386,7 +384,11 @@ export default function App() {
       pushPrompt({ kind: "backup-day", rec: r });
     }).then(keep);
     void api.onDeviceReport((report) => {
-      pushPrompt({ kind: "device-report", report });
+      const id = report.location.id;
+      void api.folderNews().then((rows) => {
+        const n = rows.filter((r) => r.location_id === id && r.what !== "moved").reduce((sum, r) => sum + r.open, 0);
+        toast(`${report.location.name}: ${n > 0 ? `${n.toLocaleString()} file${n === 1 ? "" : "s"} changed since last time. See Home.` : "read, nothing new that needs you."}`);
+      }).catch(() => {});
     }).then(keep);
     void api.onRuleRun((message) => {
       toast(message, "success");
@@ -433,7 +435,7 @@ export default function App() {
     return () => { disposed = true; unlisteners.forEach((u) => u()); };
   }, [refresh, refreshReformats, refreshSuggestions, toast, pushPrompt, clearEject, showFinishReport, dismissFileOp]);
 
-  const store: Store = { locations, ejects, clearEject, jobs, scans, runs, applies, fileOps, fileErrors, dismissFileOp, reformats, refreshReformats, suggestions, refreshSuggestions, opStates, setPaused, finish, setFinish, finishNow, plan, focusVault, setFocusVault, focusDrive, setFocusDrive, focusPath, setFocusPath, focusRoutine, setFocusRoutine, health, checkHealth, loading, refresh, refreshPlan, toast, prompt: pushPrompt, go: setPage };
+  const store: Store = { locations, computers, ejects, clearEject, jobs, scans, runs, applies, fileOps, fileErrors, dismissFileOp, reformats, refreshReformats, suggestions, refreshSuggestions, opStates, setPaused, finish, setFinish, finishNow, plan, focusVault, setFocusVault, focusDrive, setFocusDrive, focusPath, setFocusPath, focusRoutine, setFocusRoutine, health, checkHealth, loading, refresh, refreshPlan, toast, prompt: pushPrompt, go: setPage };
   const busy =
     Object.values(scans).filter((s) => !s.done).length +
     Object.values(runs).filter((r) => !r.done).length +
@@ -482,6 +484,7 @@ export default function App() {
         {page === "pending" && <Pending store={store} />}
         {page === "routines" && <Routines store={store} />}
         {page === "library" && <Library store={store} />}
+        {page === "computer" && <Computer store={store} />}
         {(page === "activity" || page === "sessions" || page === "changes") && <History store={store} page={page} />}
         {page === "settings" && <Settings store={store} />}
         </Safe>

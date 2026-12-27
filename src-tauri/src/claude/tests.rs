@@ -702,3 +702,51 @@ fn a_large_catalog_answers_in_time() {
     let id = suggest::list(&b.c(), &b.locs(), 0).unwrap()[0].id;
     eprintln!("agree: {:?} {:?}", suggest::agree(&b.c(), &b.locs(), id).map(|t| t.files), t.elapsed());
 }
+
+#[test]
+fn this_computer_is_hidden_until_a_folder_is_allowed() {
+    use crate::computer;
+    let b = Bench::new("claude-pc", &[("pc", "computer"), ("v", "vault")]);
+    on(&b);
+    b.put("pc", "Downloads/film.mkv", b"film", T);
+    b.put("pc", "Pictures/private.jpg", b"private", T);
+    b.put("v", "Movies/other.mkv", b"other", T);
+    for f in ["Downloads", "Pictures"] {
+        computer::add_folder(&b.c(), &b.locs(), &b.at("pc", f).to_string_lossy()).unwrap();
+    }
+    b.scan_all(ScanMode::Quick);
+    let find = |w: &str| call(&b, "find", json!({ "words": w })).unwrap()["all"]["files"].as_i64().unwrap();
+    let copy = |rel: &str| call(&b, "suggest", json!({ "kind": "copy", "title": "t", "why": "w", "files": [{ "drive": "PC", "path": rel }], "to_drive": "V", "to_folder": "Movies" }));
+    assert_eq!((find("film"), find("private"), find("other")), (0, 0, 1));
+    assert!(call(&b, "folder", json!({ "drive": "PC", "folder": "Downloads" })).is_err() && copy("Downloads/film.mkv").is_err());
+    assert!(!call(&b, "drives", json!({})).unwrap().to_string().contains("\"PC\""));
+    computer::let_claude(&b.c(), "pc", "Downloads", true).unwrap();
+    assert_eq!((find("film"), find("private")), (1, 0));
+    assert!(!call(&b, "folder", json!({ "drive": "PC", "folder": "" })).unwrap().to_string().contains("Pictures"));
+    copy("Downloads/film.mkv").unwrap();
+    assert!(copy("Pictures/private.jpg").is_err());
+    computer::let_claude(&b.c(), "pc", "Downloads", false).unwrap();
+    assert_eq!(find("film"), 0);
+    assert_eq!(call(&b, "suggestions", json!({})).unwrap().as_array().unwrap().len(), 0, "nor what was suggested from it");
+}
+
+/// OneDrive and the Documents in it are two rows on the page.
+#[test]
+fn a_folder_inside_an_allowed_one_has_its_own_say() {
+    use crate::computer;
+    let b = Bench::new("claude-nest", &[("pc", "computer"), ("v", "vault")]);
+    on(&b);
+    b.put("pc", "OneDrive/Documents/private.txt", b"private", T);
+    b.put("pc", "OneDrive/private too.txt", b"private too", T);
+    for f in ["OneDrive/Documents", "OneDrive"] {
+        computer::add_folder(&b.c(), &b.locs(), &b.at("pc", f).to_string_lossy()).unwrap();
+    }
+    b.scan_all(ScanMode::Quick);
+    let find = || call(&b, "find", json!({ "words": "private" })).map(|v| v["all"]["files"].as_i64().unwrap()).unwrap_or(0);
+    computer::let_claude(&b.c(), "pc", "OneDrive", true).unwrap();
+    assert_eq!(find(), 1, "Documents was not allowed");
+    computer::let_claude(&b.c(), "pc", "OneDrive/Documents", true).unwrap();
+    assert_eq!(find(), 2);
+    computer::let_claude(&b.c(), "pc", "OneDrive/Documents", false).unwrap();
+    assert_eq!(find(), 1, "hidden again");
+}

@@ -33,7 +33,7 @@ fn menu(app: &AppHandle, drives: &[(String, String)]) -> tauri::Result<Menu<taur
 
 /// Drives came or went: bring the Eject lines up to date.
 pub fn sync_drives(app: &AppHandle, locs: &[crate::models::Location]) {
-    let drives: Vec<(String, String)> = locs.iter().filter(|l| l.online && !matches!(l.kind.as_str(), "cloud" | "ignored") && !crate::watch::is_system_drive(&l.root_path.chars().take(2).collect::<String>())).map(|l| (l.id.clone(), l.name.clone())).collect();
+    let drives: Vec<(String, String)> = locs.iter().filter(|l| l.online && !matches!(l.kind.as_str(), "cloud" | "ignored" | "computer") && !crate::watch::is_system_drive(&l.root_path.chars().take(2).collect::<String>())).map(|l| (l.id.clone(), l.name.clone())).collect();
     let done = menu(app, &drives).and_then(|m| app.tray_by_id("main").map_or(Ok(()), |t| t.set_menu(Some(m))));
     if let Err(e) = done {
         eprintln!("tray menu: {e}");

@@ -115,6 +115,7 @@ pub fn list_dir(conn: &rusqlite::Connection, path: &str) -> Result<DirListing> {
                 "staging" => "staging drive",
                 "cloud" => "cloud folder",
                 "device" => "device",
+                "computer" => "this computer",
                 _ => "ignored",
             };
             entries.push(DirEntry { name: format!("{} · {role}", l.name), path: if l.online { l.root_path.clone() } else { crate::planned::virtual_path(&l.id, "") }, is_dir: true, size: disks.iter().find(|d| d.mount_point.eq_ignore_ascii_case(&l.root_path)).map_or(0, |d| d.total_bytes as i64 - d.free_bytes as i64), mtime: 0, hidden: false, location_id: Some(l.id.clone()), away: !l.online, files: None });

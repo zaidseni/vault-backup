@@ -1,44 +1,19 @@
 import { useEffect, useState } from "react";
-import { api, errorText, type ActionStatus, type FolderVault, type Recommendation, type Routine, type Settings as SettingsData, type TargetPlan } from "../api";
-import { dayLabel, formatBytes, formatCount, timeAgo } from "../format";
-import { askDisconnect, locationById, type Store } from "../store";
+import { api, errorText, type ActionStatus, type FolderRow, type FolderVault, type Recommendation, type Routine, type Settings as SettingsData, type TargetPlan } from "../api";
+import { dayLabel, formatBytes, formatCount } from "../format";
+import { everyChange, type Store } from "../store";
+import { FolderTable, KeptOn, nFiles, told, useFolders, useFolderSteps, type Twice } from "../components/folders";
 import Review from "../components/Review";
 import Suggestions from "../components/Suggestions";
-import { Empty, Help, KindBadge, OnlineDot, PageHead } from "../components/ui";
-import { allWork, scanWork, WorkBar } from "../components/Work";
+import { Empty, Help, OnlineDot, PageHead } from "../components/ui";
+import { allWork, WorkBar } from "../components/Work";
 
-/// The Back up page is the loop as a sequence: Connect → Scan → Decide →
-/// Copy → Eject. The app lights the step from its own state (design v5 §5);
-/// the user never picks it. Every step is a section below the rail, the
-/// current one open, the others folded to one line and openable.
-
-type StepId = "connect" | "scan" | "decide" | "copy" | "eject";
-const STEPS: { id: StepId; label: string }[] = [
-  { id: "connect", label: "Connect" },
-  { id: "scan", label: "Scan" },
-  { id: "decide", label: "Decide" },
-  { id: "copy", label: "Copy" },
-  { id: "eject", label: "Eject" },
-];
-
-function list(names: string[]): string {
-  if (names.length <= 1) return names.join("");
-  return `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
-}
+/// The Back up page: what is under way, then the folders that have something
+/// to copy, then every single change for who wants to see it. The app works
+/// out the drives; one is named only when it has to be connected.
 
 function plural(n: number, one: string, many = `${one}s`): string {
   return `${formatCount(n)} ${n === 1 ? one : many}`;
-}
-
-/** "312 files to copy (4.1 GB), 2 to update, 7 to erase": what waits on one drive. */
-export function changesSentence(t: TargetPlan): string {
-  const parts: string[] = [];
-  if (t.copies) parts.push(`${plural(t.copies, "file")} to copy (${formatBytes(t.copy_bytes)})`);
-  if (t.replaces) parts.push(`${formatCount(t.replaces)} to replace`);
-  if (t.erases) parts.push(`${formatCount(t.erases)} to erase (to the trash)`);
-  if (t.releases) parts.push(`${formatCount(t.releases)} staged ${t.releases === 1 ? "copy" : "copies"} to release`);
-  if (t.conflicts) parts.push(`${formatCount(t.conflicts)} where the vault's copy is newer`);
-  return parts.length ? parts.join(", ") : `${plural(t.pending + t.approved, "change")}`;
 }
 
 /** "3 wait for Alpha, 2 for a scan of Beta". */
@@ -49,10 +24,14 @@ function waitsText(t: TargetPlan): string {
 /** Something can start: ready, or only a scan away (which "Do it now" starts). */
 const startable = (t: TargetPlan) => t.online && (t.ready > 0 || t.waiting_for.some((w) => w.what.split(" and ").every((x) => x.startsWith("a scan of "))));
 
+const toCopy = (r: FolderRow) => r.new + r.changed + r.older + r.going > 0;
+const noTwice = (): Twice => ({ files: 0, bytes: 0, scope: "within" });
+
 export default function Pending({ store }: { store: Store }) {
-  const plan = store.plan;
-  const targets = plan?.targets ?? [];
-  const online = targets.filter((t) => t.online);
+  const targets = store.plan?.targets ?? [];
+  const [again, setAgain] = useState(0);
+  const { tree, failed, key } = useFolders(store, again);
+  const steps = useFolderSteps(store, () => setAgain((n) => n + 1));
   const [rec, setRec] = useState<Recommendation | null>(null);
   const [settings, setSettings] = useState<SettingsData | null>(null);
   const [assignments, setAssignments] = useState<FolderVault[]>([]);
@@ -60,61 +39,34 @@ export default function Pending({ store }: { store: Store }) {
   const suggested = routines.filter((r) => r.status === "suggested").length;
   const [busy, setBusy] = useState(false);
   const realVaults = store.locations.filter((l) => l.kind === "vault");
+  const [filter, setFilter] = useState<ActionStatus | "">("pending");
+  /** Null: open when what waits can only be decided there. */
+  const [every, setEvery] = useState<boolean | null>(() => everyChange.take());
+  useEffect(() => {
+    const show = () => { if (everyChange.take()) { setEvery(true); document.getElementById("every")?.scrollIntoView({ behavior: "smooth" }); } };
+    window.addEventListener("vb:every", show);
+    return () => window.removeEventListener("vb:every", show);
+  }, []);
 
-  const key = `${plan?.pending ?? 0}/${plan?.approved ?? 0}/${plan?.done ?? 0}/${store.locations.map((l) => `${l.id}:${l.online ? 1 : 0}`).join(",")}`;
   useEffect(() => {
     api.recommendation().then(setRec).catch(() => setRec(null));
     api.folderVaults().then(setAssignments).catch(() => setAssignments([]));
     api.listRoutines().then(setRoutines).catch(() => setRoutines([]));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key]);
   useEffect(() => {
     api.getSettings().then(setSettings).catch(() => setSettings(null));
   }, []);
+  // Asked for from another page; the list narrows itself to the drive.
+  useEffect(() => {
+    if (store.focusVault) setEvery(true);
+  }, [store.focusVault]);
 
-  // --- what is true right now
-  const scanning = Object.entries(store.scans).filter(([, s]) => !s.done);
   const applying = targets.filter((t) => store.applies[t.location_id] && !store.applies[t.location_id].done);
-  const ruleRuns = Object.entries(store.runs).filter(([, r]) => !r.done);
-  const copying = applying.length + ruleRuns.length > 0;
   const copies = allWork(store).filter((w) => !w.done && /^(apply|job):/.test(w.key));
-  const decideTargets = online.filter((t) => t.pending > 0);
   const applyReady = targets.filter((t) => startable(t) && !applying.some((a) => a.location_id === t.location_id));
   // Approved, and nothing to do about it but connect a drive.
   const held = targets.filter((t) => t.approved > 0 && !startable(t) && !applying.some((a) => a.location_id === t.location_id));
-  const waitingOffline = targets.filter((t) => !t.online && t.pending + t.approved > 0);
-  const runningOn = (id: string) =>
-    (store.scans[id] && !store.scans[id].done) || (store.applies[id] && !store.applies[id].done) || store.opStates.some((s) => s.key === `disconnect:${id}`);
-  const writingTo = (id: string) => !!store.applies[id] && !store.applies[id].done;
-  const ejecting = (id: string) => store.opStates.some((s) => s.key === `disconnect:${id}`);
-
-  const fromClaude = store.suggestions.filter((s) => s.status === "open").length;
-  let step: StepId;
-  if (copying) step = "copy";
-  else if (scanning.length > 0) step = "scan";
-  else if (online.length === 0) step = "connect";
-  else if (decideTargets.length > 0 || fromClaude > 0) step = "decide";
-  else if (applyReady.length > 0) step = "copy";
-  else step = "eject";
-  const stepIndex = STEPS.findIndex((s) => s.id === step);
-
-  // No drive needed to decide: the plan is kept until they are here.
-  const planAhead = waitingOffline.some((t) => t.pending > 0);
-  // The current step's section is open; the user may open the others too.
-  const [open, setOpen] = useState<Record<StepId, boolean>>({ connect: false, scan: false, decide: false, copy: false, eject: false });
-  useEffect(() => {
-    setOpen((o) => ({ ...o, [step]: true, ...(step === "connect" && planAhead ? { decide: true } : {}) }));
-  }, [step, planAhead]);
-  useEffect(() => {
-    if (fromClaude > 0) setOpen((o) => ({ ...o, decide: true }));
-  }, [fromClaude]);
-  const toggle = (id: StepId) => setOpen((o) => ({ ...o, [id]: !o[id] }));
-
-  const [filter, setFilter] = useState<ActionStatus | "">("pending");
-  // Asked for from another page; the list below narrows itself to the drive.
-  useEffect(() => {
-    if (store.focusVault) setOpen((o) => ({ ...o, decide: true }));
-  }, [store.focusVault]);
+  const pending = targets.reduce((s, t) => s + t.pending, 0);
 
   const act = async (fn: () => Promise<unknown>, after?: string) => {
     setBusy(true);
@@ -128,182 +80,43 @@ export default function Pending({ store }: { store: Store }) {
       setBusy(false);
     }
   };
-  const assign = async (folder: string, locationId: string | null) => {
-    setBusy(true);
-    try {
+  const assign = (folder: string, locationId: string | null) =>
+    act(async () => {
       await api.setFolderVault(folder, locationId);
       setAssignments(await api.folderVaults());
-      await store.refreshPlan();
-    } catch (e) {
-      store.toast(errorText(e), "error");
-    } finally {
-      setBusy(false);
-    }
-  };
-  const scan = (id: string, deep: boolean) => api.startScan(id, deep).catch((e) => store.toast(errorText(e), "error"));
+    });
   const stop = (opId: string) => api.cancelOp(opId).catch((e) => store.toast(errorText(e), "error"));
-  const disconnect = (t: TargetPlan) => {
-    const l = locationById(store, t.location_id);
-    if (l) void askDisconnect(store, l);
-  };
 
-  const unassigned = assignments.filter((a) => !a.location_id);
-  const needAssign = unassigned.length > 0 && realVaults.length > 1;
-  const recTarget = (id: string) => rec?.targets.find((t) => t.location_id === id);
-  const nextToConnect = rec?.targets.filter((t) => !t.online) ?? [];
-  const dayLine = rec?.backup_day ? "Today is a backup day." : rec?.next_backup_day ? `Next backup day: ${dayLabel(rec.next_backup_day)}.` : "No backup day chosen (Routines tab).";
-
-  // --- one line per step, for the rail and the folded sections
-  const toDecide = targets.reduce((s, t) => s + t.pending, 0);
-  const summary: Record<StepId, string> = {
-    connect: targets.length === 0 ? "No vault registered yet" : online.length === 0 ? (nextToConnect.length ? `Connect ${list(nextToConnect.map((t) => t.name))}` : "No vault connected") : `${online.length} of ${targets.length} connected`,
-    scan: scanning.length > 0 ? `Scanning ${list(scanning.map(([id]) => (id === "candidates" ? "likely duplicates" : locationById(store, id)?.name ?? id)))}` : online.length === 0 ? "Waits for a drive" : "Nothing scanning",
-    decide: `${fromClaude > 0 ? `${plural(fromClaude, "suggestion")} from Claude${toDecide > 0 ? ", " : ""}` : ""}${toDecide > 0 ? `${plural(toDecide, "change")} ${decideTargets.length > 0 ? `${toDecide === 1 ? "waits" : "wait"} for you` : "to decide ahead"}` : fromClaude > 0 ? "" : "Nothing to decide"}`,
-    copy: applying.length > 0 ? `Applying on ${list(applying.map((t) => t.name))}` : ruleRuns.length > 0 ? `${plural(ruleRuns.length, "manual job")} copying` : applyReady.length > 0 ? `${plural(applyReady.reduce((s, t) => s + (t.ready || t.approved), 0), "approved change")} ready` : held.length > 0 ? `${plural(held.reduce((s, t) => s + t.approved, 0), "approved change")} waiting for a drive` : "Nothing to copy",
-    eject: online.filter((t) => t.kind !== "cloud").length > 0 ? `${plural(online.filter((t) => t.kind !== "cloud").length, "drive")} connected` : waitingOffline.length > 0 ? "Waits for the next drive" : "Done for today",
-  };
-
-  const section = (id: StepId, body: React.ReactNode) => {
-    const i = STEPS.findIndex((s) => s.id === id);
-    const state = i < stepIndex ? "done" : i === stepIndex ? "current" : "upcoming";
-    return (
-      <section className={`step-section ${state} ${open[id] ? "open" : ""}`} id={`step-${id}`}>
-        <button className="step-head" onClick={() => toggle(id)} aria-expanded={open[id]}>
-          <span className={`step-n ${state}`}>{state === "done" ? "✓" : i + 1}</span>
-          <b>{STEPS[i].label}</b>
-          <span className="muted small ellipsis">{summary[id]}</span>
-          <span className={`chev ${open[id] ? "open" : ""}`} style={{ marginLeft: "auto" }}>▶</span>
-        </button>
-        {open[id] && <div className="step-body">{body}</div>}
-      </section>
-    );
-  };
+  const sum = tree?.sum;
+  const showEvery = every ?? (pending > 0 && sum?.ready === 0);
+  const day = rec?.backup_day ? "Today is a backup day." : rec?.next_backup_day ? `Next backup day: ${dayLabel(rec.next_backup_day)}.` : undefined;
 
   return (
     <div className="page">
+      {steps.menu}
       <PageHead
         title="Back up"
         help={
           <>
-            <p>One backup is five steps, and the app lights the one you are at: <b>Connect</b> the vault of the day, let it <b>Scan</b>, <b>Decide</b> on the changes it proposes, let it <b>Copy</b>, then <b>Eject</b> safely. You can <b>Decide</b> while a drive is away: the plan is kept, and checked again file by file when its drives are here. Nothing is written to a drive until you approve it, and every replaced or erased file goes to the drive's trash first.</p>
-            <p>Each step is also a section below; the current one is open, the others fold to one line and open on click.</p>
+            <p>The folders with something new. The app knows which drives they go to; when one has to be connected it says so, and what you decided waits for it.</p>
+            <p>Nothing is copied, replaced or erased without your click.</p>
           </>
         }
-      />
-
-      <div className="step-rail" role="list">
-        {STEPS.map((s, i) => (
-          <button key={s.id} role="listitem" className={`step ${i < stepIndex ? "done" : i === stepIndex ? "current" : ""}`} onClick={() => { setOpen((o) => ({ ...o, [s.id]: true })); document.getElementById(`step-${s.id}`)?.scrollIntoView({ behavior: "smooth", block: "nearest" }); }}>
-            <span className="step-n">{i < stepIndex ? "✓" : i + 1}</span>
-            <span className="step-label">{s.label}</span>
-            <span className="step-sub ellipsis">{summary[s.id]}</span>
-          </button>
-        ))}
-      </div>
+      >
+        {day && <span className="small muted">{day}</span>}
+        {sum && sum.ready > 0 && (
+          <button className="btn btn-primary" disabled={steps.busy} title={`${nFiles(sum.ready)}, new and changed`} onClick={() => void steps.step(async () => told(await api.folderBackUp(""), "Backing up"))}>Back up everything ({formatCount(sum.ready)})</button>
+        )}
+      </PageHead>
 
       {targets.length === 0 ? (
-        <Empty title="No vault or staging drive yet">Register one under <b>Drives</b>.</Empty>
+        <Empty title="No vault yet">Register one under <b>Drives</b>.</Empty>
       ) : (
         <>
-          {section("connect", (
-            <>
-              <div className="small muted">{dayLine}</div>
-              <div className="target-list">
-                {targets.map((t) => {
-                  const r = recTarget(t.location_id);
-                  const loc = locationById(store, t.location_id);
-                  const waiting = t.pending + t.approved;
-                  return (
-                    <div key={t.location_id} className={`target-row ${t.online ? "" : "off"}`}>
-                      <OnlineDot online={t.online} />
-                      <b>{t.name}</b>
-                      <KindBadge kind={t.kind} />
-                      <span className="small muted ellipsis">
-                        {t.online
-                          ? "connected"
-                          : waiting > 0
-                            ? <>{plural(waiting, "change")} waiting{r && r.sources.length > 0 ? <> · with {list(r.sources.map((s) => s.name))}</> : null}</>
-                            : `nothing waiting · seen ${timeAgo(loc?.last_seen)}`}
-                      </span>
-                    </div>
-                  );
-                })}
-              </div>
-              
-            </>
-          ))}
+          <Suggestions store={store} />
 
-          {section("scan", (
-            <>
-              {scanning.map(([id, s]) => (
-                <div key={id} className="scan-row">
-                  <span className="row nowrap"><span className="name">{id === "candidates" ? "Likely duplicates" : locationById(store, id)?.name ?? id}</span></span>
-                  <WorkBar w={scanWork(store, id, s)} className="grow" />
-                  <span className="row-end"><button className="btn btn-sm btn-danger" onClick={() => stop(s.op_id)}>Stop</button></span>
-                </div>
-              ))}
-              {store.locations.filter((l) => l.online && l.kind !== "ignored" && !(store.scans[l.id] && !store.scans[l.id].done)).map((l) => (
-                <div key={l.id} className="scan-row">
-                  <span className="row nowrap"><OnlineDot online /> <span className="name" title={l.name}>{l.name}</span> <KindBadge kind={l.kind} /></span>
-                  <span className="small muted ellipsis">{l.last_scan ? `scanned ${timeAgo(l.last_scan)} · ${formatCount(l.file_count)} files` : "never scanned"}</span>
-                  <span className="row-end">
-                    <button className="btn btn-sm" disabled={!!runningOn(l.id)} title="Names, sizes and dates; changes only after the first time" onClick={() => scan(l.id, false)}>Scan now</button>
-                    <button className="btn btn-sm btn-ghost" disabled={!!runningOn(l.id)} title="Reads every file that has no checksum yet, so a later verify can tell if it went bad. Can take hours; stop and go on any time" onClick={() => scan(l.id, true)}>Deep scan</button>
-                  </span>
-                </div>
-              ))}
-              {scanning.length === 0 && !store.locations.some((l) => l.online && l.kind !== "ignored") && <div className="small muted">Connect a drive first.</div>}
-            </>
-          ))}
-
-          {section("decide", (
-            <>
-              <Suggestions store={store} />
-              {needAssign && (
-                <div className="card">
-                  <div className="card-head"><b>Which vault each folder lives on</b><Help>Files from a folder go to its assigned vault. Unassigned folders are suggested by free space, and every proposal still waits for your approval.</Help></div>
-                  <div className="assign-grid">
-                    {assignments.map((a) => (
-                      <label key={a.folder}>
-                        <span>{a.folder}</span>
-                        <select value={a.location_id ?? ""} disabled={busy} onChange={(e) => assign(a.folder, e.target.value || null)}>
-                          <option value="">Suggest automatically</option>
-                          {realVaults.map((v) => <option key={v.id} value={v.id}>{v.name}</option>)}
-                        </select>
-                      </label>
-                    ))}
-                  </div>
-                </div>
-              )}
-              {suggested > 0 && (
-                <div className="target-row">
-                  <span className="small">{plural(suggested, "folder")} on your devices {suggested === 1 ? "waits" : "wait"} for a routine.</span>
-                  <span className="grow" />
-                  <button className="btn btn-sm" onClick={() => store.go("routines")}>Routines</button>
-                </div>
-              )}
-              {targets.filter((t) => t.void > 0).map((t) => (
-                <div key={`v:${t.location_id}`} className="target-row">
-                  <OnlineDot online={t.online} />
-                  <span className="small muted" title="The file is gone, or is not the one you approved. Nothing was done with it">{plural(t.void, "approved change")} on <b>{t.name}</b> no longer {t.void === 1 ? "holds" : "hold"}.</span>
-                  <span className="grow" />
-                  <button className="btn btn-sm btn-ghost" onClick={() => { setFilter("void"); store.setFocusVault(t.location_id); }}>Look</button>
-                </div>
-              ))}
-              {targets.filter((t) => t.scheduled > 0).map((t) => (
-                <div key={`s:${t.location_id}`} className="card"><div className="card-head">
-                  <OnlineDot online={t.online} />
-                  <span className="small muted" title="From routines that act without asking; each waits for its moment and its drives">{plural(t.scheduled, "change")} on <b>{t.name}</b> {t.scheduled === 1 ? "runs" : "run"} by {t.scheduled === 1 ? "itself" : "themselves"} ({formatBytes(t.scheduled_bytes)}).</span>
-                  <span className="grow" />
-                  <button className="btn btn-sm btn-ghost" onClick={() => { setFilter("scheduled"); store.setFocusVault(t.location_id); }}>Look</button>
-                </div></div>
-              ))}
-              <Review store={store} status={filter} setStatus={setFilter} routines={routines} busy={busy} act={act} />
-            </>
-          ))}
-
-          {section("copy", (
-            <>
+          {(copies.length > 0 || applyReady.length > 0 || held.length > 0) && (
+            <section className="panel">
               {copies.map((w) => (
                 <div key={w.key} className="scan-row">
                   <span className="name ellipsis" title={w.title}>{w.title}</span>
@@ -328,37 +141,73 @@ export default function Pending({ store }: { store: Store }) {
                   <span className="small muted"><b>{t.name}</b>: {waitsText(t)}.</span>
                 </div>
               ))}
-              {!copying && applyReady.length === 0 && held.length === 0 && <div className="small muted">Nothing to copy.</div>}
-              {(copying || applyReady.length > 0) && settings && !settings.keep_awake && (
+              {(copies.length > 0 || applyReady.length > 0) && settings && !settings.keep_awake && (
                 <div className="small muted">The computer may sleep while copying (Settings → Keep awake).</div>
               )}
-            </>
-          ))}
+            </section>
+          )}
 
-          {section("eject", (
-            <>
-              {online.filter((t) => t.kind !== "cloud").map((t) => {
-                const leaving = ejecting(t.location_id);
-                const scanningIt = store.scans[t.location_id] && !store.scans[t.location_id].done;
-                const waits = t.pending > 0 || t.approved > 0;
-                return (
-                  <div key={t.location_id} className="target-row">
-                    <OnlineDot online />
-                    <b>{t.name}</b>
-                    <KindBadge kind={t.kind} />
-                    <span className="small muted ellipsis">{leaving ? "ejecting" : writingTo(t.location_id) ? "copying" : scanningIt ? "scanning" : waits ? `${plural(t.pending + t.approved, "change")} still waiting` : "done"}</span>
-                    <span className="grow" />
-                    <button className="btn btn-sm" disabled={leaving} title="Stop the app's work on it and make it safe to unplug" onClick={() => disconnect(t)}>Eject</button>
+          <section>
+            <div className="section-head"><h2>Folders</h2></div>
+            {failed ? <div className="small warn">{failed}</div> : !tree ? <div className="small muted">Reading…</div>
+              : !tree.rows.some(toCopy) ? <div className="small muted">Nothing new to back up.</div>
+              : <FolderTable store={store} roots={tree.rows} only={toCopy} reloadKey={key} steps={steps} twice={noTwice} />}
+          </section>
+
+          {(realVaults.length > 1 || suggested > 0) && (
+            <details className="more-block">
+              <summary>Where new files go</summary>
+              <div className="step-body">
+                {realVaults.length > 1 && (
+                  <div className="card">
+                    <div className="card-head"><b>Which vault each folder lives on</b><Help>Files from a folder go to its assigned vault. Unassigned folders are suggested by free space.</Help></div>
+                  <div className="assign-grid">
+                    {assignments.map((a) => (
+                      <label key={a.folder}>
+                        <span>{a.folder}</span>
+                        <select value={a.location_id ?? ""} disabled={busy} onChange={(e) => assign(a.folder, e.target.value || null)}>
+                          <option value="">Suggest automatically</option>
+                          {realVaults.map((v) => <option key={v.id} value={v.id}>{v.name}</option>)}
+                        </select>
+                      </label>
+                    ))}
                   </div>
-                );
-              })}
-              {online.filter((t) => t.kind !== "cloud").length === 0 && (
-                <div className="small muted">{waitingOffline.length > 0 ? `Next: connect ${list(waitingOffline.map((t) => t.name))}.` : "Done for today."}</div>
+                  </div>
+                )}
+              {suggested > 0 && (
+                <div className="target-row">
+                  <span className="small">{plural(suggested, "folder")} on your devices {suggested === 1 ? "waits" : "wait"} for a routine.</span>
+                  <span className="grow" />
+                  <button className="btn btn-sm" onClick={() => store.go("routines")}>Routines</button>
+                </div>
               )}
-            </>
-          ))}
+              </div>
+            </details>
+          )}
+
+              {targets.filter((t) => t.void > 0).map((t) => (
+                <div key={`v:${t.location_id}`} className="target-row">
+                  <OnlineDot online={t.online} />
+                  <span className="small muted" title="The file is gone, or is not the one you approved. Nothing was done with it">{plural(t.void, "approved change")} on <b>{t.name}</b> no longer {t.void === 1 ? "holds" : "hold"}.</span>
+                  <span className="grow" />
+                  <button className="btn btn-sm btn-ghost" onClick={() => { setFilter("void"); setEvery(true); store.setFocusVault(t.location_id); }}>Look</button>
+                </div>
+              ))}
+              {targets.filter((t) => t.scheduled > 0).map((t) => (
+                <div key={`s:${t.location_id}`} className="card"><div className="card-head">
+                  <OnlineDot online={t.online} />
+                  <span className="small muted" title="From routines that act without asking; each waits for its moment and its drives">{plural(t.scheduled, "change")} on <b>{t.name}</b> {t.scheduled === 1 ? "runs" : "run"} by {t.scheduled === 1 ? "itself" : "themselves"} ({formatBytes(t.scheduled_bytes)}).</span>
+                  <span className="grow" />
+                  <button className="btn btn-sm btn-ghost" onClick={() => { setFilter("scheduled"); setEvery(true); store.setFocusVault(t.location_id); }}>Look</button>
+                </div></div>
+              ))}
+          <details className="more-block" id="every" open={showEvery}>
+            <summary onClick={(e) => { e.preventDefault(); setEvery(!showEvery); }}>Every change{pending > 0 ? ` (${formatCount(pending)})` : ""}</summary>
+            {showEvery && <div className="step-body"><Review store={store} status={filter} setStatus={setFilter} routines={routines} busy={busy} act={act} /></div>}
+          </details>
         </>
       )}
+      <KeptOn store={store} />
     </div>
   );
 }

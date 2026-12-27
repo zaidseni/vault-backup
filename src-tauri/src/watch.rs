@@ -115,6 +115,7 @@ fn run(app: AppHandle) -> Result<()> {
     let mut released: HashSet<String> = HashSet::new();
     let mut dirty: HashMap<String, Instant> = HashMap::new();
     let mut prompted: HashSet<String> = HashSet::new();
+    let mut second_look: HashSet<String> = HashSet::new();
     let mut first = true;
     let mut ticks: u64 = 0;
     let mut corruption_reported = false;
@@ -205,8 +206,11 @@ fn run(app: AppHandle) -> Result<()> {
         }
         drop(conn);
 
-        // Drives that just appeared and are not registered.
-        for m in mounts.difference(&known_mounts) {
+        // Drives that just appeared and are not registered. One that is not
+        // known at first sight gets a second look before the owner is asked:
+        // Windows shows the letter before the files can be read.
+        let again = std::mem::take(&mut second_look);
+        for m in mounts.iter().filter(|m| !known_mounts.contains(*m) || again.contains(*m)) {
             let disk = disks.iter().find(|d| &d.mount_point == m).cloned();
             if adopt_from_marker(&state, &locs, m) {
                 // Registered in an earlier catalog: picked up on the next pass.
@@ -215,6 +219,10 @@ fn run(app: AppHandle) -> Result<()> {
             let registered = locs.iter().any(|l| l.online && Path::new(&l.root_path).starts_with(m));
             let removable = disk.as_ref().map(|d| d.removable).unwrap_or(false);
             if registered || is_system_drive(m) || (first && !removable) {
+                continue;
+            }
+            if !again.contains(m) {
+                second_look.insert(m.clone());
                 continue;
             }
             // Formatted by the app itself, which knows whose it is.

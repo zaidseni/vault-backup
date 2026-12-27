@@ -4,6 +4,7 @@ import { actionStatusLabel, formatBytes, formatCount, formatDate } from "../form
 import { locationById, type Store } from "../store";
 import { onControl, sortBy, Th, useContextMenu, useSort, type MenuItem } from "./desk";
 import { FAMILY_LABEL } from "./FindBar";
+import { folderLinks } from "./folders";
 import KeepSelect, { driveChoice, keptText, Rooms, shortName, type Choice } from "./KeepOn";
 import { Empty } from "./ui";
 
@@ -326,6 +327,7 @@ export default function Review({ store, status, setStatus, routines, busy, act }
     }
     if (g) {
       items.push("-", ...g.places.filter((p) => !p.coming).map((p) => ({ label: `Open on ${p.name}`, disabled: !online(p.location_id), onClick: () => reveal(p.location_id, at(r, g, g.places.indexOf(p))) })));
+      items.push(...folderLinks(store, at(r, g, 0)));
       items.push({ label: "Copy path", onClick: () => void navigator.clipboard?.writeText(`${locationById(store, g.places[0].location_id)?.root_path.replace(/\\$/, "") ?? ""}\\${at(r, g, 0).replace(/\//g, "\\")}`) });
     }
     ctx.open(e, items);

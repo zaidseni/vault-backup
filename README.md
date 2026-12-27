@@ -35,8 +35,8 @@ where erased and released files wait.
    Do the same for the staging drive (*Staging*) and the OneDrive folder
    (*Cloud*). Scan each one once; the scan fills the catalog.
 2. **Devices**: plug in a phone, stick or card and add it as *Device*. The app
-   watches a `to Backup` folder on it. After the scan it tells you what is not
-   on a vault yet and where it can go right now.
+   watches a `to Backup` folder on it. When it comes back, *Home* shows folder
+   by folder what is new, changed, moved or gone since last time.
 3. **Routines**: the app suggests one per folder it found, read as a
    sentence (*Keep everything in Pictures on PHONE on Big vault, when
    connected, asking first*). Accept, edit, or leave the folder out. A
@@ -48,8 +48,9 @@ where erased and released files wait.
 
 ## What it does
 
-- **Is my data safe?** The overview shows, per standard folder, how much is on
-  a vault, how much also in the cloud, and how much still only sits on a device.
+- **Folders first.** *Home* is the tree of your folders over all drives. Each
+  one says how it stands (safe, not backed up, changed, gone), where it is kept,
+  and the next step as one button. A drive is named when it has to be connected.
 - **Hierarchy**: device → staging drive → vault → cloud. A file goes straight
   to its vault when both are connected; otherwise it waits on the staging drive
   and moves on at the next backup day. One copy per file on the vaults.
@@ -57,9 +58,13 @@ where erased and released files wait.
   that are in the drawer. When the right drives are connected the app scans
   them, checks every planned file, and tells you once what can be done now,
   what waits for which drive, and what no longer holds.
+- **This computer**: see what in Downloads, Desktop, Documents, Pictures and
+  OneDrive is not on a vault yet, and pick over time what to back up or leave.
+  Nothing there is touched until you pick it. Files that a vault has can be
+  taken off the computer, after both copies were compared.
 - **Library**: browse every file the app has ever seen, even on a drive in the
-  drawer; see what each vault holds and find duplicate folders across vaults. Choose
-  which vault keeps its copy, in general or for two folders; different versions
+  drawer; see what each vault holds. **Duplicates** shows what stays and what
+  goes for each two folders: clean up, swap, or keep both. Different versions
   of a file are listed apart and never treated as duplicates.
 - **Safety**: the computer is kept awake while a backup runs (the screen may
   still turn off). Nothing is ever deleted outright. Erases go to the drive's trash,
@@ -140,6 +145,9 @@ src-tauri/src/
   gone.rs           Most of a record is missing: what is gone, and the owner saying so
   claude.rs         Claude asks and suggests through a private pipe; it cannot approve
   suggest.rs        What Claude suggests, checked when made and when agreed to
+  folders.rs        One tree over all drives: how each folder stands, and its next step
+  news.rs           What a scan found new, changed, moved or gone since last time
+  computer.rs       The computer's own folders: what is not on a vault, picks, freeing space
   twins.rs          Files whose names differ only in capitals: listed, never touched
   library.rs        Library browsing, space and duplicate folders
   engine.rs         Native copy engine with verify, pause and stop

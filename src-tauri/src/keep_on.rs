@@ -266,13 +266,46 @@ fn clear(c: &Connection, copies: &[Copy]) -> Result<bool> {
     Ok(asked)
 }
 
+/// Copies on their way for files the owner now leaves alone are not made, and
+/// none of the files that waited for them goes.
+pub fn forget_fetches(c: &Connection, there: impl Fn(&str, &str) -> bool) -> Result<()> {
+    let rows: Vec<(String, String, String, String)> = c
+        .prepare("SELECT keep_location_id, keep_rel, other_location_id, other_rel FROM keep_files WHERE fetch = 1")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (keep, rel, other, other_rel) in &rows {
+        if !there(other, other_rel) {
+            continue;
+        }
+        c.execute("DELETE FROM keep_files WHERE fetch = 1 AND keep_location_id = ?1 AND keep_rel = ?2 AND other_location_id = ?3 AND other_rel = ?4", params![keep, rel, other, other_rel])?;
+        // Others may still wait for the same copy.
+        if !is_fetch(c, keep, rel)? {
+            c.execute("DELETE FROM actions WHERE kind = 'copy' AND target_location_id = ?1 AND target_rel = ?2 COLLATE NOCASE AND status NOT IN ('done', 'rejected')", params![keep, rel])?;
+        }
+    }
+    Ok(())
+}
+
+/// Both of these stay, whichever the rule would keep; or ask again.
+pub fn set_both_files(c: &Connection, a: &Copy, b: &Copy, on: bool) -> Result<()> {
+    for (x, y) in [(a, b), (b, a)] {
+        c.prepare_cached("DELETE FROM keep_files WHERE keep_location_id = ?1 AND keep_rel = ?2 AND other_location_id = ?3 AND other_rel = ?4 AND fetch <> 1")?
+            .execute(params![x.location_id, x.rel, y.location_id, y.rel])?;
+    }
+    if on {
+        c.prepare_cached("INSERT OR REPLACE INTO keep_files(keep_location_id, keep_rel, other_location_id, other_rel, fetch) VALUES(?1, ?2, ?3, ?4, 2)")?
+            .execute(params![a.location_id, a.rel, b.location_id, b.rel])?;
+    }
+    Ok(())
+}
+
 /// Choices about files that are gone, or for a drive that is no vault any
 /// more, are dropped.
 pub fn tidy(c: &Connection) -> Result<()> {
     c.execute(
         "DELETE FROM keep_files WHERE NOT EXISTS (SELECT 1 FROM files f WHERE f.location_id = other_location_id AND f.rel_path = other_rel)
          OR NOT EXISTS (SELECT 1 FROM locations l WHERE l.id = keep_location_id AND l.kind = 'vault')
-         OR (fetch = 0 AND NOT EXISTS (SELECT 1 FROM files f WHERE f.location_id = keep_location_id AND f.rel_path = keep_rel))",
+         OR (fetch <> 1 AND NOT EXISTS (SELECT 1 FROM files f WHERE f.location_id = keep_location_id AND f.rel_path = keep_rel))",
         [],
     )?;
     Ok(())
@@ -324,6 +357,7 @@ pub fn arrived(c: &Connection) -> Result<Vec<i64>> {
     if list.is_empty() {
         return Ok(Vec::new());
     }
+    let rule = Keep::load(c)?;
     let tx = c.unchecked_transaction()?;
     let mut out = Vec::new();
     for ((loc, rel), copies) in list {
@@ -334,8 +368,9 @@ pub fn arrived(c: &Connection) -> Result<Vec<i64>> {
         let name: String = tx.prepare_cached("SELECT name FROM locations WHERE id = ?1")?.query_row(params![loc], |r| r.get(0))?;
         for old in copies {
             let proof = compare(&new, &old);
-            if proof == Proof::Different {
-                // Another file took the place: the choice falls, nothing goes.
+            if proof == Proof::Different || rule.left(&old) || rule.both(&new, &old) {
+                // Another file took the place, or the old one stays after all:
+                // the choice falls, nothing goes.
                 tx.execute("DELETE FROM keep_files WHERE keep_location_id = ?1 AND keep_rel = ?2 AND other_location_id = ?3 AND other_rel = ?4", params![loc, rel, old.location_id, old.rel])?;
                 continue;
             }

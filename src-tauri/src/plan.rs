@@ -209,6 +209,16 @@ pub fn rebuild_with(db: &Db, locs: Vec<Location>) -> Result<usize> {
         let is_twin = |loc: &str, rel: &str| twins.contains(&(loc.to_string(), crate::twins::key(rel)));
         out.retain(|a| !is_twin(&a.target_location_id, &a.target_rel) && !is_twin(&a.source_location_id, &a.source_rel));
     }
+    // A file that was moved on a device and is to follow on its vault: no
+    // second copy is proposed while that rename waits (see folders.rs).
+    let following: HashSet<String> = conn
+        .prepare("SELECT target_rel FROM actions WHERE kind = 'move' AND status = 'approved' AND source_location_id = target_location_id")?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .map(|r| r.map(|s| crate::twins::key(&s)))
+        .collect::<rusqlite::Result<_>>()?;
+    if !following.is_empty() {
+        out.retain(|a| a.kind != "copy" || !following.contains(&crate::twins::key(&a.source_rel)));
+    }
     // Deduplicate on the same key the table enforces.
     let mut seen = HashSet::new();
     out.retain(|a| seen.insert((a.kind.clone(), a.target_location_id.clone(), a.target_rel.clone(), a.source_location_id.clone())));
@@ -572,6 +582,11 @@ fn routine_erases(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) -> Res
             if keepers.contains(&(loc.clone(), rel.to_lowercase())) {
                 continue; // this copy justifies an earlier erase
             }
+            // In a folder the owner leaves alone, or one of two they keep.
+            let own = Copy { location_id: loc.clone(), rel: rel.clone(), size, mtime, ..Default::default() };
+            if ctx.keep.left(&own) || ctx.keep.has_partner(&own) {
+                continue;
+            }
             let f = FileFacts { location_id: &loc, location_kind: &kind, rel: &rel, size, mtime, hash: None };
             let keeper = crate::routines::keeper_for(conn, &f)?.filter(|k| ctx.is_fresh(k));
             let (source, why) = match keeper {
@@ -619,14 +634,15 @@ fn vault_duplicates(conn: &Connection, ctx: &Ctx, out: &mut Vec<NewAction>) -> R
     let key = |c: &Copy| (c.location_id.clone(), c.rel.to_lowercase());
     let mut settle = |mut copies: Vec<Copy>, proof: Proof, out: &mut Vec<NewAction>| {
         // Those that wait for a copy on another drive stay until it is there.
-        copies.retain(|c| ctx.keep.held(c).is_none());
+        // So do those the owner made on purpose.
+        copies.retain(|c| ctx.keep.held(c).is_none() && !ctx.keep.left(c));
         let copies = &copies[..];
         let Some(keep) = ctx.keep.choose(copies).map(|i| &copies[i]) else { return };
         if going.contains(&key(keep)) {
             return;
         }
         for c in copies {
-            if c.location_id == keep.location_id || kept.contains(&key(c)) || going.contains(&key(c)) {
+            if c.location_id == keep.location_id || kept.contains(&key(c)) || going.contains(&key(c)) || ctx.keep.both(keep, c) || ctx.keep.stays_beside(c, keep, copies) {
                 continue; // copies inside the kept vault are a within-drive matter
             }
             going.insert(key(c));

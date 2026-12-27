@@ -51,6 +51,16 @@ impl Sink for AppHandle {
         let _ = self.emit("denied-files", d);
     }
     fn catalog_changed(&self, loc: &Location) {
+        // Nothing of this computer is in the plan but what the owner put
+        // there: without that, a look changes nothing in it.
+        if loc.kind == crate::roles::COMPUTER {
+            use tauri::Manager;
+            let work = self.try_state::<crate::AppState>().and_then(|s| s.db.conn().ok()).and_then(|c| crate::approvals::has_work(&c, &loc.id).ok()).unwrap_or(true);
+            if work {
+                crate::ops::rebuild_plan(self);
+            }
+            return crate::ready::listed(self, &loc.id);
+        }
         crate::ops::rebuild_plan(self);
         // A device's report and the routines that act by themselves follow
         // the walk, not the checksums; not while the drive is being
@@ -197,6 +207,8 @@ pub struct Walked {
     pub size: i64,
     pub mtime: i64,
     pub path: PathBuf,
+    /// Its content is not on this disk: reading it would fetch it.
+    pub cloud: bool,
 }
 
 pub fn rel_of(root: &Path, p: &Path) -> String {
@@ -222,11 +234,11 @@ pub fn walk_files<F>(root: &Path, ex: &Excluder, cancel: &AtomicBool, f: F) -> R
 where
     F: FnMut(Walked) -> Result<bool>,
 {
-    walk_noting(root, ex, cancel, &mut Vec::new(), f)
+    walk_noting(root, ex, None, cancel, &mut Vec::new(), f)
 }
 
 /// `walk_files` that also notes the unfinished copies (`.vbtmp`) it passes.
-fn walk_noting<F>(root: &Path, ex: &Excluder, cancel: &AtomicBool, unfinished: &mut Vec<PathBuf>, mut f: F) -> Result<usize>
+fn walk_noting<F>(root: &Path, ex: &Excluder, scope: Option<&crate::computer::Scope>, cancel: &AtomicBool, unfinished: &mut Vec<PathBuf>, mut f: F) -> Result<usize>
 where
     F: FnMut(Walked) -> Result<bool>,
 {
@@ -239,6 +251,9 @@ where
                 return true;
             }
             let rel = rel_of(root, e.path());
+            if scope.is_some_and(|s| !s.takes(&rel, e.file_type().is_dir())) {
+                return false;
+            }
             if e.file_type().is_file() && crate::trash::is_unfinished(e.path()) {
                 unfinished.push(e.path().to_path_buf());
             }
@@ -270,6 +285,7 @@ where
             rel: rel_of(root, entry.path()),
             size: md.len() as i64,
             mtime: mtime_secs(&md),
+            cloud: crate::computer::is_cloud_only(&md),
             path: entry.into_path(),
         };
         if !f(walked)? {
@@ -629,7 +645,7 @@ fn read_pass(
 }
 
 fn walked(loc: &Location, rel: String, size: i64, mtime: i64) -> Walked {
-    Walked { path: Path::new(&loc.root_path).join(&rel), rel, size, mtime }
+    Walked { path: Path::new(&loc.root_path).join(&rel), rel, size, mtime, cloud: false }
 }
 
 /// The staged part of a vault scan: files whose size another vault file
@@ -751,9 +767,14 @@ fn scan_inner(
     pause: &AtomicBool,
     prog: &mut ScanProgress,
 ) -> Result<()> {
+    let conn = db.conn()?;
+    // This computer: only the chosen folders, and never any content. Reading
+    // a file that is only in the cloud would fetch it.
+    let computer = loc.kind == crate::roles::COMPUTER;
+    let mode = if computer { ScanMode::Quick } else { mode };
+    let scope = if computer { Some(crate::computer::Scope::of(&conn, loc)?) } else { None };
     let deep = mode.deep();
     let verify = mode == ScanMode::Verify;
-    let conn = db.conn()?;
     let root = Path::new(&loc.root_path);
     // Listing goes after the copies on this disk, and is then not disturbed.
     let turn = Turn::ask(lanes::Kind::Look, lanes::of([root]));
@@ -772,7 +793,7 @@ fn scan_inner(
         let _ = db::finish_scan(&conn, scan_id, "failed", 0, 0, Some(&msg));
         anyhow::bail!(msg);
     }
-    let ex = Excluder::new(&[])?;
+    let ex = Excluder::new(&if computer { crate::computer::UNFINISHED.map(String::from).to_vec() } else { vec![] })?;
 
     // 1. The record as it stands, in memory: a rescan then costs one walk
     //    and only the rows that changed, instead of a query and a write per
@@ -787,10 +808,14 @@ fn scan_inner(
     let mut to_verify: Vec<(Walked, String)> = Vec::new(); // unchanged and hashed: read back on a verify
     let mut last_emit = Instant::now();
     let mut unfinished: Vec<PathBuf> = Vec::new();
-    let walk = lanes::while_going(&turn, pause, |closed| walk_noting(root, &ex, cancel, &mut unfinished, |w| {
+    let mut cloud: Vec<String> = Vec::new();
+    let walk = lanes::while_going(&turn, pause, |closed| walk_noting(root, &ex, scope.as_ref(), cancel, &mut unfinished, |w| {
         stand_still(cancel, closed)?;
         prog.files += 1;
         prog.bytes += w.size;
+        if computer && w.cloud {
+            cloud.push(w.rel.clone());
+        }
         let key = w.rel.to_lowercase();
         let found = Twin { rel_path: w.rel.clone(), size: w.size, mtime: w.mtime };
         match index.get(&key) {
@@ -823,6 +848,11 @@ fn scan_inner(
         unhashed.retain(single);
         to_verify.retain(|(w, _)| single(w));
     }
+    // Told on Home as what changed since last time.
+    let news = crate::news::wanted(&conn, loc)?;
+    if news {
+        crate::news::start(&conn, loc, connected.is_some())?;
+    }
     // New and changed files go into the record; their old checksums go.
     let write = |changed: &[Walked], complete: bool| -> Result<()> {
         db::record_twins(&conn, &loc.id, &twins, complete)?;
@@ -834,6 +864,9 @@ fn scan_inner(
             db::upsert_file(&conn, &loc.id, &w.rel, w.size, w.mtime, None, &seen_stamp)?;
             // A rewritten file is whatever it is now, no longer a mismatch.
             db::clear_mismatch(&conn, &loc.id, &w.rel)?;
+            if news {
+                crate::news::found(&conn, &loc.id, &w.rel, w.size, w.mtime, index.contains_key(&w.rel.to_lowercase()), &seen_stamp)?;
+            }
             if (i + 1) % 5000 == 0 {
                 conn.execute_batch("COMMIT; BEGIN IMMEDIATE")?;
             }
@@ -843,7 +876,7 @@ fn scan_inner(
     };
 
     let skipped = match walk {
-        Ok(skipped) => skipped,
+        Ok(skipped) => skipped + scope.as_ref().map_or(Ok(0), |s| s.missing(&conn, loc))?,
         Err(e) => {
             // Keep what was learned so far, but do not prune.
             let _ = write(&changed, false);
@@ -865,7 +898,9 @@ fn scan_inner(
     // A drive that stops answering mid-scan looks like a drive that lost
     // its files. Never throw the old record away on that basis, unless the
     // owner agreed to exactly the files that are missing now.
-    let suspicious = (prog.files == 0 && previous_count > 0) || (previous_count >= 100 && prog.files < previous_count / 2);
+    // Nothing relies on the record of this computer, and Downloads are
+    // emptied all the time.
+    let suspicious = !computer && ((prog.files == 0 && previous_count > 0) || (previous_count >= 100 && prog.files < previous_count / 2));
     let gone = if suspicious && skipped == 0 { crate::gone::look(&conn, loc, &ex, &index, &seen, cancel)? } else { None };
     if suspicious && !gone.as_ref().is_some_and(|g| agreed == Some(g.stamp.as_str())) {
         write(&changed, false)?;
@@ -895,6 +930,9 @@ fn scan_inner(
         for (key, f) in &index {
             if !seen.contains_key(key) && db::untouched(&conn, &loc.id, &f.rel, Some(&f.seen))? {
                 db::delete_file(&conn, &loc.id, &f.rel)?;
+                if news {
+                    crate::news::lost(&conn, &loc.id, f, &seen_stamp)?;
+                }
                 gone += 1;
                 if gone % 5000 == 0 {
                     conn.execute_batch("COMMIT; BEGIN IMMEDIATE")?;
@@ -903,9 +941,15 @@ fn scan_inner(
         }
         db::touch_files(&conn, &loc.id, &seen_stamp)?;
         crate::gone::keep(&conn, &loc.id, None)?;
+        if news {
+            crate::news::settle(&conn, &loc.id, suspicious)?;
+        }
         // Forgotten files are no longer mismatches either.
         conn.execute("DELETE FROM mismatches WHERE location_id=?1 AND rel_path NOT IN (SELECT rel_path FROM files WHERE location_id=?1)", rusqlite::params![loc.id])?;
         conn.execute_batch("COMMIT")?;
+    }
+    if computer {
+        crate::computer::record_cloud(&conn, &loc.id, &cloud, skipped == 0)?;
     }
     crate::fresh::mark(loc);
     prog.phase = "planning".to_string();

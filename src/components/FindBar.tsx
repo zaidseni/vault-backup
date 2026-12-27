@@ -25,7 +25,7 @@ export interface Filters {
 }
 export const NO_FILTERS: Filters = { drives: [], kinds: [], days: null, minBytes: null, folder: null, exts: [], older: null, maxBytes: null, proof: null, state: null };
 const PROOF_LABEL = { same: "Identical", likely: "Only likely" } as const;
-const STATE_LABEL = { new: "Not asked yet", asked: "In Back up", kept: "Kept by you" } as const;
+const STATE_LABEL = { new: "Not asked yet", asked: "In Back up", kept: "Both stay" } as const;
 export function searchFilter(f: Filters): SearchFilter {
   return { families: f.kinds, extensions: f.exts, modified_days: f.days, older_days: f.older, min_bytes: f.minBytes, max_bytes: f.maxBytes, folder: f.folder, location_ids: f.drives };
 }
@@ -205,7 +205,7 @@ export default function FindBar({ query, setQuery, filters, setFilters, drives, 
               <span className="fpanel-l">Match</span>
               <div>{(["same", "likely"] as const).map((p) => opt(p, PROOF_LABEL[p], filters.proof === p, { ...filters, proof: filters.proof === p ? null : p }, { title: p === "same" ? "Both read in full and the same" : "Same size, start and end; read in full before anything is erased" }))}</div>
               <span className="fpanel-l">Asked</span>
-              <div>{(["new", "asked", "kept"] as const).map((s) => opt(s, STATE_LABEL[s], filters.state === s, { ...filters, state: filters.state === s ? null : s }, { title: { new: "No erase asked for yet", asked: "An erase waits under Back up", kept: "You refused the erase; left alone" }[s] }))}</div>
+              <div>{(["new", "asked", "kept"] as const).map((s) => opt(s, STATE_LABEL[s], filters.state === s, { ...filters, state: filters.state === s ? null : s }, { title: { new: "No erase asked for yet", asked: "An erase waits under Back up", kept: "You said both stay" }[s] }))}</div>
             </>
           )}
         </div>

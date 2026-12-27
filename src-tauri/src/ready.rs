@@ -283,6 +283,8 @@ fn announce(app: &AppHandle, arrived: Vec<String>) {
 struct Queued {
     target: String,
     drives: Vec<String>,
+    /// These changes and no others; all that is approved when `None`.
+    only: Option<Vec<i64>>,
 }
 
 static QUEUE: Mutex<Vec<Queued>> = Mutex::new(Vec::new());
@@ -300,15 +302,49 @@ pub fn walking(app: &AppHandle, id: &str) -> bool {
 /// The owner says go. Drives that are here but were not scanned since they
 /// came are scanned first, and the work follows by itself.
 pub fn start(app: &AppHandle, target: Location) -> Result<String, String> {
+    start_these(app, target, None)
+}
+
+/// `start` for some of the approved changes and no others ("Clean up" on a
+/// row of duplicates). One that comes while the drive is still busy with the
+/// last takes its turn after it.
+pub fn start_only(app: &AppHandle, target: Location, ids: Vec<i64>) -> Result<String, String> {
+    start_these(app, target, Some(ids))
+}
+
+/// Add work to the queue: two lots for one drive become one. Chosen changes
+/// and "everything approved" stay apart, so that each is a session of its own
+/// and can be undone by itself.
+fn enqueue(q: &mut Vec<Queued>, new: Queued) {
+    match q.iter_mut().find(|w| w.target == new.target && w.only.is_some() == new.only.is_some()) {
+        Some(w) => {
+            w.drives.extend(new.drives);
+            w.only = match (w.only.take(), new.only) {
+                (Some(mut a), Some(b)) => {
+                    a.extend(b);
+                    Some(a)
+                }
+                _ => None,
+            };
+        }
+        None => q.push(new),
+    }
+}
+
+fn start_these(app: &AppHandle, target: Location, only: Option<Vec<i64>>) -> Result<String, String> {
     if !target.online {
         return Err(format!("'{}' is offline. Plug it in and try again.", target.name));
     }
+    let key = format!("apply:{}", target.id);
     let involved: Vec<Location> = {
         let state = app.state::<crate::AppState>();
         let conn = state.db.conn().map_err(|e| e.to_string())?;
         let locs = crate::rules::resolved_locations(&conn).map_err(|e| e.to_string())?;
-        let groups = groups(&conn).map_err(|e| e.to_string())?;
-        locs.into_iter().filter(|l| l.online && (l.id == target.id || groups.iter().any(|g| g.target == target.id && g.source == l.id))).collect()
+        let sources: Vec<String> = match &only {
+            Some(ids) => ids.iter().filter_map(|id| crate::db::get_action(&conn, *id).ok().flatten()).map(|a| a.source_location_id).collect::<std::collections::HashSet<_>>().into_iter().collect(),
+            None => groups(&conn).map_err(|e| e.to_string())?.into_iter().filter(|g| g.target == target.id).map(|g| g.source).collect(),
+        };
+        locs.into_iter().filter(|l| l.online && (l.id == target.id || sources.contains(&l.id))).collect()
     };
     let mut wait: Vec<&Location> = Vec::new();
     for l in &involved {
@@ -318,16 +354,16 @@ pub fn start(app: &AppHandle, target: Location) -> Result<String, String> {
         }
     }
     if wait.is_empty() {
-        return ops::start_apply_now(app, target, None);
+        if only.is_none() || !ops::is_running(app, &key) {
+            return ops::start_apply_now(app, target, only);
+        }
+        queue(|q| enqueue(q, Queued { target: target.id.clone(), drives: Vec::new(), only }));
+        return Ok(key);
     }
     let names: Vec<&str> = wait.iter().map(|l| l.name.as_str()).collect();
     let _ = app.emit("rule-run", format!("Starts as soon as {} {} scanned.", names.join(" and "), if names.len() == 1 { "is" } else { "are" }));
-    let key = format!("apply:{}", target.id);
     let drives = wait.iter().map(|l| l.id.clone()).collect();
-    queue(|q| {
-        q.retain(|w| w.target != target.id);
-        q.push(Queued { target: target.id.clone(), drives });
-    });
+    queue(|q| enqueue(q, Queued { target: target.id.clone(), drives, only }));
     Ok(key)
 }
 
@@ -350,13 +386,19 @@ pub fn withdraw(target: &str) {
 /// Start what waited for a scan. Called on every pass of the drive watcher.
 pub fn run_queue(app: &AppHandle, locs: &[Location]) {
     let free = queue(|q| {
-        let (go, stay): (Vec<Queued>, Vec<Queued>) = std::mem::take(q).into_iter().partition(|w| !w.drives.iter().any(|d| walking(app, d)));
+        let mut started: Vec<String> = Vec::new();
+        let (go, stay): (Vec<Queued>, Vec<Queued>) = std::mem::take(q).into_iter().partition(|w| {
+            // One lot at a time on a drive, in the order they were asked for.
+            let go = !started.contains(&w.target) && !w.drives.iter().any(|d| walking(app, d)) && !ops::is_running(app, &format!("apply:{}", w.target));
+            started.push(w.target.clone());
+            go
+        });
         *q = stay;
         go
     });
     for w in free {
         let Some(t) = locs.iter().find(|l| l.id == w.target) else { continue };
-        if let Err(e) = ops::start_apply_now(app, t.clone(), None) {
+        if let Err(e) = ops::start_apply_now(app, t.clone(), w.only) {
             let _ = app.emit("rule-run", e);
         }
     }
@@ -375,17 +417,30 @@ mod tests {
     #[test]
     fn started_work_is_queued_until_its_scan_ends_or_is_stopped() {
         assert!(!queued());
-        queue(|q| q.push(Queued { target: "v".into(), drives: vec!["p".into(), "v".into()] }));
+        queue(|q| q.push(Queued { target: "v".into(), drives: vec!["p".into(), "v".into()], only: None }));
         assert_eq!(waiting(), [("v".to_string(), vec!["p".to_string(), "v".to_string()])]);
         scan_stopped("other");
         assert!(queued());
         scan_stopped("p");
         assert!(!queued());
-        queue(|q| q.push(Queued { target: "v".into(), drives: vec!["p".into()] }));
+        queue(|q| q.push(Queued { target: "v".into(), drives: vec!["p".into()], only: None }));
         withdraw("other");
         assert!(queued());
         withdraw("v");
         assert!(!queued());
+    }
+
+    #[test]
+    fn work_for_one_drive_is_joined_but_everything_stays_apart() {
+        let of = |drives: &[&str], only: Option<Vec<i64>>| Queued { target: "v".into(), drives: drives.iter().map(|d| d.to_string()).collect(), only };
+        let mut q = Vec::new();
+        enqueue(&mut q, of(&["p"], Some(vec![1])));
+        enqueue(&mut q, of(&[], Some(vec![2, 3])));
+        assert_eq!((q.len(), q[0].drives.len(), q[0].only.clone()), (1, 1, Some(vec![1, 2, 3])));
+        enqueue(&mut q, of(&["v"], None));
+        enqueue(&mut q, of(&[], None));
+        enqueue(&mut q, of(&[], Some(vec![4])));
+        assert_eq!((q.len(), q[0].only.clone(), q[1].only.clone()), (2, Some(vec![1, 2, 3, 4]), None));
     }
 
     #[test]

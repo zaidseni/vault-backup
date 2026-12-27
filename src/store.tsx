@@ -1,7 +1,7 @@
 import { api, errorText, type DriveHealth, type EjectProgress, type FinishAction, type FinishState, type Job, type JobProgress, type Location, type OpState, type PlanSummary, type Reformat, type ScanProgress, type Suggestion } from "./api";
 import type { PromptInput } from "./components/Prompts";
 
-export type Page = "dashboard" | "locations" | "pending" | "routines" | "library" | "sessions" | "changes" | "settings" | "activity";
+export type Page = "dashboard" | "locations" | "pending" | "routines" | "library" | "computer" | "sessions" | "changes" | "settings" | "activity";
 
 export interface Toast {
   id: number;
@@ -10,7 +10,9 @@ export interface Toast {
 }
 
 export interface Store {
+  /** The drives; the places of this computer are apart. */
   locations: Location[];
+  computers: Location[];
   jobs: Job[];
   /** Live scan progress keyed by location id ("candidates" for duplicate hashing). */
   scans: Record<string, ScanProgress>;
@@ -68,6 +70,18 @@ export interface Store {
   go: (page: Page) => void;
 }
 
+/** Something handed to the page that opens next, taken once. */
+function handOver<T>() {
+  let value: T | null = null;
+  return { set(v: T) { value = v; }, take(): T | null { const v = value; value = null; return v; } };
+}
+/** What Find opens on. */
+export const findOn = handOver<{ tab: "search" | "dups"; query?: string }>();
+/** Back up opens with the list of every change. */
+export const everyChange = handOver<true>();
+/** The folder the change log opens on. */
+export const historyOf = handOver<string>();
+
 /** Eject, from any page: starts at once; asks only when a copy is running on it. */
 export async function askDisconnect(store: Pick<Store, "prompt" | "toast" | "clearEject">, l: Location, refresh = false) {
   try {
@@ -85,7 +99,7 @@ export function canEject(l: Location): boolean {
 }
 
 export function locationById(store: Store, id: string): Location | undefined {
-  return store.locations.find((l) => l.id === id);
+  return store.locations.find((l) => l.id === id) ?? store.computers.find((l) => l.id === id);
 }
 
 export function isPaused(store: Store, opId: string): boolean {

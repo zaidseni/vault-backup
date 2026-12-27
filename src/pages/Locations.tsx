@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { confirm } from "@tauri-apps/plugin-dialog";
-import { api, errorText, type DiskInfo, type DriveEventRow, type DriveHealth, type Location, type LocationKind, type Mismatch, type SmartReading, type TrashBatch, type Twin } from "../api";
+import { api, errorText, type DiskInfo, type DriveEventRow, type DriveHealth, type Location, type DriveRole, type LocationKind, type Mismatch, type SmartReading, type TrashBatch, type Twin } from "../api";
 import { formatBytes, formatCount, formatDate, timeAgo } from "../format";
 import { askDisconnect, canEject, type Store } from "../store";
+import { askEmpty } from "../components/trash";
 import { DriveName, Empty, HealthLight, Help, KindBadge, LIGHT_LABEL, OnlineDot, PageHead, Progress, ROLE_LABEL, roleLabel, Safe, Sparkline, TWINS_WHY, whereNow } from "../components/ui";
 import { scanWork, WorkBar } from "../components/Work";
 import DriveTools from "../components/DriveTools";
@@ -11,7 +12,7 @@ import { FormatJob, isWholeDrive } from "../components/FormatDrive";
 import { sortBy, Th, useContextMenu, useSort, type MenuItem } from "../components/desk";
 import Files from "./Files";
 
-const KIND_HELP: Record<LocationKind, string> = {
+const KIND_HELP: Record<DriveRole, string> = {
   vault: "Final storage: seven folders at its root, scanned on every connection, receives only approved changes.",
   staging: "Collects changes from devices so vaults are written rarely, in batches.",
   device: "Only its \"to Backup\" folder is backed up; the rest of the drive is never touched.",
@@ -19,7 +20,7 @@ const KIND_HELP: Record<LocationKind, string> = {
   ignored: "Never scanned or changed, never asked about again.",
 };
 
-const ROLE_ORDER: LocationKind[] = ["vault", "staging", "device", "cloud", "ignored"];
+const ROLE_ORDER: DriveRole[] = ["vault", "staging", "device", "cloud", "ignored"];
 
 /** What changing to `to` means for this location; shown before the change is made. */
 function roleChangeWarning(l: Location, to: LocationKind): string {
@@ -43,7 +44,7 @@ export default function Locations({ store }: { store: Store }) {
   const [adding, setAdding] = useState(false);
   const [disks, setDisks] = useState<DiskInfo[]>([]);
   const [name, setName] = useState("");
-  const [kind, setKind] = useState<LocationKind>("vault");
+  const [kind, setKind] = useState<DriveRole>("vault");
   const [path, setPath] = useState("");
   const [saving, setSaving] = useState(false);
   const [openId, setOpenIdRaw] = useState<string | null>(null);
@@ -178,7 +179,7 @@ export default function Locations({ store }: { store: Store }) {
             </label>
             <label>
               <span>Role</span>
-              <select value={kind} onChange={(e) => setKind(e.target.value as LocationKind)}>
+              <select value={kind} onChange={(e) => setKind(e.target.value as DriveRole)}>
                 {ROLE_ORDER.map((k) => <option key={k} value={k}>{ROLE_LABEL[k]}</option>)}
               </select>
             </label>
@@ -338,7 +339,7 @@ function DriveRow({ l, store, open, toggle, menu }: { l: Location; store: Store;
 
 function DrivePanel({ l, store }: { l: Location; store: Store }) {
   const [name, setName] = useState(l.name);
-  const [kind, setKind] = useState<LocationKind>(l.kind);
+  const [kind, setKind] = useState<DriveRole>(l.kind as DriveRole);
   const [history, setHistory] = useState<DriveEventRow[] | null>(null);
   const [trash, setTrash] = useState<TrashBatch[] | null>(null);
   const [copier, setCopier] = useState(false);
@@ -352,12 +353,12 @@ function DrivePanel({ l, store }: { l: Location; store: Store }) {
   const running = !!live && !live.done;
   const health: DriveHealth | undefined = store.health[l.id];
 
-  useEffect(() => { setName(l.name); setKind(l.kind); }, [l.name, l.kind]);
+  useEffect(() => { setName(l.name); setKind(l.kind as DriveRole); }, [l.name, l.kind]);
 
   const saveEdit = async () => {
     if (kind !== l.kind) {
       const ok = await confirm(`Change "${l.name}" from ${roleLabel(l.kind).toLowerCase()} to ${roleLabel(kind).toLowerCase()}?\n\n${roleChangeWarning(l, kind)}`, { title: "Change role", kind: "warning" });
-      if (!ok) { setKind(l.kind); return; }
+      if (!ok) { setKind(l.kind as DriveRole); return; }
     }
     try {
       const updated = await api.updateLocation(l.id, name, kind);
@@ -424,10 +425,7 @@ function DrivePanel({ l, store }: { l: Location; store: Store }) {
   };
   const purgeBatch = async (b: TrashBatch | null) => {
     const what = b ? `the batch of ${formatDate(stampToIso(b.stamp))} (${formatCount(b.files)} files, ${formatBytes(b.bytes)})` : `everything in the trash of ${l.name}`;
-    const final = await api.changesInTrash(l.id, b?.stamp).catch(() => 0);
-    const finalNote = final > 0 ? `\n\nThis makes ${formatCount(final)} change${final === 1 ? "" : "s"} in the change log final: ${final === 1 ? "it" : "they"} can no longer be undone.` : "";
-    const ok = await confirm(`Delete ${what} for good? This cannot be undone.${finalNote}`, { title: "Empty trash", kind: "warning", okLabel: "Delete for good", cancelLabel: "Keep" });
-    if (!ok) return;
+    if (!(await askEmpty([l.id], what, b?.stamp))) return;
     try {
       const r = await api.purgeTrash(l.id, b?.base, b?.stamp);
       store.toast(`${l.name}: ${formatCount(r.purged)} files (${formatBytes(r.bytes)}) deleted for good${r.failed ? `, ${r.failed} failed` : ""}`, r.failed ? "error" : "success");
@@ -678,14 +676,14 @@ function DrivePanel({ l, store }: { l: Location; store: Store }) {
             {testNote && <div className="callout small">{testNote}</div>}
             <div className="row" style={{ marginTop: 10 }}>
               <span className="small muted">Nickname and role</span>
-              <input ref={nameRef} className="inline" value={name} title="Nickname (F2)" onChange={(e) => setName(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && name.trim() && (name.trim() !== l.name || kind !== l.kind)) void saveEdit(); if (e.key === "Escape") { setName(l.name); setKind(l.kind); (e.target as HTMLInputElement).blur(); } }} style={{ maxWidth: 220 }} />
-              <select className="inline" value={kind} onChange={(e) => setKind(e.target.value as LocationKind)}>
+              <input ref={nameRef} className="inline" value={name} title="Nickname (F2)" onChange={(e) => setName(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && name.trim() && (name.trim() !== l.name || kind !== l.kind)) void saveEdit(); if (e.key === "Escape") { setName(l.name); setKind(l.kind as DriveRole); (e.target as HTMLInputElement).blur(); } }} style={{ maxWidth: 220 }} />
+              <select className="inline" value={kind} onChange={(e) => setKind(e.target.value as DriveRole)}>
                 {ROLE_ORDER.map((k) => <option key={k} value={k}>{ROLE_LABEL[k]}</option>)}
               </select>
               {(name.trim() !== l.name || kind !== l.kind) && (
                 <>
                   <button className="btn btn-sm btn-primary" disabled={!name.trim()} onClick={saveEdit}>Save</button>
-                  <button className="btn btn-sm btn-ghost" onClick={() => { setName(l.name); setKind(l.kind); }}>Cancel</button>
+                  <button className="btn btn-sm btn-ghost" onClick={() => { setName(l.name); setKind(l.kind as DriveRole); }}>Cancel</button>
                 </>
               )}
               <span className="grow" />
@@ -729,7 +727,7 @@ function IgnoredRow({ l, store }: { l: Location; store: Store }) {
       <td><OnlineDot online={l.online} /> <b>{l.name}</b> {l.retired_vault && <KindBadge kind="ignored" retired />}</td>
       <td className="small muted">{whereNow(l)}{l.retired_vault ? ` · ${formatCount(l.file_count)} files still on record` : ""}</td>
       <td className="right nowrap">
-        <select className="inline" value={kind} onChange={(e) => setKind(e.target.value as LocationKind)}>
+        <select className="inline" value={kind} onChange={(e) => setKind(e.target.value as DriveRole)}>
           <option value="">Give it a role…</option>
           {ROLE_ORDER.filter((k) => k !== "ignored").map((k) => <option key={k} value={k}>{ROLE_LABEL[k]}</option>)}
         </select>{" "}

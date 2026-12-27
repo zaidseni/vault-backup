@@ -84,18 +84,6 @@ pub fn device_folders(conn: &Connection, device_id: &str) -> Result<Vec<String>>
     Ok(out)
 }
 
-/// Approve the planner's pending copies from one device to one target (all
-/// folders, or one). Only copies and updates: this never approves an erase.
-pub fn approve_device_actions(conn: &Connection, device_id: &str, target_id: &str, folder: Option<&str>) -> Result<usize> {
-    let prefix = folder.map(like_prefix);
-    let n = conn.execute(
-        "UPDATE actions SET status = 'approved', updated_at = ?4 WHERE status IN ('pending','scheduled') AND kind IN ('copy','replace')
-         AND source_location_id = ?1 AND target_location_id = ?2 AND (?3 IS NULL OR source_rel LIKE ?3 ESCAPE '\\')",
-        params![device_id, target_id, prefix, db::now()],
-    )?;
-    Ok(n)
-}
-
 /// What a freshly scanned device needs: per folder, what waits and under
 /// which routine; per target, the copies the planner has lined up.
 pub fn device_report(conn: &Connection, locs: &[Location], device_id: &str) -> Result<DeviceReport> {

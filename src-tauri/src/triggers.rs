@@ -15,7 +15,6 @@ use anyhow::Result;
 use chrono::{DateTime, Local, NaiveDateTime, NaiveTime};
 use rusqlite::{params, Connection};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
@@ -378,7 +377,7 @@ pub fn tick(app: &AppHandle, locs: &[Location]) -> Result<()> {
     let state = app.state::<AppState>();
     let conn = state.db.conn()?;
     let weeks = schedule::settings(&conn)?.recommend_weeks;
-    let trash = |l: &Location| crate::trash::list(Path::new(&l.root_path)).map(|b| b.iter().map(|x| x.bytes).sum::<i64>()).unwrap_or(0);
+    let trash = |l: &Location| crate::trash::of(l).map(|b| b.iter().map(|x| x.bytes).sum::<i64>()).unwrap_or(0);
     let fired = fire(&conn, locs, Local::now().naive_local(), &weeks, trash)?;
     announce(app, &conn, &fired);
     start_ready(app, &conn, locs)

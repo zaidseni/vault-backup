@@ -8,6 +8,7 @@ export const ROLE_LABEL: Record<LocationKind, string> = {
   vault: "Vault",
   cloud: "Cloud folder",
   ignored: "Ignored",
+  computer: "This computer",
 };
 
 export function roleLabel(kind: string): string {

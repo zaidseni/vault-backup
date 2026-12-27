@@ -140,6 +140,21 @@ CREATE TABLE IF NOT EXISTS keep_files (
     fetch INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY(keep_location_id, keep_rel, other_location_id, other_rel)
 );
+CREATE TABLE IF NOT EXISTS keep_both (
+    a_location_id TEXT NOT NULL,
+    a_folder TEXT NOT NULL COLLATE NOCASE,
+    b_location_id TEXT NOT NULL DEFAULT '',
+    b_folder TEXT NOT NULL DEFAULT '' COLLATE NOCASE,
+    PRIMARY KEY(a_location_id, a_folder, b_location_id, b_folder)
+);
+-- The checksum of what went to a trash, to tell what emptying it would lose.
+CREATE TABLE IF NOT EXISTS trashed_sums (
+    location_id TEXT NOT NULL,
+    stamp TEXT NOT NULL,
+    rel_path TEXT NOT NULL COLLATE NOCASE,
+    hash TEXT NOT NULL,
+    PRIMARY KEY(location_id, stamp, rel_path)
+);
 CREATE INDEX IF NOT EXISTS idx_keep_files_other ON keep_files(other_location_id, other_rel);
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
@@ -254,6 +269,8 @@ impl Db {
         conn.execute_batch(SCHEMA)?;
         conn.execute_batch(crate::reformat::SCHEMA)?;
         conn.execute_batch(crate::suggest::SCHEMA)?;
+        conn.execute_batch(crate::computer::SCHEMA)?;
+        conn.execute_batch(crate::news::SCHEMA)?;
         migrate(&conn)?;
         Ok(db)
     }
@@ -301,6 +318,8 @@ impl Db {
         conn.execute_batch(SCHEMA)?;
         conn.execute_batch(crate::reformat::SCHEMA)?;
         conn.execute_batch(crate::suggest::SCHEMA)?;
+        conn.execute_batch(crate::computer::SCHEMA)?;
+        conn.execute_batch(crate::news::SCHEMA)?;
         migrate(&conn)?;
         eprintln!("catalog was moved aside (.corrupt-{stamp}) and recreated");
         Ok(stamp)
@@ -665,6 +684,9 @@ pub fn reset_records(c: &Connection, id: &str) -> Result<()> {
     c.execute("DELETE FROM twins WHERE location_id=?1", params![id])?;
     c.execute("DELETE FROM gone_reports WHERE location_id=?1", params![id])?;
     crate::suggest::forget_drive(c, id)?;
+    crate::computer::forget(c, id)?;
+    crate::news::forget_drive(c, id)?;
+    c.execute("DELETE FROM trashed_sums WHERE location_id=?1", params![id])?;
     c.execute("DELETE FROM scans WHERE location_id=?1", params![id])?;
     c.execute("DELETE FROM smart_readings WHERE location_id=?1", params![id])?;
     c.execute("DELETE FROM mismatches WHERE location_id=?1", params![id])?;
@@ -681,6 +703,9 @@ pub fn delete_location(c: &Connection, id: &str) -> Result<()> {
     c.execute("DELETE FROM twins WHERE location_id=?1", params![id])?;
     c.execute("DELETE FROM gone_reports WHERE location_id=?1", params![id])?;
     crate::suggest::forget_drive(c, id)?;
+    crate::computer::forget(c, id)?;
+    crate::news::forget_drive(c, id)?;
+    c.execute("DELETE FROM trashed_sums WHERE location_id=?1", params![id])?;
     c.execute("DELETE FROM scans WHERE location_id=?1", params![id])?;
     c.execute("DELETE FROM smart_readings WHERE location_id=?1", params![id])?;
     c.execute("DELETE FROM mismatches WHERE location_id=?1", params![id])?;
@@ -690,6 +715,7 @@ pub fn delete_location(c: &Connection, id: &str) -> Result<()> {
     c.execute("DELETE FROM folder_vaults WHERE location_id=?1", params![id])?;
     c.execute("DELETE FROM keep_pairs WHERE keep_location_id=?1 OR other_location_id=?1", params![id])?;
     c.execute("DELETE FROM keep_files WHERE keep_location_id=?1 OR other_location_id=?1", params![id])?;
+    c.execute("DELETE FROM keep_both WHERE a_location_id=?1 OR b_location_id=?1", params![id])?;
     c.execute("DELETE FROM rules WHERE device_location_id=?1", params![id])?;
     c.execute("UPDATE rules SET vault_location_id=NULL, reason='The vault was removed' WHERE vault_location_id=?1", params![id])?;
     // Work nobody can do any more; what was done stays as history.
@@ -967,6 +993,11 @@ pub fn list_mismatches(c: &Connection, location_id: &str) -> Result<Vec<Mismatch
 }
 
 /// Whether a verify found this file different from its checksum on record.
+pub fn note_trashed(c: &Connection, location_id: &str, stamp: &str, rel: &str, hash: &str) -> Result<()> {
+    c.execute("INSERT OR REPLACE INTO trashed_sums(location_id, stamp, rel_path, hash) VALUES(?1, ?2, ?3, ?4)", params![location_id, stamp, rel, hash])?;
+    Ok(())
+}
+
 pub fn has_mismatch(c: &Connection, location_id: &str, rel_path: &str) -> Result<bool> {
     Ok(c.prepare_cached("SELECT 1 FROM mismatches WHERE location_id=?1 AND rel_path=?2")?.exists(params![location_id, rel_path])?)
 }
@@ -1026,7 +1057,7 @@ fn row_change(r: &Row) -> rusqlite::Result<Change> {
 }
 
 /// The change log, newest first, optionally for one drive or one session.
-pub fn list_changes(c: &Connection, location_id: Option<&str>, session_id: Option<i64>, limit: i64) -> Result<Vec<Change>> {
+pub fn list_changes(c: &Connection, location_id: Option<&str>, session_id: Option<i64>, folder: Option<&str>, limit: i64) -> Result<Vec<Change>> {
     let mut sql = format!("SELECT {CHANGE_COLS} {CHANGE_FROM} WHERE 1=1");
     let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
     if let Some(l) = location_id {
@@ -1036,6 +1067,11 @@ pub fn list_changes(c: &Connection, location_id: Option<&str>, session_id: Optio
     if let Some(s) = session_id {
         sql.push_str(" AND ch.session_id = ?");
         args.push(Box::new(s));
+    }
+    if let Some(f) = folder {
+        // The file itself, or anything below the folder.
+        sql.push_str(" AND (ch.rel_path = ? COLLATE NOCASE OR substr(ch.rel_path, 1, length(?) + 1) = ? || '/' COLLATE NOCASE)");
+        (0..3).for_each(|_| args.push(Box::new(f.to_string())));
     }
     sql.push_str(" ORDER BY ch.id DESC LIMIT ?");
     args.push(Box::new(limit));

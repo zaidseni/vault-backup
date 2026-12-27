@@ -2,7 +2,50 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 
-export type LocationKind = "device" | "staging" | "vault" | "cloud" | "ignored";
+export type LocationKind = "device" | "staging" | "vault" | "cloud" | "ignored" | "computer";
+/** The roles a drive can be given; the computer itself has its own page. */
+export type DriveRole = Exclude<LocationKind, "computer">;
+
+export interface FileSum { files: number; bytes: number }
+export type ComputerStand = "new" | "maybe" | "planned" | "left" | "vault";
+/** Files of a folder by where they stand; `cloud` and `can_free` count some of them again. */
+export type ComputerSums = Record<ComputerStand | "all" | "cloud" | "can_free", FileSum>;
+export interface ComputerPick { location_id: string; rel: string }
+/** A folder of this computer that is looked at. */
+export interface ComputerFolder extends ComputerPick {
+  name: string;
+  path: string;
+  missing: boolean;
+  /** Claude may see it. */
+  claude: boolean;
+  left: boolean;
+  /** The other chosen folder it is in. */
+  inside: string | null;
+  /** The standard folder its files usually belong in. */
+  goes_to: string;
+  sums: ComputerSums;
+}
+export interface ComputerView {
+  folders: ComputerFolder[];
+  location_ids: string[];
+  /** Every file once, however many of the folders it is in. */
+  sums: ComputerSums;
+  looked_at: string | null;
+  never: boolean;
+  trouble: string | null;
+}
+export interface ComputerRow {
+  rel: string;
+  name: string;
+  is_dir: boolean;
+  mtime: number;
+  /** Of a file; empty for a folder. */
+  stand: ComputerStand;
+  /** Where the copies are, or what may be one. */
+  on: string[];
+  left: boolean;
+  sums: ComputerSums;
+}
 
 export interface RoleChange {
   id: number;
@@ -860,6 +903,67 @@ export interface FolderBytes {
   bytes: number;
 }
 
+/** A folder (or file) with one state per file, over all drives. */
+export interface FolderRow {
+  name: string;
+  path: string;
+  is_dir: boolean;
+  files: number;
+  bytes: number;
+  safe: number;
+  new: number;
+  changed: number;
+  open_bytes: number;
+  older: number;
+  going: number;
+  /** Not backed up because the owner said so. */
+  here: number;
+  gone: number;
+  damaged: number;
+  /** Of the new and changed ones, those "Back up" can start. */
+  ready: number;
+  /** This very folder was set to stay where it is. */
+  kept_here: boolean;
+  holders: Holder[];
+  goes_to: Holder[];
+  /** Drives to connect first. */
+  needs: string[];
+}
+
+export interface FolderTree {
+  path: string;
+  sum: FolderRow;
+  rows: FolderRow[];
+  truncated: boolean;
+}
+
+/** Files with a second copy that could go, by the folder of that copy. */
+export interface TwiceRow {
+  folder: string;
+  scope: DedupScope;
+  files: number;
+  bytes: number;
+}
+
+/** What a scan found in one folder of one drive since last time. */
+export interface NewsRow {
+  location_id: string;
+  folder: string;
+  what: "new" | "changed" | "gone" | "moved";
+  files: number;
+  bytes: number;
+  /** Gone: with no other copy on record. New and changed: on no vault yet. */
+  open: number;
+  ready: number;
+  going: number;
+  from: string;
+  /** Moved: files a vault still has in the old folder. */
+  follow: number;
+  places: string[];
+  names: string[];
+  since: string | null;
+}
+
 export interface Misplaced {
   folder: string;
   files: number;
@@ -1088,6 +1192,8 @@ export interface DedupOptions {
 export interface DupPick {
   key: string;
   files?: string[] | null;
+  /** `DupPair.stamp` as shown: refused when the row is another one by now. */
+  stamp?: string | null;
 }
 
 export interface DupType {
@@ -1149,8 +1255,29 @@ export interface DupPair {
   going_to: string | null;
   proposed: number;
   proposed_bytes: number;
+  /** Of those, approved: under way, or waiting for a drive. */
+  approved: number;
   rejected: number;
+  /** Stands for exactly these files. */
+  stamp: string;
   sample: DupSample[];
+}
+
+/** What a "clean up" set going. */
+export interface Cleaning {
+  files: number;
+  bytes: number;
+  /** Drives it is under way on. */
+  started: string[];
+  /** Names of drives that have to be connected first. */
+  missing: string[];
+}
+
+/** A folder whose copies are there on purpose. */
+export interface LeftFolder {
+  location_id: string;
+  name: string;
+  folder: string;
 }
 
 export interface DupReport {
@@ -1267,12 +1394,14 @@ export const api = {
     invoke<string>("start_scan", { locationId, deep, verify }),
   /** The missing files of this report are gone on purpose: scan again and forget them. */
   acceptGone: (locationId: string, stamp: string) => invoke<string>("accept_gone", { locationId, stamp }),
-  listChanges: (locationId?: string | null, sessionId?: number | null, limit = 500) =>
-    invoke<Change[]>("list_changes", { locationId: locationId ?? null, sessionId: sessionId ?? null, limit }),
+  listChanges: (locationId?: string | null, sessionId?: number | null, limit = 500, folder: string | null = null) =>
+    invoke<Change[]>("list_changes", { locationId: locationId ?? null, sessionId: sessionId ?? null, folder, limit }),
   undoChange: (changeId: number) => invoke<string>("undo_change", { changeId }),
   undoSessionPlan: (sessionId: number) => invoke<UndoPlan>("undo_session_plan", { sessionId }),
   undoSession: (sessionId: number) => invoke<UndoReport>("undo_session", { sessionId }),
   changesInTrash: (locationId: string, stamp?: string) => invoke<number>("changes_in_trash", { locationId, stamp: stamp ?? null }),
+  /** Files in a drive's trash that no drive has another copy of, by the record. */
+  lastInTrash: (locationId: string, stamp?: string) => invoke<number>("last_in_trash", { locationId, stamp: stamp ?? null }),
   smartHistory: (locationId: string, limit = 120) => invoke<SmartReading[]>("smart_history", { locationId, limit }),
   listMismatches: (locationId: string) => invoke<Mismatch[]>("list_mismatches", { locationId }),
   listTwins: (locationId: string) => invoke<Twin[]>("list_twins", { locationId }),
@@ -1310,6 +1439,22 @@ export const api = {
   dedupPairs: (opts: DedupOptions, limit = 300) => invoke<DupReport>("dedup_pairs", { opts, limit }),
   dedupFiles: (opts: DedupOptions, key: string, limit = 100_000) => invoke<DupSample[]>("dedup_files", { opts, key, limit }),
   dedupErase: (opts: DedupOptions, picks: DupPick[]) => invoke<number>("dedup_erase", { opts, picks }),
+  /** Compare in full, then move the copies that go to their drive's trash, now or when the drive is back. */
+  dedupClean: (opts: DedupOptions, picks: DupPick[]) => invoke<Cleaning>("dedup_clean", { opts, picks }),
+  dedupBoth: (opts: DedupOptions, picks: DupPick[]) => invoke<number>("dedup_both", { opts, picks }),
+  dedupAgain: (opts: DedupOptions, picks: DupPick[]) => invoke<number>("dedup_again", { opts, picks }),
+  folderTree: (path: string) => invoke<FolderTree>("folder_tree", { path }),
+  folderTwice: () => invoke<TwiceRow[]>("folder_twice"),
+  folderNews: () => invoke<NewsRow[]>("folder_news"),
+  /** Off the list of changes; without a drive all that ask for nothing. */
+  newsSeen: (locationId: string | null, what: string, folder: string) => invoke<number>("news_seen", { locationId, what, folder }),
+  /** With a drive: only what the list of changes showed there ("all": new and changed). */
+  folderBackUp: (path: string, locationId: string | null = null, what: string | null = null) => invoke<Cleaning>("folder_back_up", { path, locationId, what }),
+  folderFollow: (locationId: string, folder: string) => invoke<Cleaning>("folder_follow", { locationId, folder }),
+  folderPutBack: (locationId: string, folder: string) => invoke<Cleaning>("folder_put_back", { locationId, folder }),
+  folderKeepHere: (path: string, on: boolean) => invoke<void>("folder_keep_here", { path, on }),
+  leftFolders: () => invoke<LeftFolder[]>("left_folders"),
+  leaveFolder: (locationId: string, folder: string, on: boolean) => invoke<void>("leave_folder", { locationId, folder, on }),
   versionPairs: (opts: DedupOptions) => invoke<VersionPair[]>("version_pairs", { opts }),
   decideVersions: (opts: DedupOptions, key: string, keep: "newer" | "a" | "b" | "both") => invoke<number>("decide_versions", { opts, key, keep }),
   keepRule: () => invoke<KeepRule>("keep_rule"),
@@ -1331,7 +1476,6 @@ export const api = {
   routineStats: () => invoke<RoutineStats[]>("routine_stats"),
   dismissSuggestion: (id: string) => invoke<void>("dismiss_suggestion", { id }),
   runRoutine: (id: string) => invoke<RuleRun>("run_routine", { id }),
-  approveDevice: (deviceId: string, targetId: string) => invoke<RuleRun>("approve_device", { deviceId, targetId }),
   deviceReport: (deviceId: string) => invoke<DeviceReport>("device_report", { deviceId }),
   driveHistory: (locationId: string, limit = 100) => invoke<DriveEventRow[]>("drive_history", { locationId, limit }),
   startHashCandidates: () => invoke<string>("start_hash_candidates"),
@@ -1423,6 +1567,17 @@ export const api = {
   suggestedFiles: (id: number, limit: number) => invoke<SuggestedFile[]>("suggested_files", { id, limit }),
   answerSuggestion: (id: number, answer: "agree" | "no" | "again") => invoke<SuggestionTaken>("answer_suggestion", { id, answer }),
   claudeState: () => invoke<ClaudeState>("claude_state"),
+  computerView: () => invoke<ComputerView>("computer_view"),
+  computerList: (locationId: string, rel: string) => invoke<ComputerRow[]>("computer_list", { locationId, rel }),
+  /** Names, sizes and dates again; the scans report as any other. */
+  computerLook: () => invoke<void>("computer_look"),
+  computerAddFolder: (path: string) => invoke<void>("computer_add_folder", { path }),
+  computerRemoveFolder: (locationId: string, rel: string) => invoke<void>("computer_remove_folder", { locationId, rel }),
+  computerLetClaude: (locationId: string, rel: string, on: boolean) => invoke<void>("computer_let_claude", { locationId, rel, on }),
+  computerLeave: (picks: ComputerPick[], on: boolean) => invoke<void>("computer_leave", { picks, on }),
+  computerUsualVault: (folder: string) => invoke<string | null>("computer_usual_vault", { folder }),
+  computerBackUp: (picks: ComputerPick[], vaultId: string, folder: string) => invoke<PlannedReport>("computer_back_up", { picks, vaultId, folder }),
+  computerFree: (picks: ComputerPick[]) => invoke<PlannedReport>("computer_free", { picks }),
   onSuggestionsChanged: (cb: () => void): Promise<UnlistenFn> => listen("suggestions-changed", () => cb()),
   onReformatsChanged: (cb: () => void): Promise<UnlistenFn> => listen("reformats-changed", () => cb()),
   onFilesErrors: (cb: (e: FilesErrors) => void): Promise<UnlistenFn> =>

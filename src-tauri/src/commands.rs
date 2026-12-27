@@ -157,6 +157,9 @@ fn add_location_inner(app: &AppHandle, db: &db::Db, name: String, kind: String, 
 pub fn update_location(app: AppHandle, state: State<AppState>, id: String, name: String, kind: String) -> CmdResult<Location> {
     let conn = state.db.conn().map_err(err)?;
     let mut loc = load_location(&conn, &id)?;
+    if loc.kind == roles::COMPUTER {
+        return Err("The folders of this computer are managed on their own page.".to_string());
+    }
     let name = name.trim();
     if name.is_empty() {
         return Err("Give the location a name".to_string());
@@ -498,8 +501,8 @@ pub async fn list_trash(state: State<'_, AppState>, location_id: String) -> CmdR
     let db = state.db.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let conn = db.conn().map_err(err)?;
-        let (_, root) = online_root(&conn, &location_id)?;
-        trash::list(&root).map_err(err)
+        let (loc, _) = online_root(&conn, &location_id)?;
+        trash::of(&loc).map_err(err)
     })
     .await
     .map_err(err)?
@@ -536,9 +539,9 @@ pub async fn purge_trash(app: AppHandle, state: State<'_, AppState>, location_id
     let db = state.db.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let conn = db.conn().map_err(err)?;
-        let (_, root) = online_root(&conn, &location_id)?;
+        let (loc, root) = online_root(&conn, &location_id)?;
         ops::may_change(&app, &root.join(locations::TRASH_DIR))?;
-        trash::purge(&root, base.as_deref(), stamp.as_deref()).map_err(err)
+        trash::purge_of(&loc, base.as_deref(), stamp.as_deref()).map_err(err)
     })
     .await
     .map_err(err)?
@@ -1106,34 +1109,6 @@ pub fn dismiss_suggestion(app: AppHandle, state: State<AppState>, id: String) ->
     Ok(())
 }
 
-/// Approve every copy the planner lined up from one device to one target
-/// (the hierarchy prompt's "copy now" / "stage now") and start applying.
-#[tauri::command(async)]
-pub fn approve_device(app: AppHandle, state: State<AppState>, device_id: String, target_id: String) -> CmdResult<RuleRun> {
-    let conn = state.db.conn().map_err(err)?;
-    let target = load_location(&conn, &target_id)?;
-    let device = load_location(&conn, &device_id)?;
-    let n = crate::rules::approve_device_actions(&conn, &device_id, &target_id, None).map_err(err)?;
-    drop(conn);
-    let mut run = RuleRun { approved: n as i64, target_location_id: Some(target.id.clone()), target_name: Some(target.name.clone()), op_id: None, message: String::new() };
-    if n == 0 {
-        run.message = format!("Nothing new to approve from {} for {}.", device.name, target.name);
-    } else {
-        match ops::start_apply(&app, target.clone()) {
-            Ok(op) => {
-                run.message = format!("Copying {n} files from {} to {}…", device.name, target.name);
-                run.op_id = Some(op);
-            }
-            Err(e) => run.message = format!("{n} files approved for {}; {e}", target.name),
-        }
-    }
-    if let Some(summary) = ops::current_plan(&app) {
-        use tauri::Emitter;
-        let _ = app.emit("plan-updated", &summary);
-    }
-    Ok(run)
-}
-
 #[tauri::command]
 pub async fn device_report(state: State<'_, AppState>, device_id: String) -> CmdResult<DeviceReport> {
     let db = state.db.clone();
@@ -1313,6 +1288,99 @@ pub async fn dedup_keep(app: AppHandle, state: State<'_, AppState>, opts: DedupO
     .map_err(err)?
 }
 
+/// Start approved changes and no others, on the drives that are here. What
+/// needs another drive waits for it like everything approved.
+fn start_these(app: &AppHandle, locs: &[Location], todo: &[Action]) -> CmdResult<Cleaning> {
+    let mut out = Cleaning { files: todo.len() as i64, bytes: todo.iter().map(|a| a.size).sum(), ..Default::default() };
+    let mut by_drive: std::collections::BTreeMap<String, Vec<i64>> = Default::default();
+    for a in todo {
+        let mut here = true;
+        for l in locs.iter().filter(|l| !l.online && (l.id == a.target_location_id || l.id == a.source_location_id)) {
+            here = false;
+            if !out.missing.contains(&l.name) {
+                out.missing.push(l.name.clone());
+            }
+        }
+        if here {
+            by_drive.entry(a.target_location_id.clone()).or_default().push(a.id);
+        }
+    }
+    let mut trouble = None;
+    for (id, ids) in by_drive {
+        let Some(l) = locs.iter().find(|l| l.id == id) else { continue };
+        match crate::ready::start_only(app, l.clone(), ids) {
+            Ok(_) => out.started.push(id),
+            Err(e) => trouble = Some(e),
+        }
+    }
+    if let Some(summary) = ops::current_plan(app) {
+        use tauri::Emitter;
+        let _ = app.emit("plan-updated", &summary);
+    }
+    match trouble {
+        Some(e) if out.started.is_empty() => Err(e),
+        _ => Ok(out),
+    }
+}
+
+/// "Clean up" these rows: compare both copies in full, then the extra ones go
+/// to the trash of their drive. Only these; nothing else that is approved.
+#[tauri::command]
+pub async fn dedup_clean(app: AppHandle, state: State<'_, AppState>, opts: DedupOptions, picks: Vec<DupPick>) -> CmdResult<Cleaning> {
+    let _busy = crate::finish::Busy::hold();
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = db.conn().map_err(err)?;
+        let locs = resolved_locations(&conn).map_err(err)?;
+        let todo = crate::library::dedup_clean(&conn, &opts, &locs, &picks).map_err(err)?;
+        drop(conn);
+        start_these(&app, &locs, &todo)
+    })
+    .await
+    .map_err(err)?
+}
+
+/// Both copies stay, now and later.
+#[tauri::command]
+pub async fn dedup_both(app: AppHandle, state: State<'_, AppState>, opts: DedupOptions, picks: Vec<DupPick>) -> CmdResult<usize> {
+    on_catalog(app, state, move |c| crate::library::dedup_both(c, &opts, &picks)).await
+}
+
+/// Ask about copies again that were to stay both.
+#[tauri::command]
+pub async fn dedup_again(app: AppHandle, state: State<'_, AppState>, opts: DedupOptions, picks: Vec<DupPick>) -> CmdResult<usize> {
+    on_catalog(app, state, move |c| crate::library::dedup_again(c, &opts, &picks)).await
+}
+
+/// Folders of copies made on purpose.
+#[tauri::command(async)]
+pub fn left_folders(state: State<AppState>) -> CmdResult<Vec<LeftFolder>> {
+    let conn = state.db.conn().map_err(err)?;
+    let locs = db::list_locations(&conn).map_err(err)?;
+    let name = |id: &str| locs.iter().find(|l| l.id == id).map(|l| l.name.clone()).unwrap_or_default();
+    Ok(crate::keep::left_folders(&conn).map_err(err)?.into_iter().map(|(location_id, folder)| LeftFolder { name: name(&location_id), location_id, folder }).collect())
+}
+
+#[tauri::command]
+pub async fn leave_folder(app: AppHandle, state: State<'_, AppState>, location_id: String, folder: String, on: bool) -> CmdResult<()> {
+    on_catalog(app, state, move |c| crate::keep::leave_folder(c, &location_id, &folder, on)).await
+}
+
+/// A decision about duplicates, and the plan that follows from it.
+async fn on_catalog<T: Send + 'static>(app: AppHandle, state: State<'_, AppState>, f: impl FnOnce(&rusqlite::Connection) -> anyhow::Result<T> + Send + 'static) -> CmdResult<T> {
+    let _busy = crate::finish::Busy::hold();
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = db.conn().map_err(err)?;
+        let out = f(&conn).map_err(err);
+        drop(conn);
+        ops::rebuild_plan(&app);
+        out
+    })
+    .await
+    .map_err(err)?
+}
+
 /// The room on each vault, with what is on its way there.
 #[tauri::command(async)]
 pub fn drive_rooms(state: State<AppState>) -> CmdResult<Vec<DriveRoom>> {
@@ -1405,23 +1473,23 @@ pub async fn drive_health(state: State<'_, AppState>, location_id: String, smart
 /// The change log: every change the app made, newest first, with whether
 /// each can still be undone (checked on disk for connected drives).
 #[tauri::command]
-pub async fn list_changes(state: State<'_, AppState>, location_id: Option<String>, session_id: Option<i64>, limit: Option<i64>) -> CmdResult<Vec<Change>> {
+pub async fn list_changes(state: State<'_, AppState>, location_id: Option<String>, session_id: Option<i64>, folder: Option<String>, limit: Option<i64>) -> CmdResult<Vec<Change>> {
     let db = state.db.clone();
     tauri::async_runtime::spawn_blocking(move || -> CmdResult<Vec<Change>> {
         let conn = db.conn().map_err(err)?;
-        let mut rows = db::list_changes(&conn, location_id.as_deref(), session_id, limit.unwrap_or(500).clamp(1, 5000)).map_err(err)?;
+        let mut rows = db::list_changes(&conn, location_id.as_deref(), session_id, folder.as_deref(), limit.unwrap_or(500).clamp(1, 5000)).map_err(err)?;
         let disks = locations::list_disks();
         let mut locs = db::list_locations(&conn).map_err(err)?;
         for l in locs.iter_mut() {
             locations::resolve(l, &disks);
         }
         for ch in rows.iter_mut() {
-            crate::undo::annotate(ch, locs.iter().find(|l| l.id == ch.location_id));
+            crate::undo::judge(&conn, &locs, ch).map_err(err)?;
         }
         // Verification mismatches are changes the drive made, logged beside the app's.
         if session_id.is_none() {
             for l in locs.iter().filter(|l| location_id.as_deref().is_none_or(|id| id == l.id)) {
-                for m in db::list_mismatches(&conn, &l.id).map_err(err)? {
+                for m in db::list_mismatches(&conn, &l.id).map_err(err)?.into_iter().filter(|m| folder.as_deref().is_none_or(|f| crate::planned::same_or_below(&m.rel_path, f))) {
                     let mut ch = Change { id: -(rows.len() as i64 + 1), location_id: l.id.clone(), location_name: l.name.clone(), kind: "mismatch".into(), rel_path: m.rel_path, at: m.found_at, reason: "Content no longer matches the checksum on record".into(), ..Default::default() };
                     crate::undo::annotate(&mut ch, Some(l));
                     rows.push(ch);
@@ -1449,7 +1517,8 @@ pub async fn undo_change(app: AppHandle, state: State<'_, AppState>, change_id: 
             return Err("Wait for the running changes on this drive to finish first".to_string());
         }
         let stamp = format!("{}_undo", chrono::Local::now().format("%Y-%m-%d_%H-%M-%S"));
-        let note = crate::undo::undo_one(&conn, &loc, &mut ch, &stamp).map_err(err)?;
+        let locs = resolved_locations(&conn).map_err(err)?;
+        let note = crate::undo::undo_one(&conn, &locs, &mut ch, &stamp).map_err(err)?;
         drop(conn);
         ops::rebuild_plan(&app);
         Ok(note)
@@ -1503,6 +1572,20 @@ pub async fn undo_session(app: AppHandle, state: State<'_, AppState>, session_id
 pub fn changes_in_trash(state: State<AppState>, location_id: String, stamp: Option<String>) -> CmdResult<i64> {
     let conn = state.db.conn().map_err(err)?;
     db::count_changes_in_trash(&conn, &location_id, stamp.as_deref()).map_err(err)
+}
+
+/// Of the files erased into a drive's trash, how many have no other copy on
+/// record any more: emptying the trash would lose them.
+#[tauri::command]
+pub async fn last_in_trash(state: State<'_, AppState>, location_id: String, stamp: Option<String>) -> CmdResult<i64> {
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = db.conn().map_err(err)?;
+        let locs = resolved_locations(&conn).map_err(err)?;
+        crate::undo::last_in_trash(&conn, &locs, &location_id, stamp.as_deref()).map_err(err)
+    })
+    .await
+    .map_err(err)?
 }
 
 /// SMART reads of a drive, oldest first, for the trend sparkline.
@@ -1863,4 +1946,203 @@ mod tests {
         let bad: Vec<&str> = lines.windows(2).filter(|w| w[0].trim() == "#[tauri::command]" && !w[1].contains("async fn")).map(|w| w[1]).collect();
         assert!(bad.is_empty(), "mark these #[tauri::command(async)]: {bad:?}");
     }
+}
+
+// ------------------------------------------------------------ this computer
+
+/// The standard folders of this user, as Windows has them now, and those
+/// with the usual names in the user folder when Windows points elsewhere.
+fn standard_places(app: &AppHandle) -> CmdResult<(std::path::PathBuf, Vec<(String, std::path::PathBuf)>)> {
+    let p = app.path();
+    let home = p.home_dir().map_err(err)?;
+    let known = [("Downloads", p.download_dir()), ("Desktop", p.desktop_dir()), ("Documents", p.document_dir()), ("Pictures", p.picture_dir()), ("Music", p.audio_dir()), ("Videos", p.video_dir())];
+    let mut out: Vec<(String, std::path::PathBuf)> = Vec::new();
+    for (name, dir) in &known {
+        out.extend(dir.as_ref().ok().map(|d| (name.to_string(), d.clone())));
+    }
+    let mut clouds: Vec<std::path::PathBuf> = std::fs::read_dir(&home).map(|d| d.flatten().map(|e| e.path()).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("OneDrive"))).collect()).unwrap_or_default();
+    clouds.extend(["OneDrive", "OneDriveConsumer", "OneDriveCommercial"].iter().filter_map(|v| std::env::var_os(v)).map(Into::into));
+    out.extend(clouds.into_iter().map(|p| (p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "OneDrive".into()), p)));
+    for (name, dir) in &known {
+        let here = home.join(name);
+        // Left behind when the folder moved, to OneDrive as a rule.
+        if dir.as_ref().is_ok_and(|d| !crate::files::starts_with_ci(d, &here)) {
+            out.push((format!("{name} (old place)"), here));
+        }
+    }
+    Ok((home, out))
+}
+
+/// Run something about this computer's folders off the main thread.
+async fn on_computer<T: Send + 'static>(state: State<'_, AppState>, f: impl FnOnce(&mut rusqlite::Connection, Vec<Location>) -> anyhow::Result<T> + Send + 'static) -> CmdResult<T> {
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut conn = db.conn().map_err(err)?;
+        let locs = resolved_locations(&conn).map_err(err)?;
+        f(&mut conn, locs).map_err(err)
+    })
+    .await
+    .map_err(err)?
+}
+
+/// The chosen folders and what is in them; the first call chooses the
+/// standard ones.
+#[tauri::command]
+pub async fn computer_view(app: AppHandle, state: State<'_, AppState>) -> CmdResult<ComputerView> {
+    let (home, standard) = standard_places(&app)?;
+    {
+        let mut conn = state.db.conn().map_err(err)?;
+        let locs = resolved_locations(&conn).map_err(err)?;
+        crate::computer::set_up(&mut conn, &locs, &home, &standard).map_err(err)?;
+    }
+    on_computer(state, |c, locs| crate::computer::view(c, &locs)).await
+}
+
+#[tauri::command]
+pub async fn computer_list(state: State<'_, AppState>, location_id: String, rel: String) -> CmdResult<Vec<ComputerRow>> {
+    on_computer(state, move |c, locs| crate::computer::list(c, &locs, &location_id, &rel)).await
+}
+
+/// Names, sizes and dates again, in every chosen folder.
+#[tauri::command]
+pub async fn computer_look(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
+    let locs = on_computer(state, |_, locs| Ok(locs)).await?;
+    for l in locs.into_iter().filter(|l| l.kind == roles::COMPUTER && l.online) {
+        if !ops::is_running(&app, &format!("scan:{}", l.id)) {
+            ops::start_scan(&app, l, false)?;
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn computer_add_folder(state: State<'_, AppState>, path: String) -> CmdResult<()> {
+    on_computer(state, move |c, locs| crate::computer::add_folder(c, &locs, &path)).await
+}
+
+#[tauri::command]
+pub async fn computer_remove_folder(app: AppHandle, state: State<'_, AppState>, location_id: String, rel: String) -> CmdResult<()> {
+    if ops::is_running(&app, &format!("scan:{location_id}")) || ops::is_running(&app, &format!("apply:{location_id}")) {
+        return Err("Wait until the app is done looking or freeing space here.".to_string());
+    }
+    on_computer(state, move |c, _| crate::computer::remove_folder(c, &location_id, &rel)).await?;
+    ops::rebuild_plan(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn computer_let_claude(state: State<'_, AppState>, location_id: String, rel: String, on: bool) -> CmdResult<()> {
+    on_computer(state, move |c, _| crate::computer::let_claude(c, &location_id, &rel, on)).await
+}
+
+#[tauri::command]
+pub async fn computer_leave(app: AppHandle, state: State<'_, AppState>, picks: Vec<ComputerPick>, on: bool) -> CmdResult<()> {
+    on_computer(state, move |c, locs| crate::computer::leave(c, &locs, &picks, on)).await?;
+    ops::rebuild_plan(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn computer_usual_vault(state: State<'_, AppState>, folder: String) -> CmdResult<Option<String>> {
+    on_computer(state, move |c, locs| crate::computer::usual_vault(c, &locs, &folder)).await
+}
+
+#[tauri::command]
+pub async fn computer_back_up(app: AppHandle, state: State<'_, AppState>, picks: Vec<ComputerPick>, vault_id: String, folder: String) -> CmdResult<PlannedReport> {
+    let _busy = crate::finish::Busy::hold();
+    let r = on_computer(state, move |c, locs| crate::computer::back_up(c, &locs, &picks, &vault_id, &folder)).await?;
+    ops::rebuild_plan(&app);
+    Ok(r)
+}
+
+#[tauri::command]
+pub async fn computer_free(app: AppHandle, state: State<'_, AppState>, picks: Vec<ComputerPick>) -> CmdResult<PlannedReport> {
+    let _busy = crate::finish::Busy::hold();
+    let r = on_computer(state, move |c, locs| crate::computer::free(c, &locs, &picks)).await?;
+    ops::rebuild_plan(&app);
+    Ok(r)
+}
+
+// --------------------------------------------------------------- folders
+
+/// Look something up for the folder pages, off the window's thread.
+async fn folder_look<T: Send + 'static>(state: &State<'_, AppState>, f: impl FnOnce(&rusqlite::Connection, &[Location]) -> anyhow::Result<T> + Send + 'static) -> CmdResult<T> {
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = db.conn().map_err(err)?;
+        let locs = resolved_locations(&conn).map_err(err)?;
+        f(&conn, &locs).map_err(err)
+    })
+    .await
+    .map_err(err)?
+}
+
+/// Approve some work and start what can be started.
+async fn folder_do(app: AppHandle, state: &State<'_, AppState>, f: impl FnOnce(&rusqlite::Connection, &[Location]) -> anyhow::Result<Vec<Action>> + Send + 'static) -> CmdResult<Cleaning> {
+    let _busy = crate::finish::Busy::hold();
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = db.conn().map_err(err)?;
+        let locs = resolved_locations(&conn).map_err(err)?;
+        let todo = f(&conn, &locs).map_err(err)?;
+        drop(conn);
+        start_these(&app, &locs, &todo)
+    })
+    .await
+    .map_err(err)?
+}
+
+/// A folder and what is in it, each with its state over all drives.
+#[tauri::command]
+pub async fn folder_tree(state: State<'_, AppState>, path: String) -> CmdResult<FolderTree> {
+    folder_look(&state, move |c, locs| crate::folders::tree(c, locs, &path)).await
+}
+
+/// Files that are there twice, per folder.
+#[tauri::command]
+pub async fn folder_twice(state: State<'_, AppState>) -> CmdResult<Vec<TwiceRow>> {
+    folder_look(&state, |c, _| crate::folders::twice(c)).await
+}
+
+/// What changed in the folders since last time.
+#[tauri::command]
+pub async fn folder_news(state: State<'_, AppState>) -> CmdResult<Vec<NewsRow>> {
+    folder_look(&state, crate::folders::news_rows).await
+}
+
+/// Take a row off that list, or (no drive) all that ask for nothing.
+#[tauri::command]
+pub async fn news_seen(state: State<'_, AppState>, location_id: Option<String>, what: String, folder: String) -> CmdResult<usize> {
+    folder_look(&state, move |c, _| match &location_id {
+        Some(id) => crate::folders::seen(c, id, &what, &folder),
+        None => crate::folders::seen_all(c),
+    })
+    .await
+}
+
+/// Back up what is new and changed in a folder; with a drive, only what the
+/// list of changes showed for it.
+#[tauri::command]
+pub async fn folder_back_up(app: AppHandle, state: State<'_, AppState>, path: String, location_id: Option<String>, what: Option<String>) -> CmdResult<Cleaning> {
+    folder_do(app, &state, move |c, _| crate::folders::back_up(c, &path, location_id.as_deref().zip(what.as_deref()))).await
+}
+
+/// Files moved on a device move on the vaults too.
+#[tauri::command]
+pub async fn folder_follow(app: AppHandle, state: State<'_, AppState>, location_id: String, folder: String) -> CmdResult<Cleaning> {
+    folder_do(app, &state, move |c, locs| crate::folders::follow(c, locs, &location_id, &folder)).await
+}
+
+/// Files gone from a device are copied back to it.
+#[tauri::command]
+pub async fn folder_put_back(app: AppHandle, state: State<'_, AppState>, location_id: String, folder: String) -> CmdResult<Cleaning> {
+    folder_do(app, &state, move |c, locs| crate::folders::put_back(c, locs, &location_id, &folder)).await
+}
+
+/// This folder stays where it is and is not backed up, or is again.
+#[tauri::command]
+pub async fn folder_keep_here(app: AppHandle, state: State<'_, AppState>, path: String, on: bool) -> CmdResult<()> {
+    folder_look(&state, move |c, locs| crate::folders::keep_here(c, locs, &path, on)).await?;
+    tauri::async_runtime::spawn_blocking(move || ops::rebuild_plan(&app)).await.map_err(err)?;
+    Ok(())
 }

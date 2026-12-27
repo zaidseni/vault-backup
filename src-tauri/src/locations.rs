@@ -126,9 +126,18 @@ pub fn disk_for<'a>(path: &Path, disks: &'a [DiskInfo]) -> Option<&'a DiskInfo> 
     best
 }
 
+/// The path below its drive. The letter it had may belong to no drive now:
+/// that is just when it has to be looked for on the others.
 fn strip_mount(path: &Path, disks: &[DiskInfo]) -> Option<PathBuf> {
-    let d = disk_for(path, disks)?;
-    path.strip_prefix(&d.mount_point).ok().map(Path::to_path_buf)
+    use std::path::{Component, Prefix};
+    if let Some(d) = disk_for(path, disks) {
+        return path.strip_prefix(&d.mount_point).ok().map(Path::to_path_buf);
+    }
+    let mut parts = path.components();
+    match (parts.next(), parts.next()) {
+        (Some(Component::Prefix(p)), Some(Component::RootDir)) if matches!(p.kind(), Prefix::Disk(_)) => Some(parts.as_path().to_path_buf()),
+        _ => None,
+    }
 }
 
 /// Decide whether a location is reachable right now, following it to a new
@@ -137,13 +146,19 @@ fn strip_mount(path: &Path, disks: &[DiskInfo]) -> Option<PathBuf> {
 pub fn resolve(loc: &mut Location, disks: &[DiskInfo]) -> bool {
     let root = PathBuf::from(&loc.root_path);
     let mut changed = false;
+    // Windows' number for the volume there now: another one is another drive,
+    // whatever its letter.
+    let stranger = match (loc.volume_serial.as_deref(), disk_for(&root, disks).and_then(|d| d.volume_serial.as_deref())) {
+        (Some(was), Some(is)) => was != is,
+        _ => false,
+    };
     let mut online = match read_marker(&root) {
         Some(id) => id == loc.id,
         // No marker: trust the bare path only for a location that was
         // registered without one (read-only media, network share). A vault
         // registered with a marker is never confused with a stranger's drive
         // that happens to get its letter.
-        None => !loc.has_marker && root.is_dir(),
+        None => !loc.has_marker && !stranger && root.is_dir(),
     };
     if !online {
         if let Some(rel) = strip_mount(&root, disks) {
@@ -157,18 +172,25 @@ pub fn resolve(loc: &mut Location, disks: &[DiskInfo]) -> bool {
                 }
             }
             // No marker anywhere, but the same volume (Windows' serial from
-            // the last format): the marker was deleted. Take the drive back
-            // and put the marker where it was.
-            if !online && loc.has_marker {
-                if let Some(vs) = loc.volume_serial.as_deref() {
-                    if let Some(d) = disks.iter().find(|d| d.volume_serial.as_deref() == Some(vs)) {
-                        let candidate = Path::new(&d.mount_point).join(&rel);
-                        if candidate.is_dir() && read_marker(&candidate).is_none() && write_marker(&candidate, &loc.id, &loc.name, &loc.kind).is_ok() {
-                            eprintln!("{}: marker was missing, rewritten at {}", loc.name, candidate.display());
-                            loc.root_path = candidate.to_string_lossy().to_string();
-                            online = true;
-                            changed = true;
-                        }
+            // the last format): the marker was deleted, or the drive never
+            // took one. Take it back and put the marker where it was.
+            if let Some(vs) = loc.volume_serial.as_deref().filter(|_| !online) {
+                let mut same = disks.iter().filter(|d| d.volume_serial.as_deref() == Some(vs));
+                // Two with one serial are clones: which is it?
+                if let (Some(d), None) = (same.next(), same.next()) {
+                    let candidate = Path::new(&d.mount_point).join(&rel);
+                    // A device whose "to Backup" was erased is still that device.
+                    let own_folder = loc.kind == crate::roles::DEVICE && candidate.file_name().is_some_and(|n| n.eq_ignore_ascii_case(crate::layout::TO_BACKUP));
+                    // On the computer's own disk a folder that was erased was meant to go.
+                    let own_folder = own_folder && !is_system_drive(&d.mount_point);
+                    if own_folder && candidate.parent().is_some_and(Path::is_dir) && !candidate.exists() {
+                        let _ = std::fs::create_dir(&candidate);
+                    }
+                    if candidate.is_dir() && read_marker(&candidate).is_none() && (loc.kind == crate::roles::COMPUTER || write_marker(&candidate, &loc.id, &loc.name, &loc.kind).is_ok() || !loc.has_marker) {
+                        eprintln!("{}: recognised by its volume at {}", loc.name, candidate.display());
+                        loc.root_path = candidate.to_string_lossy().to_string();
+                        online = true;
+                        changed = true;
                     }
                 }
             }
@@ -195,6 +217,11 @@ pub fn resolve(loc: &mut Location, disks: &[DiskInfo]) -> bool {
     changed
 }
 
+fn is_system_drive(mount: &str) -> bool {
+    let system = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+    mount.trim_end_matches(['\\', '/']).eq_ignore_ascii_case(&system)
+}
+
 /// Ask the shell to eject the medium at `mount_point`: the fallback for a
 /// card in a built-in reader, which has no device of its own to remove
 /// (everything else goes through `eject`).
@@ -219,5 +246,64 @@ pub fn eject(mount_point: &str) -> Result<()> {
         Some(2) => anyhow::bail!("drive not found"),
         Some(3) => anyhow::bail!("the drive is still in use"),
         _ => anyhow::bail!("{}", String::from_utf8_lossy(&out.stderr).trim()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn disk(mount: &Path, serial: &str) -> DiskInfo {
+        DiskInfo { mount_point: mount.to_string_lossy().into(), volume_serial: Some(serial.into()), ..Default::default() }
+    }
+
+    /// The letter a device had last time belongs to nothing now.
+    #[test]
+    fn a_device_is_known_again_on_another_letter() {
+        let dir = std::env::temp_dir().join(format!("vault-backup-letter-{}", uuid::Uuid::new_v4()));
+        let here = dir.join("card");
+        let root = here.join("to Backup");
+        std::fs::create_dir_all(&root).unwrap();
+        let was = |has_marker: bool| Location { id: "cam".into(), name: "Camera".into(), kind: "device".into(), root_path: r"Q:\to Backup".into(), has_marker, volume_serial: Some("1234-ABCD".into()), ..Default::default() };
+        let known = |l: &Location| l.online && Path::new(&l.root_path) == root;
+
+        write_marker(&root, "cam", "Camera", "device").unwrap();
+        let mut l = was(true);
+        assert!(resolve(&mut l, &[disk(&here, "OTHER")]) && known(&l), "by its marker: {}", l.root_path);
+        // Without the marker, by the volume it is.
+        std::fs::remove_file(root.join(MARKER)).unwrap();
+        let mut l = was(true);
+        resolve(&mut l, &[disk(&here, "OTHER")]);
+        assert!(!l.online, "another drive is not taken for it");
+        resolve(&mut l, &[disk(&here, "1234-ABCD")]);
+        assert!(known(&l) && read_marker(&root).as_deref() == Some("cam"));
+        // Without the whole folder.
+        std::fs::remove_dir_all(&root).unwrap();
+        let mut l = was(false);
+        resolve(&mut l, &[disk(&here, "1234-ABCD")]);
+        assert!(known(&l) && read_marker(&root).as_deref() == Some("cam"));
+        // Clones, and a folder of another registration, are left alone.
+        std::fs::remove_dir_all(&root).unwrap();
+        let mut l = was(true);
+        resolve(&mut l, &[disk(&here, "1234-ABCD"), disk(&dir, "1234-ABCD")]);
+        assert!(!l.online && !root.exists());
+        std::fs::create_dir_all(&root).unwrap();
+        write_marker(&root, "someone else", "Other", "device").unwrap();
+        resolve(&mut l, &[disk(&here, "1234-ABCD")]);
+        assert!(!l.online && read_marker(&root).as_deref() == Some("someone else"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_computers_own_disk_is_told_from_the_others() {
+        let system = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+        assert!(is_system_drive(&format!("{system}\\")) && !is_system_drive(r"Q:\") && !is_system_drive(&format!("{system}\\card")));
+    }
+
+    #[test]
+    fn a_vault_at_the_root_of_a_drive_is_looked_for_everywhere() {
+        assert_eq!(strip_mount(Path::new(r"Q:\"), &[]), Some(PathBuf::new()));
+        assert_eq!(strip_mount(Path::new(r"Q:\to Backup"), &[]), Some(PathBuf::from("to Backup")));
+        assert_eq!(strip_mount(Path::new(r"\\server\share\x"), &[]), None);
     }
 }

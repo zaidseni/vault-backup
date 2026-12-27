@@ -50,13 +50,20 @@ fn plain(path: &str) -> String {
 fn guarded(db: &Db) -> Result<Connection> {
     let c = db.conn()?;
     let hide: Vec<(String, String)> = hidden(&db::all_settings(&c)?)?.into_iter().map(|h| (h.location_id, plain(&h.folder))).collect();
-    let any = !hide.is_empty();
+    // This computer's folders are hidden until the owner allows them.
+    let may = crate::computer::claude_may_see(&c)?;
+    let any = !hide.is_empty() || !may.is_empty();
     c.create_scalar_function("claude_sees", 2, FunctionFlags::SQLITE_UTF8, move |x| {
         let (id, rel) = (x.get_raw(0).as_str().unwrap_or(""), x.get_raw(1).as_str().unwrap_or(""));
-        if !hide.iter().any(|(i, _)| i == id) {
+        let only = may.get(id);
+        if only.is_none() && !hide.iter().any(|(i, _)| i == id) {
             return Ok(true);
         }
         let rel = plain(rel);
+        // Of folders in one another the innermost has the say.
+        if only.is_some_and(|f| !f.iter().filter(|(f, _)| is_below(&rel, f)).max_by_key(|(f, _)| f.len()).is_some_and(|(_, on)| *on)) {
+            return Ok(false);
+        }
         Ok(!hide.iter().any(|(i, f)| i == id && is_below(&rel, f)))
     })?;
     if any {
@@ -189,7 +196,8 @@ fn answer(c: &Connection, locs: &[Location], what: &str, args: &Map<String, Valu
     let locs = {
         // A drive that is hidden as a whole, or ignored, is not there.
         let hide = hidden(&db::all_settings(c)?)?;
-        shown = locs.iter().filter(|l| l.kind != crate::roles::IGNORED && !hide.iter().any(|h| h.location_id == l.id && plain(&h.folder).is_empty())).cloned().collect();
+        let may = crate::computer::claude_may_see(c)?;
+        shown = locs.iter().filter(|l| l.kind != crate::roles::IGNORED && may.get(&l.id).is_none_or(|f| f.iter().any(|(_, on)| *on)) && !hide.iter().any(|h| h.location_id == l.id && plain(&h.folder).is_empty())).cloned().collect();
         &shown[..]
     };
     let read = |v: Value| Ok((v, false));

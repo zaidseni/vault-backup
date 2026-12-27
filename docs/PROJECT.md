@@ -73,8 +73,8 @@ vault B:\Pictures\x.jpg          <- copied in a backup session, verified by chec
 
 ## 5. Rules the app never breaks
 
-1. **Approval first.** No copy, replace, erase or move on a vault or staging drive without the user approving that change (individually or "approve all" for a listed set).
-2. **No silent deletion.** Erase = move to the drive's trash folder. The planner never deletes from a device; only a move the user plans by hand takes the original off it, into that drive's trash. A duplicate goes only after both copies were read in full and match, with both drives connected. A vault cannot be registered inside another, where a file would be its own copy.
+1. **Approval first.** No copy, replace, erase or move on a vault or staging drive without the user approving that change (individually or "approve all" for a listed set). *Clean up* on Find → Duplicates is such an approval, for the files on that card: they are compared and moved to the trash there and then, or when the drive is back.
+2. **No silent deletion.** Erase = move to the drive's trash folder. The planner never deletes from a device; only a move the user plans by hand takes the original off it, into that drive's trash. A duplicate goes only after both copies were read in full and match, with both drives connected; both are read from their disks every time, whatever is on record about them, and one that reads differently is reported and costs nothing. *Clean up* covers exactly the files the card showed: if they changed since, it does nothing and shows them anew. An undo never puts the last copy of a file into the trash (a copy counts when its checksum matches or, where none is known, its size and date, and it is not known to be damaged), and before a trash is emptied the app says how many files in it have no other copy on record. A vault cannot be registered inside another, where a file would be its own copy.
 3. **An approval is for the file as it was.** Size, date and checksum are kept with it. A file that changed since is asked about again; one that is gone is not acted on.
 4. **Verify before trusting.** A copy is complete only when the destination's checksum matches the source. Until then the source copy is not released.
 5. **Never prune on a bad scan.** A scan that finds nothing, or far fewer files than the record (less than half), is treated as a drive problem: the record is kept and the scan is flagged. If the files are gone because the owner moved or erased them, they say so on the drive's page, which shows what is gone, what is elsewhere and what has no other copy on record. That covers exactly the files shown: a new scan has to miss the same ones, with the drive's marker present, every folder read and none of the files answering by name (`gone.rs`).
@@ -84,6 +84,7 @@ vault B:\Pictures\x.jpg          <- copied in a backup session, verified by chec
 9. **The catalog is a cache.** If it is lost or damaged, drives are recognised again from their markers and rescanned. Nothing on any drive depends on the catalog. The one exception lasts as long as a format does: which file waits where is noted there (the files themselves lie in plain folders with a note beside them).
 10. **No format while a file is only there.** A registered drive is wiped only when every file on it has a checked copy on another drive, looked at again right before (below).
 11. **Claude suggests, the owner decides.** The connection for Claude (off until switched on) can read the record and store suggestions, nothing else. A suggestion becomes a change only when the owner agrees in the window, and is checked again then (`docs/DESIGN-v7-claude.md`).
+12. **On this computer nothing happens by itself.** The owner's own folders are looked at by name, size and date only; nothing in them is sorted, planned, read or fetched from the cloud until the owner picks it (`docs/DESIGN-v8-computer.md`).
 
 ## 6. Schedule and recommendations
 
@@ -103,7 +104,7 @@ There is no automatic backup run. The app keeps the log and **recommends**.
 | Event | Reaction |
 |---|---|
 | Unknown drive appears | Prompt for role. |
-| Device connects | Layout check inside `to Backup`; offer a scan, or scan at once when approved work waits for it. |
+| Device connects | Layout check inside `to Backup`; quick scan; *Home* shows by folder what changed since last time. |
 | Change inside a connected device's `to Backup` | Rescan that folder after changes settle; recompute pending changes. |
 | Staging drive connects | Layout check; scan; show what is waiting to go in and out. |
 | Vault connects | Layout check; scan; recompute; then one notice (below). |
@@ -157,6 +158,8 @@ For two copies of the same file, the first of these that decides (`keep.rs`):
 
 From 3 on it is the app's recommendation, the default of the *Keep on* menu.
 
+Two copies the owner keeps both of, by folder or by file, stay whichever of them the rule would keep, and neither goes for the sake of a third copy. A folder that is left alone stays out of all of this, of routines too, and a copy on its way that would have led to an erase there is called off.
+
 Changing a choice withdraws open erases the other way round, so the two sides never erase each other's copy. What is known of two copies is always shown: **identical** (checksums match), **likely the same** (size, start and end match; read in full before an erase) or **different versions** (never proposed, never part of "approve all"). A file that turns up where a planned copy should go takes its own click too.
 
 **Keep on a drive that has no copy yet** (`keep_on.rs`): the files are copied there first, to the same path, if they fit by the space on record less what is already planned to go there. What goes to a trash frees nothing until the trash is emptied, so it does not count. Until the new copy has arrived and was read back, no erase of the old ones exists. Then the approval of the copy covers them: on drives that are here and scanned they go at once, elsewhere they wait, approved. Each is still compared in full first. A place taken by another file is never touched; those files stay as they were. If the file got there some other way, the erases are asked about.
@@ -205,6 +208,8 @@ Changing a choice withdraws open erases the other way round, so the two sides ne
 | `engine`, `stream`, `lanes`, `meter` | The one copy engine for changes, manual jobs and the copier; copying a large file while hashing it; the queue per disk; speed and time left. |
 | `drives`, `reformat`, `worker` | Label, check, convert and format; bringing a drive's files to safety and back around a format; the administrator process, which asks every guard again. |
 | `claude`, `suggest` | The connection for Claude: a helper, a private pipe and a closed list of requests; what it suggests, checked when made and when agreed to. |
+| `folders`, `news` | One tree over all drives with one state per file, by the planner's own record and rule; what changed between two connections; the steps offered for a folder, which approve the planner's changes for the files that were counted. |
+| `computer` | The computer's own folders: which are looked at, where each file stands, what was picked, left or freed. |
 | `schedule` (new) | Computes the next recommendation date, builds the recommendation, raises notifications. |
 | `sessions` (new) | Backup session log. |
 | `db` | SQLite catalog, schema migrations, integrity check and quarantine. |
@@ -216,12 +221,13 @@ Why Rust + Tauri: file hashing and walking millions of files need native speed a
 
 | Page | Purpose |
 |---|---|
-| **Overview** | Next recommendation date; "what a backup session needs now": which vault, which device or staging drive, how many files and bytes; drives connected; last sessions. |
+| **Home** | *Your files*: what changed since last time, then the tree of folders with state, where each is kept and one next step; a search box; the drives as chips below. The same menu on every folder on every page. |
 | **Drives & vaults** | Every known drive with role, online status, free space, last scan, last session; change role; scan; check folders; name, check, type and format; safe disconnect. |
-| **Pending changes** | One list for all drives, one row per folder with every drive it is on. *Keep on* picks the drive that keeps it (the recommended one by default, another vault with what it would leave free, or all of them); approve / reject / undo; apply with progress. |
+| **Back up** | What Claude suggests, what is ready or running, the folders that need something, where new files go. Folded below, *Every change*: one list for all drives, one row per folder with every drive it is on. *Keep on* picks the drive that keeps it (the recommended one by default, another vault with what it would leave free, or all of them); approve / reject / undo; apply with progress. |
+| **This computer** | Downloads, Desktop, Documents and the other chosen folders, with what of them is not on a vault; tick, then *Back up*, *Leave it here* or *Free*. |
 | **Sessions** (new) | History of backup sessions and the Sunday recommendations. |
 | **Catalog** | Search across all records, online or not: "where is this file?" |
-| **Duplicates** | Same content across and within drives, one short line per pair of folders; a click brings the whole paths and the files. Filters (kind, type, size, date, drive, folder, match, asked) and ticks on rows or single files say what the bar acts on; an erase asked for there never covers a file the filters hide. The same *Keep on* menu per row and for the ticked ones. |
+| **Duplicates** | Files that are there twice, a card for each two folders: what stays (green), what goes to the trash (red). *Clean up* does it on the spot, *Swap* keeps the other one, *Keep both* is remembered and can be said for a whole folder; *Undo* right after it, and the trash can be emptied there. Small ones are drawn together. Filters, which copy stays, cleaning up everything shown and the folders left alone are behind *More options*; a clean up never covers a file the filters hide. |
 | **Settings** (new) | Schedule, start with Windows, trash retention, exclusions. |
 
 **What runs** is shown the same way everywhere (`components/Work.tsx`): a strip under every page with speed, time left, the file at hand, pause and stop, and what waits and for which drive. It stays in view under the copier and is left out only on *Running now*, which shows the same cards.
@@ -237,8 +243,12 @@ Prompts (modal, one at a time): new drive role, scan now, what the connected dri
 - `scans`: location, started, finished, files, bytes, deep, status, error.
 - `actions` (pending changes): kind, target location, target path, source location, source path, reason, status, decided at, result, error, what is known of the two files, and the size, date and checksum of both when it was approved.
 - `keep_pairs`: two folders and the one that keeps its copies.
-- `keep_files`: the same file by file; `fetch` while the copy that stays has yet to be made.
+- `keep_both`: two folders whose copies both stay, or one folder that is left alone altogether.
+- `keep_files`: the same file by file; `fetch` is 1 while the copy that stays has yet to be made, 2 when both stay.
+- `news`: what the last scan found new, changed, moved or gone, until it is seen or the next connection.
+- `trashed_sums`: the checksum of what went to a trash, to tell what emptying it would lose.
 - `suggestions`, `suggestion_files`: what Claude suggests, with both files of each pair as they were; and the answer.
+- `computer_folders`, `computer_left`, `cloud_only`: the folders of this computer that are looked at and whether Claude may see them; what stays here; which files are only in the cloud.
 - `reformats`, `reformat_files`: a format that is not over: the drive, its old and new serial number, where its files wait and how far it is; one row per file with size, date, checksum and place. The rows of files go when it is over.
 - `sessions` (new): vault, started, finished, copied, replaced, erased, bytes, failures.
 - `schedule` (new): rule (1st and 3rd Sunday), last recommendation, last dismissed.
@@ -256,7 +266,7 @@ Prompts (modal, one at a time): new drive role, scan now, what the connected dri
 | A format goes wrong half-way (power, cable, refused prompt, a drive that dies) | Every file is on the other drive, checked, before the format, and stays there until it is back and checked. The job goes on where it was, on every page; the files can also be left where they are. |
 | Accidental erase approval | Erase is a move to the vault's trash; trash is listed and restorable; purge is a separate explicit action. |
 | Catalog damaged or lost | Integrity check at startup; damaged file moved aside; drives re-adopted from markers; everything rescannable. |
-| Drive letters change | Markers identify drives, not letters; a run also holds on to the volume serial numbers it started with, so a drive that takes a letter meanwhile is never written to. |
+| Drive letters change | Markers identify drives, not letters: a drive is looked for on every letter, also when its old one is gone. If the marker or the whole `to Backup` folder was erased, the volume's serial number tells which drive it is; two volumes with the same number are asked about. A drive that seems new gets a second look before the question what it is; a run also holds on to the volume serial numbers it started with, so a drive that takes a letter meanwhile is never written to. |
 | Long paths, reserved names, case differences | Long-path aware APIs; case-insensitive comparison on Windows; names that cannot exist on the destination are reported, not silently renamed. |
 | Two files in one folder whose names differ only in capitals | Paths compare without case, so one record cannot stand for both. A scan lists them apart; nothing is copied, replaced or erased under either name until one is renamed (`twins.rs`). |
 | A slow, sleeping or busy drive freezes the window | No command runs on the window's own thread (a test holds this); the question which disk is behind which letter, seconds long, is answered from the last answer and renewed in the background; long lists draw only the rows in view; a part that cannot be drawn says so instead of blanking the window. |

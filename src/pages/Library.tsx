@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
-import { api, errorText, type DriveSpace, type FolderView, type LibNode, type LocationKind, type RoutineInput, type SpaceReport } from "../api";
+import { api, errorText, type DriveSpace, type FolderRow, type FolderView, type LibNode, type LocationKind, type RoutineInput, type SpaceReport } from "../api";
 import { formatBytes, formatCount, formatMtime } from "../format";
-import { locationById, type Store } from "../store";
+import { findOn, locationById, type Store } from "../store";
+import { States, useCatalogKey, useFolderSteps, useTwice, type FolderSteps, type Twice } from "../components/folders";
 import { Empty, Help, KindBadge, OnlineDot, PageHead, Safe } from "../components/ui";
 import Files from "./Files";
 import Duplicates, { openWith } from "./Duplicates";
@@ -23,7 +24,8 @@ function sourcePath(store: Store, n: LibNode): string | null {
 
 /** Find: a search across every drive first, then the tree, what fills each vault, and duplicates. The copier opens as a sheet. */
 export default function Library({ store }: { store: Store }) {
-  const [tab, setTab] = useState<Tab>("search");
+  const [given] = useState(() => findOn.take());
+  const [tab, setTab] = useState<Tab>(given?.tab ?? "search");
   const [path, setPath] = useState("");
   /** The copier sheet: null closed, else the paths it opens with (empty: browse freely). */
   const [copy, setCopy] = useState<string[] | null>(null);
@@ -35,7 +37,13 @@ export default function Library({ store }: { store: Store }) {
     return () => window.removeEventListener("vb:find", onFind);
   }, []);
 
-  // Opened from Home's protection bars.
+  useEffect(() => {
+    const go = () => { const g = findOn.take(); if (g) setTab(g.tab); };
+    window.addEventListener("vb:find-on", go);
+    return () => window.removeEventListener("vb:find-on", go);
+  }, []);
+
+  // Opened on a folder from another page.
   useEffect(() => {
     if (store.focusPath !== null) {
       setPath(store.focusPath);
@@ -51,7 +59,7 @@ export default function Library({ store }: { store: Store }) {
     <div className="page">
       <PageHead
         title="Find"
-        help={<>Every file the app has scanned, whatever drive holds it, including drives that are unplugged right now. <b>Search</b> looks across all of them at once; <b>Browse</b> is the same files as one tree with where each folder lives and how well it is protected; <b>Space</b> shows what fills each vault and what would free room; <b>Duplicates</b> finds the same content twice and asks for the extra copies to be erased through Back up. <b>Copy to…</b> on a selection opens the copier with it. {formatCount(total)} files on record.</>}
+        help={<>Every file the app has scanned, whatever drive holds it, including drives that are unplugged right now. <b>Search</b> looks across all of them at once; <b>Browse</b> is the same files as one tree with where each folder lives and how well it is protected; <b>Space</b> shows what fills each vault and what would free room; <b>Duplicates</b> finds files that are there twice and cleans up the extra copies. <b>Copy to…</b> on a selection opens the copier with it. {formatCount(total)} files on record.</>}
       >
         <div className="segmented">
           <button className={tab === "search" ? "active" : ""} onClick={() => setTab("search")}>Search</button>
@@ -67,7 +75,7 @@ export default function Library({ store }: { store: Store }) {
       {total === 0 ? (
         <Empty title="Nothing on record yet">Run a scan on a drive under <b>Drives</b> and its files will show up here.</Empty>
       ) : tab === "search" ? (
-        <Search store={store} onOpen={(p) => { setPath(p); setTab("browse"); }} onCopy={(paths) => setCopy(paths)} />
+        <Search store={store} first={given?.query ?? ""} onOpen={(p) => { setPath(p); setTab("browse"); }} onCopy={(paths) => setCopy(paths)} />
       ) : tab === "browse" ? (
         <Browse store={store} path={path} setPath={setPath} onDups={(prefix) => { openWith({ folder: prefix || null }); setTab("dups"); }} onCopy={(paths) => setCopy(paths)} />
       ) : tab === "space" ? (
@@ -82,8 +90,8 @@ export default function Library({ store }: { store: Store }) {
 // ------------------------------------------------------------------ search
 
 /** The first thing Find shows: one box across every drive, drive chips to narrow, results with where each file is and a Copy to… on the selection. */
-function Search({ store, onOpen, onCopy }: { store: Store; onOpen: (folder: string) => void; onCopy: (paths: string[]) => void }) {
-  const [query, setQuery] = useState("");
+function Search({ store, first, onOpen, onCopy }: { store: Store; first: string; onOpen: (folder: string) => void; onCopy: (paths: string[]) => void }) {
+  const [query, setQuery] = useState(first);
   const [results, setResults] = useState<LibNode[] | null>(null);
   const [searching, setSearching] = useState(false);
   const [filters, setFilters] = useState<Filters>(NO_FILTERS);
@@ -269,6 +277,18 @@ function Browse({ store, path, setPath, onDups, onCopy }: { store: Store; path: 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [path]);
 
+  // The same state and menu a folder has on Home.
+  const [again, setAgain] = useState(0);
+  const steps = useFolderSteps(store, () => setAgain((n) => n + 1));
+  const [stand, setStand] = useState<Record<string, FolderRow>>({});
+  const twice = useTwice(store);
+  const fresh = useCatalogKey(store);
+  useEffect(() => {
+    let old = false;
+    api.folderTree(path).then((t) => { if (!old) setStand(Object.fromEntries([t.sum, ...t.rows].map((r) => [r.path.toLowerCase(), r]))); }).catch(() => { if (!old) setStand({}); });
+    return () => { old = true; };
+  }, [path, fresh, again]);
+
   const view = views[path];
   const toggle = (p: string) => {
     setOpen((o) => {
@@ -286,6 +306,7 @@ function Browse({ store, path, setPath, onDups, onCopy }: { store: Store; path: 
 
   return (
     <div className="lib">
+      {steps.menu}
       <aside className="tree">
         <TreeNode name="Everything" path="" views={views} open={open} toggle={toggle} current={path} select={setPath} />
       </aside>
@@ -305,6 +326,16 @@ function Browse({ store, path, setPath, onDups, onCopy }: { store: Store; path: 
         {error && <div className="small warn">{error}</div>}
 
         {view && <FolderHead store={store} view={view} onDups={onDups} onCopy={onCopy} />}
+        {path !== "" && stand[path.toLowerCase()] && (() => {
+          const r = stand[path.toLowerCase()], two = twice(path), next = steps.next(r, two);
+          return (
+            <div className="row">
+              <States row={r} twice={two} />
+              {next && <button className="btn btn-sm" disabled={steps.busy} title={next.title} onClick={next.run}>{next.label}</button>}
+              <button className="btn btn-sm btn-ghost fo-more" title="More" aria-label={`More for ${r.name}`} onClick={(e) => steps.openMenu(e, r, two, undefined, e.currentTarget.getBoundingClientRect())}>⋯</button>
+            </div>
+          );
+        })()}
 
         {view && rows.length > 0 && (
           <table className="table compact lib-table">
@@ -314,14 +345,13 @@ function Browse({ store, path, setPath, onDups, onCopy }: { store: Store; path: 
                 <th className="right">Size</th>
                 <th className="right">Files</th>
                 <th>Where</th>
-                <th>Protected</th>
-                <th>Checksum</th>
+                <th>State</th>
                 <th>Modified</th>
               </tr>
             </thead>
             <tbody>
               {rows.map((n) => (
-                <Row key={`${n.is_dir ? "d" : "f"}:${n.path}`} n={n} store={store} open={() => setPath(n.is_dir ? n.path : parentOf(n.path))} onCopy={onCopy} onDups={onDups} />
+                <Row key={`${n.is_dir ? "d" : "f"}:${n.path}`} n={n} store={store} open={() => setPath(n.is_dir ? n.path : parentOf(n.path))} onCopy={onCopy} row={stand[n.path.toLowerCase()]} twice={twice(n.path, n.is_dir)} steps={steps} />
               ))}
             </tbody>
           </table>
@@ -437,19 +467,14 @@ function FolderHead({ store, view, onDups, onCopy }: { store: Store; view: Folde
   );
 }
 
-function Row({ n, store, open, onCopy, onDups }: { n: LibNode; store: Store; open: () => void; onCopy: (paths: string[]) => void; onDups: (prefix: string) => void }) {
-  const ctx = useContextMenu();
-  const prot = n.on_vault === 0 ? "no" : n.in_cloud === n.files ? "vault + cloud" : n.on_vault === n.files ? (n.in_cloud > 0 ? "vault, some in cloud" : "vault") : "partly";
-  const protClass = n.on_vault === 0 ? "warn" : n.on_vault === n.files ? "ok" : "";
-  const sum = n.hashed === 0 ? "–" : n.hashed === n.files ? "✓" : `${Math.round((100 * n.hashed) / n.files)}%`;
+function Row({ n, store, open, onCopy, row, twice, steps }: { n: LibNode; store: Store; open: () => void; onCopy: (paths: string[]) => void; row?: FolderRow; twice: Twice; steps: FolderSteps }) {
+  const sum = n.hashed === 0 ? "none" : n.hashed === n.files ? "yes" : `${Math.round((100 * n.hashed) / n.files)}%`;
   return (
-    <tr className={`pick ${n.is_dir ? "lib-dir" : ""}`} onDoubleClick={open} onContextMenu={(e) => ctx.open(e, [
+    <tr className={`pick ${n.is_dir ? "lib-dir" : ""}`} onDoubleClick={open} onContextMenu={(e) => row && steps.openMenu(e, row, twice, [
       { label: n.is_dir ? "Open" : "Show in its folder", primary: true, onClick: open },
       { label: "Copy to…", onClick: () => { const p = sourcePath(store, n); if (p) onCopy([p]); } },
-      ...(n.is_dir ? ["-" as const, { label: "Duplicates in here", onClick: () => onDups(n.path) }] : []),
     ])}>
       <td className="lib-name">
-        {ctx.menu}
         <button className="link-btn" onClick={open} title={n.is_dir ? "Open folder" : "Show in its folder"}>
           <span className="muted">{n.is_dir ? "▸ " : ""}</span>{n.name}
         </button>
@@ -468,9 +493,8 @@ function Row({ n, store, open, onCopy, onDups }: { n: LibNode; store: Store; ope
           );
         })}
       </td>
-      <td className={`nowrap small ${protClass}`}>{prot}</td>
-      <td className="nowrap small muted">{sum}</td>
-      <td className="nowrap small muted">{formatMtime(n.mtime)}</td>
+      <td>{row && <States row={row} twice={twice} />}</td>
+      <td className="nowrap small muted" title={`${formatMtime(n.mtime)}\nChecksum on record: ${sum}`}>{formatMtime(n.mtime).split(",")[0]}</td>
     </tr>
   );
 }

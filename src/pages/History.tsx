@@ -2,7 +2,7 @@ import { Fragment, useEffect, useMemo, useState } from "react";
 import { confirm } from "@tauri-apps/plugin-dialog";
 import { api, errorText, type Change, type Session } from "../api";
 import { actionLabel, formatBytes, formatCount, formatDate } from "../format";
-import { type Page, type Store } from "../store";
+import { type Page, historyOf, type Store } from "../store";
 import { FinishButton } from "../components/Finish";
 import { Empty, Help, PageHead } from "../components/ui";
 import { WorkList } from "../components/Work";
@@ -203,14 +203,15 @@ function ChangeLog({ store }: { store: Store }) {
   const [drive, setDrive] = useState<string>("");
   const [kind, setKind] = useState<string>("");
   const [session, setSession] = useState<number | null>(() => sessionFilter.take());
+  const [folder, setFolder] = useState<string | null>(() => historyOf.take());
   const [onlyUndoable, setOnlyUndoable] = useState(false);
   const [busy, setBusy] = useState<number | null>(null);
   const [reload, setReload] = useState(0);
   const refreshKey = store.plan?.done ?? 0;
   useEffect(() => {
-    api.listChanges(drive || null, session, 1000).then(setChanges).catch((e) => { store.toast(errorText(e), "error"); setChanges([]); });
+    api.listChanges(drive || null, session, 1000, folder).then(setChanges).catch((e) => { store.toast(errorText(e), "error"); setChanges([]); });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [drive, session, refreshKey, reload]);
+  }, [drive, session, folder, refreshKey, reload]);
 
   const shown = useMemo(() => (changes ?? []).filter((c) => (!kind || c.kind === kind) && (!onlyUndoable || c.undo === "ready")), [changes, kind, onlyUndoable]);
   const undo = async (c: Change) => {
@@ -225,7 +226,7 @@ function ChangeLog({ store }: { store: Store }) {
       setBusy(null);
     }
   };
-  const drives = store.locations.filter((l) => l.kind !== "device");
+  const drives = [...store.locations, ...store.computers].filter((l) => l.kind !== "device");
   const sorter = useSort("changes", { col: "when", dir: -1 });
   const sorted = sortBy(shown, sorter.sort, { when: (c) => c.at, drive: (c) => c.location_name, what: (c) => c.kind, file: (c) => c.rel_path, size: (c) => c.size ?? 0 });
   return (
@@ -247,12 +248,13 @@ function ChangeLog({ store }: { store: Store }) {
             <option value="mismatch">Changed on the drive</option>
           </select>
           <label className="check nowrap"><input type="checkbox" checked={onlyUndoable} onChange={(e) => setOnlyUndoable(e.target.checked)} /> Still undoable</label>
+          {folder != null && <button className="btn btn-sm btn-ghost" title="Show all folders" onClick={() => setFolder(null)}>{folder} ×</button>}
           {session != null && <button className="btn btn-sm btn-ghost" onClick={() => setSession(null)}>Session {session} × </button>}
           <Help>Every change the app made to a file, newest first. Undo puts back what a replace or erase displaced (from the drive's trash) or moves a copied file to the trash. An undo is itself a change in the log. "Gone" means the trash that held the file was emptied; "Changed on the drive" rows are verification mismatches, which the drive made and only another copy can undo.</Help>
         </div>
       </div>
       {changes && changes.length === 0 && (
-        <Empty title="No changes yet">Every copy, replacement, erasure or release lands here, with its undo.</Empty>
+        <Empty title={folder != null ? `No changes in ${folder}` : "No changes yet"}>Every copy, replacement, erasure or release lands here, with its undo.</Empty>
       )}
       {changes && changes.length > 0 && shown.length === 0 && <div className="small muted">Nothing matches these filters.</div>}
       {shown.length > 0 && (

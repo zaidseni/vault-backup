@@ -546,6 +546,17 @@ pub fn notify_unseen(app: &AppHandle, title: &str, body: &str) {
 /// `connected` is when the drive came, and `None` for one that was already
 /// here: only then is an unfinished copy on it sure to be a leftover.
 pub fn on_attached(app: &AppHandle, loc: &Location, connected: Option<std::time::SystemTime>) -> Option<LayoutReport> {
+    // This computer is always here. Nothing is written, sorted or cleaned in
+    // the owner's folders; they are looked at when approved work needs it.
+    if loc.kind == crate::roles::COMPUTER {
+        if connected.is_some() && app.try_state::<AppState>().and_then(|s| s.db.conn().ok()).and_then(|c| crate::approvals::has_work(&c, &loc.id).ok()).unwrap_or(false) {
+            crate::ready::came(&loc.id);
+            if start_scan(app, loc.clone(), false).is_err() && !is_running(app, &format!("scan:{}", loc.id)) {
+                crate::ready::listed(app, &loc.id);
+            }
+        }
+        return None;
+    }
     let root = std::path::Path::new(&loc.root_path);
     // It waits for its files: nothing is tidied, scanned or sorted yet.
     if crate::reformat::files_are_away(root) {

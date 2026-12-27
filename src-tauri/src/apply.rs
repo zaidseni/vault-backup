@@ -86,6 +86,8 @@ struct Tagged {
     size: i64,
     mtime: i64,
     source: Seen,
+    /// Its content was only in the cloud before the copy.
+    cloud: bool,
 }
 
 /// Held from the last look at a kept copy until the other one is in the
@@ -108,6 +110,10 @@ fn on_disk(conn: &rusqlite::Connection, loc: &Location, rel: &str) -> Result<Opt
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(anyhow!("{rel} on {} cannot be read: {e}", loc.name)),
     }
+}
+
+fn in_cloud(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|md| crate::computer::is_cloud_only(&md))
 }
 
 /// Nothing moved between the check and the act?
@@ -187,23 +193,23 @@ fn here(places: &engine::Places, a: &Location, b: &Location) -> Result<()> {
     }
 }
 
-/// The checksum of a file as it is now: the one on record while size and
-/// date still match and no verify has disputed it, else a full read (which
-/// then goes into the record).
-fn checksum_now(conn: &rusqlite::Connection, loc: &Location, rel: &str, cancel: &AtomicBool, pause: &AtomicBool, tell: &mut dyn FnMut(i64)) -> Result<String> {
+/// The checksum of a copy, read from the disk now. The one on record says
+/// what the file was; a disk can lose bytes and keep the date, and so can a
+/// program that writes into it (an encrypted container does).
+fn checksum_read(conn: &rusqlite::Connection, loc: &Location, rel: &str, cancel: &AtomicBool, pause: &AtomicBool, tell: &mut dyn FnMut(i64)) -> Result<String> {
     let path = Path::new(&loc.root_path).join(rel);
     let md = fs::metadata(&path)?;
     let (size, mtime) = (md.len() as i64, mtime_secs(&md));
-    let record = db::get_file(conn, &loc.id, rel)?.filter(|(s, m, _)| *s == size && (m - mtime).abs() <= engine::MTIME_TOLERANCE);
-    let disputed = db::has_mismatch(conn, &loc.id, rel)?;
-    if let Some((_, _, Some(hash))) = &record {
-        if !disputed {
-            return Ok(hash.clone());
-        }
-    }
     let hash = engine::hash_path_telling(&path, cancel, pause, tell)?;
-    if let Some((s, m, None)) = record {
-        db::save_sums(conn, &loc.id, rel, s, m, Some(&hash), None)?;
+    if let Some((_, _, known)) = db::get_file(conn, &loc.id, rel)?.filter(|(s, m, _)| *s == size && (m - mtime).abs() <= engine::MTIME_TOLERANCE) {
+        match known {
+            None => db::save_sums(conn, &loc.id, rel, size, mtime, Some(&hash), None)?,
+            Some(was) if was != hash => {
+                db::upsert_mismatch(conn, &loc.id, rel, &was, &hash)?;
+                return Err(fault("different", format!("the copy on {} does not read as it did when it was written; it may be damaged, or was changed with its date kept. Nothing erased", loc.name)).into());
+            }
+            Some(_) => {}
+        }
     }
     Ok(hash)
 }
@@ -214,7 +220,7 @@ fn checksum_now(conn: &rusqlite::Connection, loc: &Location, rel: &str, cancel: 
 fn check_same_content(conn: &rusqlite::Connection, a: &Action, target: &Location, keeper: &Location, cancel: &AtomicBool, pause: &AtomicBool, tell: &mut dyn FnMut(i64)) -> Result<()> {
     let len = |l: &Location, rel: &str| fs::metadata(Path::new(&l.root_path).join(rel)).map(|m| m.len());
     let same = len(keeper, &a.source_rel)? == len(target, &a.target_rel)?
-        && checksum_now(conn, keeper, &a.source_rel, cancel, pause, tell)? == checksum_now(conn, target, &a.target_rel, cancel, pause, tell)?;
+        && checksum_read(conn, keeper, &a.source_rel, cancel, pause, tell)? == checksum_read(conn, target, &a.target_rel, cancel, pause, tell)?;
     if !same {
         return Err(fault("different", format!("not a duplicate: the copy on {} has different content; nothing erased", keeper.name)).into());
     }
@@ -239,7 +245,11 @@ fn erase(conn: &rusqlite::Connection, places: &engine::Places, a: &Action, targe
         still(conn, keeper, &a.source_rel, kept)?;
     }
     here(places, target, keeper.unwrap_or(target))?;
+    let hash = db::get_file(conn, &target.id, &a.target_rel)?.and_then(|r| r.2);
     move_to_trash(Path::new(&target.root_path), &a.target_rel, stamp)?;
+    if let Some(h) = hash {
+        db::note_trashed(conn, &target.id, stamp, &a.target_rel, &h)?;
+    }
     db::delete_file(conn, &target.id, &a.target_rel)
 }
 
@@ -413,6 +423,10 @@ fn apply_inner(
                 return Err(f.into());
             }
             if erases {
+                // Comparing would fetch it, and it takes no room as it is.
+                if vault.kind == crate::roles::COMPUTER && in_cloud(&root.join(&a.target_rel)) {
+                    return Err(fault("gone", "the file is only in the cloud now and takes no room on this computer").into());
+                }
                 prog.step = "comparing".to_string();
                 let gone = target.ok_or_else(|| anyhow!("the file is no longer there"))?;
                 app.apply(prog);
@@ -468,11 +482,19 @@ fn apply_inner(
                 crate::trash::mark_planner_batch(root, &stamp);
                 planner_batch_marked = true;
             }
+            let cloud = src.kind == crate::roles::COMPUTER && in_cloud(&Path::new(&src.root_path).join(&a.source_rel));
             let check = {
                 let (looks, a, src, vault, source) = (looks.clone(), a.clone(), src.clone(), vault.clone(), source.clone());
                 engine::Check(Arc::new(move || {
-                    let conn = looks.lock().unwrap_or_else(|e| e.into_inner());
-                    unchanged(&conn, &a, &src, &vault, &source, target.as_ref())
+                    {
+                        let conn = looks.lock().unwrap_or_else(|e| e.into_inner());
+                        unchanged(&conn, &a, &src, &vault, &source, target.as_ref())?;
+                    }
+                    let root = Path::new(&src.root_path);
+                    if cloud && in_cloud(&root.join(&a.source_rel)) && !crate::computer::room_for(engine::free_space(root), source.size) {
+                        return Err(Waiting("more free space on this computer, to fetch it from the cloud".into()).into());
+                    }
+                    Ok(())
                 }))
             };
             // Old copies go for the sake of this one: it is read back too.
@@ -487,7 +509,7 @@ fn apply_inner(
                 mtime: source.mtime,
                 known_hash: source.hash.clone(),
                 on_existing: OnExisting::Trash { root: root.to_path_buf(), stamp: stamp.clone() },
-                tag: Tagged { source_id: src.id.clone(), size: source.size, mtime: source.mtime, source, action: a.clone() },
+                tag: Tagged { source_id: src.id.clone(), size: source.size, mtime: source.mtime, source, cloud, action: a.clone() },
             });
             Ok(None) // decided when the copy finishes
         })();
@@ -528,6 +550,12 @@ fn apply_inner(
                     if c.replaced {
                         // What a plan displaced is purged by hand only.
                         crate::trash::mark_planner_batch(root, &stamp);
+                    }
+                    if o.tag.cloud {
+                        // As it was: OneDrive may let go of the content again.
+                        if let Err(e) = crate::computer::hand_back(&o.src) {
+                            eprintln!("{}: stays downloaded: {e}", o.src.display());
+                        }
                     }
                     let hash = c.hash.as_deref();
                     db::upsert_file(&conn, &vault.id, &a.target_rel, o.tag.size, o.tag.mtime, hash, &seen)

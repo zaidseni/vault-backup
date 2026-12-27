@@ -14,6 +14,9 @@ pub const STAGING: &str = "staging";
 pub const VAULT: &str = "vault";
 pub const CLOUD: &str = "cloud";
 pub const IGNORED: &str = "ignored";
+/// The computer the app runs on (see `computer`). Not one of the roles a
+/// drive can be given, so it is not in `ALL`.
+pub const COMPUTER: &str = "computer";
 pub const ALL: [&str; 5] = [DEVICE, STAGING, VAULT, CLOUD, IGNORED];
 
 pub fn is_valid(kind: &str) -> bool {
@@ -26,10 +29,10 @@ pub fn normalise(kind: &str) -> &str {
 }
 
 /// Roles the app scans by itself when the drive connects, never with full
-/// checksums: those take hours and are asked for or scheduled. Devices are
-/// asked first, ignored drives never.
+/// checksums: those take hours and are asked for or scheduled. Ignored drives
+/// never.
 pub fn auto_scan(kind: &str) -> bool {
-    matches!(kind, VAULT | STAGING | CLOUD)
+    matches!(kind, DEVICE | VAULT | STAGING | CLOUD)
 }
 
 /// Roles whose folder is watched for changes while connected.
@@ -95,6 +98,9 @@ pub fn change_role(conn: &Connection, loc: &Location, new_kind: &str) -> Result<
     }
     if loc.kind == new_kind {
         return Ok(RoleChanged { location: loc.clone(), records_reset: false });
+    }
+    if loc.kind == COMPUTER {
+        bail!("The folders of this computer have no other role.");
     }
     let old_root = PathBuf::from(&loc.root_path);
     let new_root = layout::location_root_for(new_kind, &base_of(loc));

@@ -4608,6 +4608,7 @@ dependencies = [
  "blake3",
  "chrono",
  "globset",
+ "icu_normalizer",
  "notify",
  "rayon",
  "rusqlite",

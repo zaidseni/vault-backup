@@ -132,7 +132,7 @@ export default function Files({ store }: { store: Store }) {
   const plan = store.plan;
   const nWait = plan ? plan.approved + plan.scheduled + plan.void : 0;
   const ideas = store.suggestions.filter((s) => s.status === "open").length;
-  const total = store.locations.reduce((a, l) => a + l.file_count, 0);
+  const total = [...store.locations, ...store.computers].reduce((a, l) => a + l.file_count, 0);
   const known = store.locations.filter((l) => l.kind !== "ignored");
 
   const chips: { k: FileFilter; label: string; n?: number; title?: string; always?: boolean }[] = [
@@ -148,7 +148,7 @@ export default function Files({ store }: { store: Store }) {
   const pick = (k: FileFilter) => { if (k === "twice" && filter !== "twice") openWith({}, twice("").scope); store.show({ filter: k, query: "", path: null, ...(k === "all" || k === "not" ? {} : { place: null }) }); };
 
   let body;
-  if (searching) body = <Results store={store} query={query} filters={drive && filters.drives.length === 0 ? { ...filters, drives: [drive.id] } : filters} onOpen={(p) => store.show({ filter: "all", place: null, query: "", path: p || null })} onCopy={setCopy} />;
+  if (searching) body = <Results store={store} query={query} filters={drive && filters.drives.length === 0 ? { ...filters, drives: [drive.id] } : filters} onQuery={setQuery} onOpen={(p) => store.show({ filter: "all", place: null, query: "", path: p || null })} onCopy={setCopy} />;
   else if (place === PC) body = <Computer store={store} />;
   else if (place === NEW_DRIVE) body = <AddDrive store={store} />;
   else if (filter === "wait") body = <Scheduled store={store} />;
@@ -226,7 +226,7 @@ export default function Files({ store }: { store: Store }) {
     <>
       {steps.menu}
       <Top title={title}>
-        <FindBar query={query} setQuery={setQuery} filters={filters} setFilters={setFilters} drives={known} total={drive ? drive.file_count : total} focus={query !== ""} />
+        <FindBar query={query} setQuery={setQuery} filters={filters} setFilters={setFilters} drives={known} computers={drive ? undefined : store.computers} total={drive ? drive.file_count : total} focus={query !== ""} />
       </Top>
       <div className="v-body">
         {listed && !searching && (

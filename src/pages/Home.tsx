@@ -222,7 +222,7 @@ function Have({ board, store }: { board: Board; store: Store }) {
   const kinds = board.kinds.filter((k) => size(k) > 0).sort((a, b) => size(b) - size(a));
   const most = Math.max(1, ...kinds.map(size));
   const here = kinds.some((k) => k.here.bytes > 0);
-  const show = (k: Family) => store.show({ filter: "all", place: null, path: null, query: "", filters: { ...NO_FILTERS, kinds: [k] } });
+  const show = (k: Family) => store.show({ filter: "all", place: null, path: null, query: "", filters: { ...NO_FILTERS, kinds: [k], noPc: true } });
   return (
     <div className="v-card v-box">
       <h3>What you have <span>{formatBytes(kinds.reduce((n, k) => n + size(k), 0))}</span></h3>

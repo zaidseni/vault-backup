@@ -5,6 +5,7 @@
 use crate::keep::{self, compare, parent, Copy, Keep, Proof};
 use crate::keep_on::{keep_on, Group, To};
 use crate::models::*;
+use crate::search::{natural, order_key, Folded, Nearest, Words};
 use crate::{db, layout, roles};
 use anyhow::Result;
 use rusqlite::{params, Connection};
@@ -291,17 +292,14 @@ pub fn folder_view(conn: &Connection, path: &str, limit: usize) -> Result<Folder
     Ok(FolderView { path, summary, families: fam_list, children, truncated })
 }
 
-/// Search by name or folder across every drive; one row per distinct path.
-pub fn search(conn: &Connection, query: &str, filter: &SearchFilter, limit: usize) -> Result<Vec<LibNode>> {
-    let mut sql = String::from(
+/// Which files a search reads: the conditions the record itself can check.
+fn search_sql(filter: &SearchFilter) -> (String, Vec<Box<dyn rusqlite::ToSql>>) {
+    let mut sql = format!(
         "SELECT f.rel_path, f.location_id, l.kind, f.size, f.mtime, f.hash FROM files f JOIN locations l ON l.id = f.location_id
-         WHERE l.kind IN ('vault','staging','device','cloud')",
+         WHERE l.kind IN ('vault','staging','device','cloud'{})",
+        if filter.skip_computer { "" } else { ",'computer'" }
     );
     let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
-    for term in query.split_whitespace() {
-        sql.push_str(" AND f.rel_path LIKE ? ESCAPE '\\'");
-        args.push(Box::new(format!("%{}%", like_escape(term))));
-    }
     if let Some(folder) = filter.folder.as_deref().filter(|f| !f.is_empty()) {
         sql.push_str(" AND f.rel_path LIKE ? ESCAPE '\\'");
         args.push(Box::new(format!("{}/%", like_escape(folder))));
@@ -330,41 +328,141 @@ pub fn search(conn: &Connection, query: &str, filter: &SearchFilter, limit: usiz
         sql.push_str(" AND f.size <= ?");
         args.push(Box::new(b));
     }
-    sql.push_str(" ORDER BY f.rel_path");
+    (sql, args)
+}
+
+/// Every file the filter lets through, one after the other.
+fn each_named(conn: &Connection, filter: &SearchFilter, mut with: impl FnMut(&str, &rusqlite::Row) -> rusqlite::Result<()>) -> Result<()> {
+    let (sql, args) = search_sql(filter);
     let mut st = conn.prepare(&sql)?;
-    // The kind is read off the name, so it is checked here; rows are read
-    // until enough matched (every copy of a path counts towards the cap).
-    let cap = limit * 4;
-    let mut rows: Vec<Raw> = Vec::new();
-    let mut it = st.query_map(rusqlite::params_from_iter(args.iter().map(|a| a.as_ref())), |r| {
-        Ok(Raw { rel: r.get(0)?, location_id: r.get(1)?, kind: r.get(2)?, size: r.get(3)?, mtime: r.get(4)?, hash: r.get(5)? })
+    let mut rows = st.query(rusqlite::params_from_iter(args.iter().map(|a| a.as_ref())))?;
+    while let Some(r) = rows.next()? {
+        let rel = r.get_ref(0)?.as_str()?;
+        // The kind is read off the name, so it is checked here.
+        if !filter.families.is_empty() && !filter.families.iter().any(|f| f == family(leaf(rel))) {
+            continue;
+        }
+        if !filter.extensions.is_empty() && !filter.extensions.contains(&ext(rel)) {
+            continue;
+        }
+        with(rel, r)?;
+    }
+    Ok(())
+}
+
+/// A path found, with what the order needs to know of it.
+struct Hit {
+    path: PathAgg,
+    computer: bool,
+    fit: u32,
+    /// What the chosen column says, and the whole path for what is equal.
+    text: String,
+    number: i64,
+    key: String,
+}
+
+/// Search by name or folder across every drive and this computer: the files
+/// that fit best first (or in the order of a column), one row per path. A
+/// file on the computer is a row of its own, also where a drive has the same
+/// path: only a look at the computer says whether the two are the same.
+pub fn search(conn: &Connection, query: &str, filter: &SearchFilter, sort: &SearchSort, limit: usize) -> Result<SearchResult> {
+    let words = Words::read(query);
+    let (mut rows, mut here): (Vec<Raw>, Vec<Raw>) = Default::default();
+    let mut fits: HashMap<String, u32> = HashMap::new();
+    let mut f = Folded::default();
+    each_named(conn, filter, |rel, r| {
+        f.set(rel);
+        let Some(fit) = words.fit(&f) else { return Ok(()) };
+        let row = Raw { rel: rel.to_string(), location_id: r.get(1)?, kind: r.get(2)?, size: r.get(3)?, mtime: r.get(4)?, hash: r.get(5)? };
+        if !words.is_empty() {
+            fits.insert(norm(rel).to_lowercase(), fit);
+        }
+        if row.kind == roles::COMPUTER { here.push(row) } else { rows.push(row) }
+        Ok(())
     })?;
-    while let Some(row) = it.next() {
-        let row = row?;
-        if !filter.families.is_empty() && !filter.families.iter().any(|f| f == family(leaf(&row.rel))) {
-            continue;
-        }
-        if !filter.extensions.is_empty() && !filter.extensions.contains(&ext(&row.rel)) {
-            continue;
-        }
-        rows.push(row);
-        if rows.len() >= cap {
-            break;
+
+    let mut on_computer: HashMap<String, Vec<Raw>> = HashMap::new();
+    for r in here {
+        on_computer.entry(r.location_id.clone()).or_default().push(r);
+    }
+    let names: HashMap<String, String> = db::list_locations(conn)?.into_iter().map(|l| (l.id, l.name)).collect();
+    let by = sort.col.as_str();
+    let mut hits: Vec<Hit> = Vec::new();
+    let found = std::iter::once((false, rows)).chain(on_computer.into_values().map(|r| (true, r)));
+    for (computer, rows) in found {
+        hits.extend(aggregate(rows).into_iter().map(|(low, path)| {
+            let text = match by {
+                "name" => order_key(leaf(&path.display)),
+                "folder" => order_key(path.display.rfind('/').map_or("", |i| &path.display[..i])),
+                "where" => order_key(&path.holders.iter().filter_map(|(id, _)| names.get(id)).map(String::as_str).collect::<Vec<_>>().join(",")),
+                _ => String::new(),
+            };
+            let number = match by {
+                "size" => path.size,
+                "mtime" => path.mtime,
+                "prot" => i64::from(path.on_vault) + 2 * i64::from(path.on_vault && path.on_cloud),
+                _ => 0,
+            };
+            Hit { fit: fits.get(&low).copied().unwrap_or(0), key: order_key(&path.display), text, number, computer, path }
+        }));
+    }
+    let total = hits.len();
+    let order = |a: &Hit, b: &Hit| {
+        // Without a column: what fits best. Empty ones stay last either way.
+        let c = b.fit.cmp(&a.fit).then(a.text.is_empty().cmp(&b.text.is_empty()));
+        let column = natural(&a.text, &b.text).then(a.number.cmp(&b.number));
+        let c = match by {
+            "" => c,
+            _ => a.text.is_empty().cmp(&b.text.is_empty()).then(if sort.down { column.reverse() } else { column }),
+        };
+        c.then_with(|| natural(&a.key, &b.key)).then_with(|| a.path.display.cmp(&b.path.display)).then(a.computer.cmp(&b.computer)).then_with(|| a.path.holders.cmp(&b.path.holders))
+    };
+    if hits.len() > limit {
+        hits.select_nth_unstable_by(limit, order);
+        hits.truncate(limit);
+    }
+    hits.sort_unstable_by(order);
+
+    let mut nodes: Vec<LibNode> = Vec::new();
+    let mut by_path: HashMap<String, PathAgg> = HashMap::new();
+    let mut computer: Vec<bool> = Vec::new();
+    for h in hits {
+        let rel = h.path.display.clone();
+        let mut n = LibNode { name: leaf(&rel).to_string(), path: rel.clone(), is_dir: false, family: family(leaf(&rel)).into(), ..Default::default() };
+        add_path(&mut n, &h.path);
+        nodes.push(n);
+        computer.push(h.computer);
+        if !h.computer {
+            by_path.insert(rel.to_lowercase(), h.path);
         }
     }
-    let by_path = aggregate(rows);
-    let mut nodes: Vec<LibNode> = by_path
-        .values()
-        .map(|p| {
-            let mut n = LibNode { name: p.display.clone(), path: p.display.clone(), is_dir: false, family: family(leaf(&p.display)).into(), ..Default::default() };
-            add_path(&mut n, p);
-            n
+    attach_extra_copies(conn, &mut nodes, &by_path)?;
+    let rows = nodes
+        .into_iter()
+        .zip(computer)
+        .map(|(node, computer)| {
+            f.set(&node.path);
+            // A file here says nothing about the copies of the same path on a drive.
+            let node = if computer { LibNode { extra_copies: 0, ..node } } else { node };
+            SearchRow { marks: words.marks(&f), computer, node }
         })
         .collect();
-    nodes.sort_by(|a, b| a.path.to_lowercase().cmp(&b.path.to_lowercase()));
-    nodes.truncate(limit);
-    attach_extra_copies(conn, &mut nodes, &by_path)?;
-    Ok(nodes)
+    let instead = if total == 0 && !words.is_empty() { nearest(conn, query, &words, filter)? } else { None };
+    Ok(SearchResult { rows, total, instead })
+}
+
+/// The same search with each word that is nowhere put right, when that finds something.
+fn nearest(conn: &Connection, query: &str, words: &Words, filter: &SearchFilter) -> Result<Option<Instead>> {
+    let mut near = Nearest::new(words);
+    let mut f = Folded::default();
+    each_named(conn, filter, |rel, _| {
+        f.set(rel);
+        near.add(rel, &f);
+        Ok(())
+    })?;
+    let Some(query) = near.instead(query) else { return Ok(None) };
+    let found = search(conn, &query, filter, &SearchSort::default(), 1)?;
+    Ok((found.total > 0).then_some(Instead { query, files: found.total }))
 }
 
 // ------------------------------------------------------------------- space
@@ -1239,6 +1337,92 @@ mod tests {
         let a = deep.children.iter().find(|n| n.name == "a.jpg").unwrap();
         assert_eq!(a.extra_copies, 1, "the other vault's copy counts, the phone's does not");
         assert_eq!(a.hashed, 1);
+    }
+
+    fn names(r: &SearchResult) -> Vec<&str> {
+        r.rows.iter().map(|n| n.node.path.as_str()).collect()
+    }
+
+    #[test]
+    fn search_puts_the_best_first_and_sorts_all_of_it() {
+        let dbh = fresh_db("s");
+        let c = dbh.conn().unwrap();
+        for (id, kind) in [("va", "vault"), ("vb", "vault"), ("ph", "device"), ("no", "ignored")] {
+            db::insert_location(&c, &loc(id, kind)).unwrap();
+        }
+        seed(&c, "va", "Love/10.mp3", 1, 1, None);
+        seed(&c, "va", "Love/2.mp3", 1, 2, None);
+        seed(&c, "va", "Music/Gloves.mp3", 9, 3, None);
+        seed(&c, "va", "Videos/Love Song.mp4", 5, 4, Some("h"));
+        seed(&c, "vb", "Videos/Love Song.mp4", 5, 4, Some("h"));
+        seed(&c, "ph", "videos/love song.mp4", 5, 4, None);
+        seed(&c, "no", "Love/left out.mp3", 5, 4, None);
+        let all = SearchFilter::default();
+        let best = SearchSort::default();
+        let r = search(&c, "LOVE", &all, &best, 100).unwrap();
+        assert_eq!(names(&r)[1..], ["Music/Gloves.mp3", "Love/2.mp3", "Love/10.mp3"], "then part of a name, then the folder, numbers by value");
+        assert!(names(&r)[0].eq_ignore_ascii_case("Videos/Love Song.mp4"));
+        assert_eq!((r.total, r.rows[0].node.holders.len(), r.rows[0].node.extra_copies), (4, 3, 1), "one row for a path on three drives");
+        assert_eq!((r.rows[0].node.name.len(), r.rows[0].marks.clone()), (13, vec![(7, 11)]), "the name alone; the marks are those of the path");
+        assert!(r.instead.is_none());
+
+        // A column sorts everything found, and what is cut off comes after that.
+        let by = |col: &str, down| SearchSort { col: col.into(), down };
+        let two = |s| names(&search(&c, "love", &all, &s, 2).unwrap()).iter().map(|p| leaf(p).to_lowercase()).collect::<Vec<_>>();
+        assert_eq!(two(by("size", true)), ["gloves.mp3", "love song.mp4"]);
+        assert_eq!(two(by("mtime", false)), ["10.mp3", "2.mp3"]);
+        assert_eq!(two(by("name", false)), ["2.mp3", "10.mp3"]);
+        assert_eq!(two(by("name", true)), ["love song.mp4", "gloves.mp3"]);
+        assert_eq!(two(by("folder", true))[1], "gloves.mp3");
+        assert_eq!(search(&c, "love", &all, &by("size", true), 2).unwrap().total, 4, "all are counted");
+
+        // Filters alone list what they let through.
+        let mp3 = SearchFilter { extensions: vec!["mp3".into()], ..Default::default() };
+        assert_eq!(names(&search(&c, "", &mp3, &best, 9).unwrap()), ["Love/2.mp3", "Love/10.mp3", "Music/Gloves.mp3"]);
+        assert_eq!(names(&search(&c, "-love", &mp3, &best, 9).unwrap()).len(), 0);
+        assert_eq!(names(&search(&c, "love", &SearchFilter { location_ids: vec!["ph".into()], ..Default::default() }, &best, 9).unwrap()).len(), 1);
+    }
+
+    #[test]
+    fn search_shows_the_files_of_this_computer_apart() {
+        let dbh = fresh_db("pc");
+        let c = dbh.conn().unwrap();
+        for (id, kind) in [("va", "vault"), ("pc", "computer")] {
+            db::insert_location(&c, &loc(id, kind)).unwrap();
+        }
+        seed(&c, "va", "Documents/Passport.pdf", 10, 1, Some("h"));
+        seed(&c, "pc", "Documents/Passport.pdf", 99, 2, None); // the same path, another file
+        seed(&c, "pc", "Downloads/passport scan.pdf", 5, 3, None);
+        let best = SearchSort::default();
+        let all = search(&c, "passport", &SearchFilter::default(), &best, 9).unwrap();
+        assert_eq!(all.rows.iter().map(|r| (r.computer, r.node.bytes, r.node.on_vault)).collect::<Vec<_>>(), [(false, 10, 1), (true, 99, 0), (true, 5, 0)]);
+        let drives = search(&c, "passport", &SearchFilter { skip_computer: true, ..Default::default() }, &best, 9).unwrap();
+        assert_eq!((drives.total, drives.rows[0].computer), (1, false));
+        let pc = search(&c, "passport", &SearchFilter { location_ids: vec!["pc".into()], ..Default::default() }, &best, 9).unwrap();
+        assert_eq!(pc.total, 2);
+
+        // Nothing found: a near spelling, with how many it finds under the same filter.
+        let r = search(&c, "passaport", &SearchFilter::default(), &best, 9).unwrap();
+        let i = r.instead.unwrap();
+        assert_eq!((r.total, i.query.as_str(), i.files), (0, "passport", 3));
+        assert!(search(&c, "passaport", &SearchFilter { extensions: vec!["jpg".into()], ..Default::default() }, &best, 9).unwrap().instead.is_none());
+        assert!(search(&c, "zzzz", &SearchFilter::default(), &best, 9).unwrap().instead.is_none());
+    }
+
+    /// Manual: `VB_DB_COPY=<folder with a copy of vault-backup.sqlite> VB_WORDS="a|b" cargo test --release -- --ignored diag_search --nocapture`
+    #[test]
+    #[ignore]
+    fn diag_search_real_copy() {
+        let Ok(dir) = std::env::var("VB_DB_COPY") else { return };
+        let c = Connection::open_with_flags(std::path::Path::new(&dir).join("vault-backup.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        for q in std::env::var("VB_WORDS").unwrap_or_default().split('|') {
+            for (what, sort) in [("best", SearchSort::default()), ("name", SearchSort { col: "name".into(), down: false })] {
+                let t = std::time::Instant::now();
+                let r = search(&c, q, &SearchFilter::default(), &sort, 1000).unwrap();
+                let pc = r.rows.iter().filter(|x| x.computer).count();
+                eprintln!("{q:20} {what}: {:6} found, {pc:4} of {} shown on the computer, {:4} ms {:?}", r.total, r.rows.len(), t.elapsed().as_millis(), r.instead);
+            }
+        }
     }
 
     #[test]

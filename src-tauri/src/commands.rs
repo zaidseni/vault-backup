@@ -1193,15 +1193,15 @@ pub async fn library_folder(state: State<'_, AppState>, path: String, limit: Opt
 }
 
 #[tauri::command]
-pub async fn library_search(state: State<'_, AppState>, query: String, filter: Option<SearchFilter>, limit: Option<usize>) -> CmdResult<Vec<LibNode>> {
+pub async fn library_search(state: State<'_, AppState>, query: String, filter: Option<SearchFilter>, sort: Option<SearchSort>, limit: Option<usize>) -> CmdResult<SearchResult> {
     let filter = filter.unwrap_or_default();
     if query.trim().is_empty() && filter.is_empty() {
-        return Ok(Vec::new());
+        return Ok(SearchResult::default());
     }
     let db = state.db.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let conn = db.conn().map_err(err)?;
-        crate::library::search(&conn, &query, &filter, limit.unwrap_or(500).clamp(10, 5000)).map_err(err)
+        crate::library::search(&conn, &query, &filter, &sort.unwrap_or_default(), limit.unwrap_or(500).clamp(10, 5000)).map_err(err)
     })
     .await
     .map_err(err)?

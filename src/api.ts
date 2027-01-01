@@ -1147,6 +1147,26 @@ export interface SearchFilter {
   older_days?: number | null;
   min_bytes?: number | null;
   max_bytes?: number | null;
+  /** Leave out the files on this computer. */
+  skip_computer?: boolean;
+}
+
+/** The column files found are ordered by; "" is the best fit first. */
+export interface SearchSort { col: string; down: boolean }
+
+/** One file a search found. */
+export interface SearchRow extends LibNode {
+  /** The letters of `path` that were searched for: from, up to. */
+  marks: [number, number][];
+  /** A file on this computer, not on a drive. */
+  computer: boolean;
+}
+
+export interface SearchResult {
+  rows: SearchRow[];
+  total: number;
+  /** Nothing was found, and a near spelling finds something. */
+  instead: { query: string; files: number } | null;
 }
 
 export interface RoutineTemplate {
@@ -1492,7 +1512,7 @@ export const api = {
       limit,
     }),
   libraryFolder: (path: string, limit = 2000) => invoke<FolderView>("library_folder", { path, limit }),
-  librarySearch: (query: string, filter: SearchFilter = {}, limit = 500) => invoke<LibNode[]>("library_search", { query, filter, limit }),
+  librarySearch: (query: string, filter: SearchFilter = {}, sort: SearchSort = { col: "", down: false }, limit = 500) => invoke<SearchResult>("library_search", { query, filter, sort, limit }),
   spaceReport: () => invoke<SpaceReport>("space_report"),
   dedupPairs: (opts: DedupOptions, limit = 300) => invoke<DupReport>("dedup_pairs", { opts, limit }),
   dedupFiles: (opts: DedupOptions, key: string, limit = 100_000) => invoke<DupSample[]>("dedup_files", { opts, key, limit }),

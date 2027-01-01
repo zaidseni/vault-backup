@@ -153,6 +153,7 @@ impl Args<'_> {
                 older_days: self.int("not_changed_for_days")?,
                 min_bytes: mb("min_mb")?,
                 max_bytes: mb("max_mb")?,
+                ..Default::default()
             },
             ..Default::default()
         })

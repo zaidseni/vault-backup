@@ -54,6 +54,7 @@ mod routines;
 mod rules;
 mod scan;
 mod schedule;
+mod search;
 mod stream;
 mod suggest;
 mod sync;

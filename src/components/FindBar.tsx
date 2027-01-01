@@ -22,12 +22,14 @@ export interface Filters {
   /** Duplicates only: how sure the match is, and what was decided. */
   proof: "same" | "likely" | null;
   state: "new" | "asked" | "kept" | null;
+  /** Without the files on this computer. */
+  noPc: boolean;
 }
-export const NO_FILTERS: Filters = { drives: [], kinds: [], days: null, minBytes: null, folder: null, exts: [], older: null, maxBytes: null, proof: null, state: null };
+export const NO_FILTERS: Filters = { drives: [], kinds: [], days: null, minBytes: null, folder: null, exts: [], older: null, maxBytes: null, proof: null, state: null, noPc: false };
 const PROOF_LABEL = { same: "Identical", likely: "Only likely" } as const;
 const STATE_LABEL = { new: "Not asked yet", asked: "Waiting", kept: "Both stay" } as const;
 export function searchFilter(f: Filters): SearchFilter {
-  return { families: f.kinds, extensions: f.exts, modified_days: f.days, older_days: f.older, min_bytes: f.minBytes, max_bytes: f.maxBytes, folder: f.folder, location_ids: f.drives };
+  return { families: f.kinds, extensions: f.exts, modified_days: f.days, older_days: f.older, min_bytes: f.minBytes, max_bytes: f.maxBytes, folder: f.folder, location_ids: f.drives, skip_computer: f.noPc };
 }
 export const FAMILY_LABEL: Record<Family, string> = { photos: "Photos", video: "Video", audio: "Audio", documents: "Documents", archives: "Archives", other: "Other" };
 export const STANDARD = ["Music", "Documents", "Pictures", "Movies", "Videos", "Software", "Others", "Unprocessed"];
@@ -45,6 +47,7 @@ const OLDER: { d: number; label: string }[] = [
 const SIZES = [MB, 10 * MB, 100 * MB, 1024 * MB];
 const KIND_WORDS: Record<Family, string[]> = { photos: ["photos", "images"], video: ["video", "clips"], audio: ["audio", "songs"], documents: ["documents"], archives: ["archives", "zips"], other: [] };
 
+/** Filters that find something by themselves; leaving the computer out does not. */
 export function activeCount(f: Filters): number {
   return (f.drives.length > 0 ? 1 : 0) + (f.kinds.length > 0 ? 1 : 0) + (f.days != null ? 1 : 0) + (f.older != null ? 1 : 0) + (f.minBytes != null || f.maxBytes != null ? 1 : 0) + (f.folder ? 1 : 0) + (f.exts.length > 0 ? 1 : 0) + (f.proof ? 1 : 0) + (f.state ? 1 : 0);
 }
@@ -87,8 +90,10 @@ function hintsFor(query: string, f: Filters, drives: Location[]): Hint[] {
   return out.slice(0, 5);
 }
 
-export default function FindBar({ query, setQuery, filters, setFilters, drives, total, dups, focus }: {
+export default function FindBar({ query, setQuery, filters, setFilters, drives, computers = [], total, dups, focus }: {
   query: string; setQuery: (q: string) => void; filters: Filters; setFilters: (f: Filters) => void; drives: Location[]; total: number;
+  /** Folders of this computer that are searched too. */
+  computers?: Location[];
   /** On the duplicates page: the file types found there, and its own filters. */
   dups?: { types: DupType[]; versions: boolean };
   /** Typing went on from the search of another page: the caret waits here. */
@@ -101,7 +106,7 @@ export default function FindBar({ query, setQuery, filters, setFilters, drives, 
   const inputRef = useRef<HTMLInputElement>(null);
   const barRef = useRef<HTMLDivElement>(null);
   const n = activeCount(filters);
-  const name = (id: string) => drives.find((l) => l.id === id)?.name ?? "removed drive";
+  const name = (id: string) => (drives.find((l) => l.id === id) ?? computers.find((l) => l.id === id))?.name ?? "removed drive";
 
   useEffect(() => {
     const onFind = () => { inputRef.current?.focus(); inputRef.current?.select(); };
@@ -117,7 +122,7 @@ export default function FindBar({ query, setQuery, filters, setFilters, drives, 
     return () => { document.removeEventListener("mousedown", down); document.removeEventListener("keydown", key, true); };
   }, [open]);
 
-  const hints = useMemo(() => hintsFor(query, filters, drives), [query, filters, drives]);
+  const hints = useMemo(() => hintsFor(query, filters, [...drives, ...computers]), [query, filters, drives, computers]);
   const showHints = focused && !open && hints.length > 0 && dismissed !== query;
   useEffect(() => setAt(0), [query]);
   const take = (h: Hint) => {
@@ -129,6 +134,7 @@ export default function FindBar({ query, setQuery, filters, setFilters, drives, 
   // One token per group, however many values it holds.
   const tokens: { key: string; text: string; title: string; clear: Filters }[] = [];
   if (filters.drives.length) tokens.push({ key: "drives", text: filters.drives.map(name).join(", "), title: "Drive", clear: { ...filters, drives: [] } });
+  if (filters.noPc && computers.length) tokens.push({ key: "nopc", text: "Not this computer", title: "Computer", clear: { ...filters, noPc: false } });
   if (filters.kinds.length) tokens.push({ key: "kinds", text: filters.kinds.map((k) => FAMILY_LABEL[k]).join(", "), title: "Kind", clear: { ...filters, kinds: [] } });
   if (filters.exts.length) tokens.push({ key: "exts", text: filters.exts.map((e) => `.${e}`).join(", "), title: "Type", clear: { ...filters, exts: [] } });
   if (filters.folder) tokens.push({ key: "folder", text: `in ${filters.folder}`, title: "Folder", clear: { ...filters, folder: null } });
@@ -167,8 +173,8 @@ export default function FindBar({ query, setQuery, filters, setFilters, drives, 
             <button type="button" className="ftoken-x" aria-label={`Remove ${t.title.toLowerCase()} filter`} onClick={() => { setFilters(t.clear); inputRef.current?.focus(); }}>×</button>
           </span>
         ))}
-        <input ref={inputRef} autoFocus={focus} title="Search (Ctrl+F)" value={query} placeholder={n > 0 ? "and named…" : dups ? "Name or folder…" : `Search ${formatCount(total)} files…`} onChange={(e) => setQuery(e.target.value)} onKeyDown={onKey} onFocus={() => setFocused(true)} onBlur={() => setFocused(false)} />
-        {(n > 0 || query) && <button type="button" className="findbox-btn" title="Clear the search and its filters" onClick={() => { setQuery(""); setFilters(NO_FILTERS); inputRef.current?.focus(); }}>Clear</button>}
+        <input ref={inputRef} autoFocus={focus} title={dups ? "Search (Ctrl+F)" : 'Search names and folders (Ctrl+F)\n"star wars" keeps words together\n-trailer leaves a word out'} value={query} placeholder={n > 0 ? "and named…" : dups ? "Name or folder…" : `Search ${formatCount(total)} files…`} onChange={(e) => setQuery(e.target.value)} onKeyDown={onKey} onFocus={() => setFocused(true)} onBlur={() => setFocused(false)} />
+        {(tokens.length > 0 || query) && <button type="button" className="findbox-btn" title="Clear the search and its filters" onClick={() => { setQuery(""); setFilters(NO_FILTERS); inputRef.current?.focus(); }}>Clear</button>}
         <button type="button" className={`findbox-btn filter ${open ? "on" : ""}`} aria-expanded={open} title="Narrow by drive, kind, type, folder, date or size (Alt+↓)" onClick={() => setOpen((v) => !v)}>Filter <span aria-hidden="true">▾</span></button>
       </div>
 
@@ -186,6 +192,15 @@ export default function FindBar({ query, setQuery, filters, setFilters, drives, 
         <div className="fpanel" role="dialog" aria-label="Filters">
           <span className="fpanel-l">Drive</span>
           <div>{drives.map((l) => opt(l.id, l.name, filters.drives.includes(l.id), { ...filters, drives: flip(filters.drives, l.id) }, { count: dups ? undefined : l.file_count, off: !l.online, title: dups && !dups.versions ? `Extra copies on ${l.name}` : l.online ? "Connected" : "Not connected; its files are still listed" }))}</div>
+          {computers.length > 0 && (
+            <>
+              <span className="fpanel-l">Computer</span>
+              <div>
+                {computers.map((l) => opt(l.id, l.name, filters.drives.includes(l.id), { ...filters, drives: flip(filters.drives, l.id), noPc: false }, { count: l.file_count, title: `Only the files of ${l.name}` }))}
+                {opt("nopc", "Leave out", filters.noPc, { ...filters, noPc: !filters.noPc, drives: filters.drives.filter((id) => !computers.some((c) => c.id === id)) }, { title: "Only files on drives" })}
+              </div>
+            </>
+          )}
           <span className="fpanel-l">Kind</span>
           <div>{(Object.keys(FAMILY_LABEL) as Family[]).map((k) => opt(k, FAMILY_LABEL[k], filters.kinds.includes(k), { ...filters, kinds: flip(filters.kinds, k) }))}</div>
           {types.length > 0 && (

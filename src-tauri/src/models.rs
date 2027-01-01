@@ -479,6 +479,42 @@ pub struct LibNode {
     pub holders: Vec<Holder>,
 }
 
+/// How the files found are ordered: by a column, or (none) the best fit first.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SearchSort {
+    /// "" | name | folder | size | mtime | where | prot
+    #[serde(default)]
+    pub col: String,
+    #[serde(default)]
+    pub down: bool,
+}
+
+/// One file a search found.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SearchRow {
+    #[serde(flatten)]
+    pub node: LibNode,
+    /// The letters of `path` that were searched for: from, up to (UTF-16).
+    pub marks: Vec<(u32, u32)>,
+    /// It is a file on this computer, not on a drive.
+    pub computer: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SearchResult {
+    /// The first of them, in the order asked for.
+    pub rows: Vec<SearchRow>,
+    pub total: usize,
+    /// Nothing was found, and a near spelling finds something.
+    pub instead: Option<Instead>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Instead {
+    pub query: String,
+    pub files: usize,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FamilyStat {
     pub family: String,
@@ -1920,6 +1956,9 @@ pub struct SearchFilter {
     pub min_bytes: Option<i64>,
     #[serde(default)]
     pub max_bytes: Option<i64>,
+    /// Leave out the files on this computer.
+    #[serde(default)]
+    pub skip_computer: bool,
 }
 
 impl SearchFilter {

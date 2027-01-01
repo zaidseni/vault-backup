@@ -638,6 +638,8 @@ input, select, textarea { padding: 5px 8px; border-radius: 6px; }
 
 /* Find */
 .find { gap: 10px; }
+mark.hit { background: light-dark(#ffe27a, #6b5410); color: inherit; border-radius: 3px; padding: 0 1px; margin: 0 -1px; }
+.instead { font-size: 14px; } .instead .link-btn { color: var(--accent); font-weight: 600; }
 .lib { grid-template-columns: 210px minmax(0, 1fr); gap: 12px; }
 .tree { padding: 4px; max-height: calc(100vh - 160px); font-size: 12.5px; }
 .tree-tog { height: 22px; }

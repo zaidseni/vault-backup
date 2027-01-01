@@ -4602,7 +4602,7 @@ dependencies = [
 
 [[package]]
 name = "vault-backup"
-version = "1.0.19"
+version = "1.0.20"
 dependencies = [
  "anyhow",
  "blake3",
